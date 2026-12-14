@@ -7,7 +7,37 @@ someone gave up on. Ok.
 
 ---
 
-## 1. What is now in place
+## 0. Update (2026-12-14): the default "Sonar way", in CI too
+
+By decision of the project owner, SonarQube now runs with the **defaults** for a
+TypeScript project: the built-in **"Sonar way"** quality profiles (`ts`, `js`,
+`docker`, `yaml`) and the built-in **"Sonar way"** quality gate.
+`scripts/sonar-configure.mjs` only creates the project and selects those
+built-ins (a volume still on the custom ones is switched back). Everything below
+that describes the custom `Evangelismo Way` profiles (all rules active, retuned
+parameters, deactivated rules) and the `Evangelismo Strict` gate is the
+**history** of the previous setup, kept for the reasoning it records; the
+complexity limits it mirrored are still enforced by ESLint.
+
+| | Where | Runs |
+|---|---|---|
+| CI | job `sonar` → `scripts/ci/sonar-pr.sh` | every PR and push to main |
+| Locally | `npm run sonar` (unchanged) | on demand, and in `npm run ci:local` |
+
+CI starts a **throwaway** SonarQube per run. Because every "Sonar way" condition
+is on *new code*, and a fresh server has no history, the script first analyses
+the base commit (dated at its commit date), then the change: SonarQube dates
+lines by `git blame`, so "new code" is exactly what the change committed. The
+gate is then enforced, together with "every security hotspot reviewed"
+(`scripts/sonar-report.mjs`, decisions in `sonar-hotspot-decisions.json`).
+
+The "Sonar way" gate (SonarQube's "clean as you code" default), on new code:
+no new issues, every new security hotspot reviewed, coverage ≥ 80 %,
+duplicated lines ≤ 3 %.
+
+---
+
+## 1. What is now in place (before the update above)
 
 | Piece                                                                     | Where                                                     | Runs                      |
 | ------------------------------------------------------------------------- | --------------------------------------------------------- | ------------------------- |
