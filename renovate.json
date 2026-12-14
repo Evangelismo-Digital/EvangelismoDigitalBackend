@@ -53,12 +53,13 @@
       "groupName": "github actions"
     },
     {
-      "description": "Base images (Dockerfile, compose files) and the scanners run as containers.",
+      "description": "Base images (Dockerfile, compose files) and the scanners run as containers, pinned by digest.",
       "matchManagers": [
         "dockerfile",
         "docker-compose"
       ],
-      "groupName": "docker images"
+      "groupName": "docker images",
+      "pinDigests": true
     },
     {
       "description": "Prisma's packages move together.",

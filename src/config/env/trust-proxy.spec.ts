@@ -6,6 +6,8 @@ describe('parseTrustProxy', () => {
     expect(parseTrustProxy(undefined)).toBe(false)
     expect(parseTrustProxy('')).toBe(false)
     expect(parseTrustProxy('false')).toBe(false)
+    expect(parseTrustProxy('  ')).toBe(false)
+    expect(parseTrustProxy(' true ')).toBe(true)
   })
 
   it('reads a list of addresses, subnets or proxy-addr names, trimmed', () => {

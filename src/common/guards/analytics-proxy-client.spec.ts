@@ -16,7 +16,7 @@ describe('clientAddress', () => {
   it('is the visitor the site’s analytics proxy forwards, when the proxy secret is valid', () => {
     const headers = {
       [ANALYTICS_PROXY_HEADER]: env.ANALYTICS_PROXY_SECRET,
-      'x-forwarded-for': '203.0.113.9, 76.76.21.21',
+      'x-forwarded-for': ' 203.0.113.9 , 76.76.21.21',
     }
 
     expect(clientAddress(request(headers))).toBe('203.0.113.9')

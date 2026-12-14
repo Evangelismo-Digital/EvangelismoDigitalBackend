@@ -49,7 +49,7 @@ export default defineConfig(({ mode }) => {
           test: {
             name: 'unit-core',
             dir: 'src/common',
-            include: ['utils/**/*.spec.ts', 'decorators/**/*.spec.ts', 'dto/**/*.spec.ts'],
+            include: ['utils/**/*.spec.ts', 'decorators/**/*.spec.ts', 'dto/**/*.spec.ts', 'docs/**/*.spec.ts'],
           },
         },
         {
@@ -88,6 +88,8 @@ export default defineConfig(({ mode }) => {
             dir: 'src',
             include: [
               'modules/analytics/services/**/*.spec.ts',
+              // Request schemas (DTOs) of every module.
+              'modules/*/dto/**/*.spec.ts',
               'modules/churches/factories/**/*.spec.ts',
               'modules/churches/seed/**/*.spec.ts',
               'infra/outbox/services/**/*.spec.ts',

@@ -27,7 +27,7 @@ export class VerifySessionUseCase {
     if (isErr(found)) return found
 
     const user = found.value
-    if (!user || (user.passwordChangedAt !== null && issuedAt < user.passwordChangedAt)) {
+    if (!user || issuedAt.getTime() < (user.passwordChangedAt?.getTime() ?? Number.NEGATIVE_INFINITY)) {
       return err(new SessionRevokedError())
     }
 

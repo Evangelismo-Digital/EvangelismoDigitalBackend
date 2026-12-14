@@ -15,6 +15,7 @@ import { authenticateUser } from './authenticate-user.controller'
 import { ok, err } from '@common/utils/result'
 import { InvalidCredentialsError } from '@modules/auth/errors/invalid-credentials-error'
 import { UserRole } from '@modules/users/repositories/users-repository.interface'
+import { logger } from '@infra/logger'
 
 const fakeUser = {
   id: 1,
@@ -74,6 +75,7 @@ describe('authenticateUser controller', () => {
       { expiresIn: '1d' },
     )
     expect(reply.code).toHaveBeenCalledWith(200)
+    expect(logger.info).toHaveBeenCalledWith('Usuário autenticado com sucesso!')
     expect(reply.send).toHaveBeenCalledWith(
       expect.objectContaining({
         token: 'signed-jwt-token',
@@ -105,5 +107,10 @@ describe('authenticateUser controller', () => {
       },
     })
     expect(reply.code).toHaveBeenCalledWith(401)
+    // The failure is logged with who tried and from where (the password never is).
+    expect(logger.warn).toHaveBeenCalledWith(
+      { login: 'joao@example.com', ip: '203.0.113.10' },
+      'Tentativa de login falhou',
+    )
   })
 })

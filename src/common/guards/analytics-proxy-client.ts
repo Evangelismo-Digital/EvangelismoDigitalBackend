@@ -15,6 +15,8 @@ export function clientAddress(request: FastifyRequest): string {
   if (!isFromAnalyticsProxy(request)) return request.ip
 
   const forwarded = request.headers['x-forwarded-for']
-  const visitor = typeof forwarded === 'string' ? forwarded.split(',')[0].trim() : ''
+  if (typeof forwarded !== 'string') return request.ip
+
+  const visitor = forwarded.split(',')[0].trim()
   return isIP(visitor) ? visitor : request.ip
 }

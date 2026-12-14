@@ -32,6 +32,8 @@ export default {
     '!src/@types/**',
     '!src/infra/mail/templates/**',
     '!src/**/factories/**',
+    // Attack toolkit of the security regression suite (test code, not product code).
+    '!src/security/**',
   ],
   reporters: ['html', 'clear-text', 'progress'],
   htmlReporter: { fileName: 'reports/mutation/index.html' },

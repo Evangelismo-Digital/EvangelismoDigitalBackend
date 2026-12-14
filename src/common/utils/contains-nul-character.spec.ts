@@ -6,6 +6,8 @@ describe('containsNulCharacter', () => {
     expect(containsNulCharacter('a\u0000b')).toBe(true)
     expect(containsNulCharacter({ user: { name: ['ok', 'x\u0000'] } })).toBe(true)
     expect(containsNulCharacter({ 'chave\u0000': 'ok' })).toBe(true)
+    expect(containsNulCharacter({ limpo: 'ok', sujo: 'x\u0000' })).toBe(true)
+    expect(containsNulCharacter(['ok', 'x\u0000'])).toBe(true)
   })
 
   it('passes everything else, including other control characters and non-strings', () => {

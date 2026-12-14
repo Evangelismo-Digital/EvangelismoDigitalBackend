@@ -22,7 +22,7 @@ vi.mock('@infra/rate-limiter/rate-limit-health-probe', () => ({
   rateLimitHealthProbeFor: mockProbeFor,
 }))
 
-import { httpRateLimitPlugin } from './rate-limit.plugin'
+import { httpRateLimit, httpRateLimitPlugin } from './rate-limit.plugin'
 import { HTTP_RATE_LIMIT_POLICIES } from '@common/plugins/policies/rate-limit'
 
 /**
@@ -140,5 +140,13 @@ describe('httpRateLimitPlugin', () => {
     const route4 = { config: { rateLimit: customPolicy } }
     onRouteHook(route4)
     expect(route4.config.rateLimit).toBe(customPolicy)
+  })
+})
+
+describe('httpRateLimit', () => {
+  it('registers under its own name, so the limiter applies once to the whole app', () => {
+    expect((httpRateLimit as unknown as Record<symbol, { name: string }>)[Symbol.for('plugin-meta')].name).toBe(
+      'http-rate-limit',
+    )
   })
 })
