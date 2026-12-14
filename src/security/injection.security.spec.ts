@@ -56,6 +56,34 @@ describe('the login', () => {
   })
 })
 
+describe('control characters Postgres cannot store', () => {
+  it.each([
+    [
+      'the login',
+      { method: 'POST', url: '/auth/sessions', payload: { login: 'admin\u0000', password: 'qualquer-coisa' } },
+    ],
+    [
+      'a registration',
+      {
+        method: 'POST',
+        url: '/users/register',
+        payload: {
+          name: 'Pessoa\u0000Nova',
+          username: 'nul',
+          email: 'nul@example.com',
+          cpf: '52998224725',
+          password: 'Senha-Forte-123!',
+        },
+      },
+    ],
+    ['a search', { method: 'GET', url: '/churches/nearest', query: { cep: '24020085', mode: 'pedestrian\u0000' } }],
+  ] as const)('in %s are refused as bad input, not a 500', async (_, request) => {
+    const response = await call(request)
+
+    expect(response.statusCode).toBe(400)
+  })
+})
+
 describe('prototype pollution', () => {
   it.each([
     [

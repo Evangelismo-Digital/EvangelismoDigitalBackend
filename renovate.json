@@ -1,0 +1,86 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Dependency updates (replaces Dependabot version updates; GitHub's Dependabot security alerts stay on). Needs the Mend Renovate GitHub App installed on the organization.",
+  "extends": [
+    "config:recommended",
+    ":dependencyDashboard",
+    ":semanticCommits",
+    "helpers:pinGitHubActionDigests"
+  ],
+  "timezone": "America/Sao_Paulo",
+  "schedule": [
+    "before 6am on monday"
+  ],
+  "prConcurrentLimit": 5,
+  "prHourlyLimit": 2,
+  "rangeStrategy": "pin",
+  "minimumReleaseAge": "7 days",
+  "internalChecksFilter": "strict",
+  "automerge": false,
+  "labels": [
+    "dependencies"
+  ],
+  "lockFileMaintenance": {
+    "enabled": true,
+    "schedule": [
+      "before 6am on the first day of the month"
+    ]
+  },
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "labels": [
+      "security"
+    ],
+    "minimumReleaseAge": null
+  },
+  "packageRules": [
+    {
+      "description": "One PR a week for every non-major npm update.",
+      "matchManagers": [
+        "npm"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "groupName": "npm non-major"
+    },
+    {
+      "description": "GitHub Actions, pinned to commit digests, grouped.",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "groupName": "github actions"
+    },
+    {
+      "description": "Base images (Dockerfile, compose files) and the scanners run as containers.",
+      "matchManagers": [
+        "dockerfile",
+        "docker-compose"
+      ],
+      "groupName": "docker images"
+    },
+    {
+      "description": "Prisma's packages move together.",
+      "matchPackageNames": [
+        "prisma",
+        "@prisma/{/,}**"
+      ],
+      "groupName": "prisma"
+    }
+  ],
+  "customManagers": [
+    {
+      "description": "Scanner images pinned in shell scripts (pentest, Sonar) and workflow run steps.",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^scripts/.+\\.sh$/",
+        "/^\\.github/workflows/.+\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "(?<depName>(?:ghcr\\.io/|docker\\.io/)?[a-z0-9./-]+/[a-z0-9._-]+):(?<currentValue>[0-9][A-Za-z0-9._-]*)"
+      ],
+      "datasourceTemplate": "docker"
+    }
+  ]
+}

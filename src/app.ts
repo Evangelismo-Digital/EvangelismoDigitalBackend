@@ -16,6 +16,7 @@ import { httpRateLimit } from '@common/plugins/rate-limit.plugin'
 import { errorHandler } from '@common/filters/error-handler.filter'
 import { requestLifecycle } from '@common/plugins/request-lifecycle.plugin'
 import { requestDeadline } from '@common/plugins/deadline.plugin'
+import { rejectNulCharacters } from '@common/plugins/reject-nul-characters.plugin'
 import { cookieSigningSecrets } from '@common/plugins/cookies/cookie-secrets'
 import metricsPlugin from 'fastify-metrics'
 import promClient from 'prom-client'
@@ -35,7 +36,18 @@ export const app = fastify({
   genReqId: () => uuidv7(),
 }).withTypeProvider<ZodTypeProvider>()
 
-if (shouldServeApiDocs({ nodeEnv: env.NODE_ENV, flag: env.API_DOCS_ENABLED })) {
+/**
+ * Zod schemas become OpenAPI through the Zod transform. /health is registered by
+ * @fastify/under-pressure with a plain JSON schema, which that transform rejects
+ * (the whole document then answered 500); it is valid OpenAPI as it stands.
+ */
+const openApiTransform: typeof jsonSchemaTransform = (document) =>
+  document.url === '/health' ? { schema: document.schema, url: document.url } : jsonSchemaTransform(document)
+
+const serveApiDocs = shouldServeApiDocs({ nodeEnv: env.NODE_ENV, flag: env.API_DOCS_ENABLED })
+
+// 0. OpenAPI collector — first, so it sees every route (/health included).
+if (serveApiDocs) {
   app.register(fastifySwagger, {
     openapi: {
       openapi: '3.0.0',
@@ -53,11 +65,7 @@ if (shouldServeApiDocs({ nodeEnv: env.NODE_ENV, flag: env.API_DOCS_ENABLED })) {
         },
       },
     },
-    transform: jsonSchemaTransform,
-  })
-
-  app.register(scalarApiReference, {
-    routePrefix: '/docs',
+    transform: openApiTransform,
   })
 }
 
@@ -135,8 +143,19 @@ app.register(requestLifecycle)
 // handler can hand it straight to its use-case.
 app.register(requestDeadline)
 
+// 5.7 Input hygiene — NUL characters never reach a handler (Postgres cannot store them).
+app.register(rejectNulCharacters)
+
 // 6. Error handler — catches anything thrown by plugins and routes
 app.register(errorHandler)
+
+// 6.5 API reference — after the error handler, so its routes answer failures
+// through it (sanitised) instead of Fastify's default, which echoes internals.
+if (serveApiDocs) {
+  app.register(scalarApiReference, {
+    routePrefix: '/docs',
+  })
+}
 
 // 7. Routes
 app.register(appModule)
