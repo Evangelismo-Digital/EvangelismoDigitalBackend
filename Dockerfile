@@ -50,7 +50,11 @@ RUN npm run build
 # Minimal production image: prod deps + generated client + compiled bundles.
 FROM node:22-slim AS runner
 
+# `upgrade`: Debian's security fixes land in the archive days or weeks before a
+# new node:22-slim is published; without it the shipped image carried fixable
+# HIGH CVEs (glibc, util-linux, PAM, zlib, zstd) that the image scan now blocks.
 RUN apt-get update \
+  && apt-get upgrade -y --no-install-recommends \
   && apt-get install -y --no-install-recommends openssl ca-certificates \
   && rm -rf /var/lib/apt/lists/*
 
@@ -66,6 +70,15 @@ USER node
 # Production dependencies only.
 COPY --chown=node:node package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
+
+# The runtime only runs `node dist/*.js`. npm, npx, corepack and yarn ship with
+# the base image and carry their own dependency tree (tar, cross-spawn,
+# sigstore...), CVEs the container never needs to expose; the migrator runs from
+# the builder stage, which keeps them.
+USER root
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
+    /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /opt/yarn-* /usr/local/bin/yarn /usr/local/bin/yarnpkg
+USER node
 
 # Bring over the generated Prisma client + engines and the compiled output.
 COPY --chown=node:node --from=builder /app/node_modules/.prisma ./node_modules/.prisma

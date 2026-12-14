@@ -424,7 +424,13 @@ jobs:
             --coverage.thresholds.statements=92 \
             --coverage.thresholds.branches=92 \
             --coverage.thresholds.functions=95 \
-            --coverage.thresholds.lines=92
+            --coverage.thresholds.lines=92 \
+            --reporter=default --reporter=json \
+            --outputFile.json=reports/sonar/vitest-results.json
+
+      - name: Test execution report for SonarQube
+        if: always()
+        run: node scripts/vitest-to-sonar.mjs reports/sonar/vitest-results.json coverage/test-execution.xml
 
       - name: Coverage report comment
         if: github.event_name == 'pull_request'

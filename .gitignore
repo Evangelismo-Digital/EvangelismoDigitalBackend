@@ -25,6 +25,8 @@ build
 /reports/sonar
 /reports/eslint
 /reports/security
+/reports/pentest
+/reports/snyk
 
 # Local security scanner credentials (SNYK_TOKEN), 0600
 .env.security
