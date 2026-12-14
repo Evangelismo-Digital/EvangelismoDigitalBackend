@@ -35,3 +35,25 @@ These are evaluations of existing libraries that were rejected in favor of custo
 - **Decision**: **REJECT**
 - **Reason**: Node 22 ships with native `fetch` and `undici`, but `axios@1.20.0` is actively maintained and this codebase's error classification is built on it (`isAxiosError` mappings). Switching rewrites the error taxonomy the resilient-provider chain routes on, for no capability gain.
 - **Re-evaluate when**: `axios` becomes unmaintained, or the error taxonomy is being rewritten anyway.
+
+## fastify 5.12.9 inside the 7-day quarantine (2026-12-14)
+
+**Decision (project owner):** install `fastify` 5.12.9 three days after its
+release, an explicit exception to `.npmrc`'s `min-release-age=7`. Every other
+dependency stays under the quarantine.
+
+**Why:** 5.12.8 carries four advisories, two HIGH — memory amplification from
+bodies sent in tiny chunks (a cheap denial of service) and an authentication-hook
+rejection that the request chain can run past when the client disconnects early
+(CVE-2026-135218, CVE-2026-133326, CVE-2026-147697, CVE-2026-147708). 5.12.9 is
+the only fix, published by the fastify team itself, for a direct, internet-facing
+dependency; the quarantine guards against a compromised release of an obscure
+package, and here the risk of waiting was the larger one.
+
+**In the same change** (all past the quarantine): axios 1.22.0, nodemailer 10.4.1
+(its dated suppression removed), and overrides msgpackr 2.1.4 (bullmq),
+domutils 4.1.0 (html-to-text / @react-email/render), effect 3.22.1
+(@prisma/config), cross-spawn 7.1.1, glob 14.0.6 with minimatch 11.0.10.
+pg-protocol's NUL-byte advisory has no fix and is not reachable (connection
+parameters come only from the server's environment): suppressed in
+`security-suppressions.json` until 2027-01-31.

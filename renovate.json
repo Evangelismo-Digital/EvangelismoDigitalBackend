@@ -43,14 +43,16 @@
         "minor",
         "patch"
       ],
-      "groupName": "npm non-major"
+      "groupName": "npm non-major",
+      "minimumReleaseAge": "7 days"
     },
     {
       "description": "GitHub Actions, pinned to commit digests, grouped.",
       "matchManagers": [
         "github-actions"
       ],
-      "groupName": "github actions"
+      "groupName": "github actions",
+      "minimumReleaseAge": "7 days"
     },
     {
       "description": "Base images (Dockerfile, compose files) and the scanners run as containers, pinned by digest.",
@@ -59,7 +61,8 @@
         "docker-compose"
       ],
       "groupName": "docker images",
-      "pinDigests": true
+      "pinDigests": true,
+      "minimumReleaseAge": "7 days"
     },
     {
       "description": "Prisma's packages move together.",
@@ -67,7 +70,8 @@
         "prisma",
         "@prisma/{/,}**"
       ],
-      "groupName": "prisma"
+      "groupName": "prisma",
+      "minimumReleaseAge": "7 days"
     }
   ],
   "customManagers": [

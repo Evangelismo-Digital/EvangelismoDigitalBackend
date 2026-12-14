@@ -24,3 +24,6 @@ exclude:
     - '**/*.regression.spec.ts'
     - test/**
     - prisma/vitest-environment-prisma/**
+    # The security regression suite's attack toolkit (test code: the fixed login
+    # secret of its throwaway test accounts).
+    - src/security/**
