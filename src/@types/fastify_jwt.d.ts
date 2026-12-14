@@ -15,6 +15,10 @@ declare module '@fastify/jwt' {
       sub: string
       role?: UserRole
       publicId?: string
+      /** Issued-at, seconds (standard claim). */
+      iat?: number
+      /** Issued-at, milliseconds: dates the session precisely against a password change. */
+      iatMs?: number
     }
   }
 }

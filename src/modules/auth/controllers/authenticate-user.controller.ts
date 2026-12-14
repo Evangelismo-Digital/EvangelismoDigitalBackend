@@ -39,7 +39,7 @@ export async function authenticateUser(request: ZodRequest<{ body: typeof authen
 
   logger.info('Usuário autenticado com sucesso!')
 
-  const token = await reply.jwtSign({ sub: user.publicId, role: user.role }, { expiresIn: '1d' })
+  const token = await reply.jwtSign({ sub: user.publicId, role: user.role, iatMs: Date.now() }, { expiresIn: '1d' })
 
   return reply.code(HTTP_STATUS.OK).send({ token, user: UserPresenter.toHTTP(user) })
 }

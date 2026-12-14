@@ -70,8 +70,13 @@ describe('httpRateLimitPlugin', () => {
       }),
     )
 
-    const options = register.mock.calls[0][1] as { keyGenerator: (request: { ip: string }) => string }
-    expect(options.keyGenerator({ ip: '203.0.113.10' })).toBe('203.0.113.10')
+    const options = register.mock.calls[0][1] as {
+      keyGenerator: (request: { ip: string; headers: Record<string, string> }) => string
+    }
+    // Keyed by the client's address, never by an X-Forwarded-For the client wrote.
+    expect(options.keyGenerator({ ip: '203.0.113.10', headers: { 'x-forwarded-for': '198.51.100.99' } })).toBe(
+      '203.0.113.10',
+    )
   })
 
   it('does not install a custom store — Redis is the single source of truth', async () => {

@@ -69,7 +69,10 @@ describe('authenticateUser controller', () => {
         origin: 'https://evangelismodigital.com',
       },
     })
-    expect(reply.jwtSign).toHaveBeenCalledWith({ sub: fakeUser.publicId, role: fakeUser.role }, { expiresIn: '1d' })
+    expect(reply.jwtSign).toHaveBeenCalledWith(
+      { sub: fakeUser.publicId, role: fakeUser.role, iatMs: expect.any(Number) as unknown },
+      { expiresIn: '1d' },
+    )
     expect(reply.code).toHaveBeenCalledWith(200)
     expect(reply.send).toHaveBeenCalledWith(
       expect.objectContaining({

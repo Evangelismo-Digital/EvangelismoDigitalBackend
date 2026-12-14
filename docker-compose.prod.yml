@@ -85,8 +85,13 @@ services:
       NODE_ENV: production
       REDIS_HOST: redis
       DATABASE_URL_LOCAL: ${DATABASE_URL}
+      # The host's reverse proxy reaches the container over the Docker bridge (a
+      # private address): only such peers may set X-Forwarded-For.
+      TRUST_PROXY: ${TRUST_PROXY:-loopback,uniquelocal}
+    # Published on loopback only: the internet reaches the API through the
+    # reverse proxy, never around it (which would also defeat TRUST_PROXY).
     ports:
-      - '3333:3333'
+      - '127.0.0.1:3333:3333'
     depends_on:
       db:
         condition: service_healthy

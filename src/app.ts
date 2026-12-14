@@ -1,5 +1,7 @@
 import fastify from 'fastify'
 import { env } from '@config/env/index'
+import { parseTrustProxy } from '@config/env/trust-proxy'
+import { shouldServeApiDocs } from '@config/env/api-docs'
 import { appModule } from './app.module'
 import { logger } from '@infra/logger'
 import { v7 as uuidv7 } from 'uuid'
@@ -26,36 +28,38 @@ z.config(z.locales.pt())
 
 export const app = fastify({
   logger: false,
-  trustProxy: true,
+  trustProxy: parseTrustProxy(env.TRUST_PROXY),
   routerOptions: {
     ignoreTrailingSlash: true,
   },
   genReqId: () => uuidv7(),
 }).withTypeProvider<ZodTypeProvider>()
 
-app.register(fastifySwagger, {
-  openapi: {
-    openapi: '3.0.0',
-    info: {
-      title: 'Evangelismo Digital API',
-      version: '1.0.0',
-    },
-    components: {
-      securitySchemes: {
-        bearerAuth: {
-          type: 'http',
-          scheme: 'bearer',
-          bearerFormat: 'JWT',
+if (shouldServeApiDocs({ nodeEnv: env.NODE_ENV, flag: env.API_DOCS_ENABLED })) {
+  app.register(fastifySwagger, {
+    openapi: {
+      openapi: '3.0.0',
+      info: {
+        title: 'Evangelismo Digital API',
+        version: '1.0.0',
+      },
+      components: {
+        securitySchemes: {
+          bearerAuth: {
+            type: 'http',
+            scheme: 'bearer',
+            bearerFormat: 'JWT',
+          },
         },
       },
     },
-  },
-  transform: jsonSchemaTransform,
-})
+    transform: jsonSchemaTransform,
+  })
 
-app.register(scalarApiReference, {
-  routePrefix: '/docs',
-})
+  app.register(scalarApiReference, {
+    routePrefix: '/docs',
+  })
+}
 
 // 1. AsyncContext — wraps every request in ALS with requestId from genReqId
 app.register(asyncContext)

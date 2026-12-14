@@ -38,11 +38,16 @@ function secretsMatch(presented: string, expected: string): boolean {
  * misconfigured proxy should fail visibly rather than quietly stop collecting.
  */
 export async function verifyAnalyticsProxy(request: FastifyRequest, reply: FastifyReply) {
+  if (!isFromAnalyticsProxy(request)) {
+    return reply.code(HTTP_STATUS.UNAUTHORIZED).send({ message: ANALYTICS_ERRORS.PROXY_REQUIRED.message })
+  }
+}
+
+/** Whether the request carries the analytics proxy's secret (exactly one header, matching). */
+export function isFromAnalyticsProxy(request: FastifyRequest): boolean {
   const presented = request.headers[ANALYTICS_PROXY_HEADER]
 
   // A repeated header arrives as an array; there is no legitimate reason for the
   // proxy to send two, so it is refused rather than having one of them picked.
-  if (typeof presented !== 'string' || !secretsMatch(presented, env.ANALYTICS_PROXY_SECRET)) {
-    return reply.code(HTTP_STATUS.UNAUTHORIZED).send({ message: ANALYTICS_ERRORS.PROXY_REQUIRED.message })
-  }
+  return typeof presented === 'string' && secretsMatch(presented, env.ANALYTICS_PROXY_SECRET)
 }

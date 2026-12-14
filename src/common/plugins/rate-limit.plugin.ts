@@ -4,6 +4,7 @@ import { getRedisRateLimit } from '@infra/redis/clients/clients'
 import { rateLimitHealthProbeFor } from '@infra/rate-limiter/rate-limit-health-probe'
 import { FastifyPluginAsync } from 'fastify'
 import fp from 'fastify-plugin'
+import { clientAddress } from '@common/guards/analytics-proxy-client'
 
 export const httpRateLimitPlugin: FastifyPluginAsync = async (app) => {
   app.addHook('onRoute', (routeOptions) => {
@@ -29,7 +30,7 @@ export const httpRateLimitPlugin: FastifyPluginAsync = async (app) => {
     max: HTTP_RATE_LIMIT_POLICIES.global.max,
     timeWindow: HTTP_RATE_LIMIT_POLICIES.global.timeWindow,
     hook: 'onRequest',
-    keyGenerator: (request) => request.ip,
+    keyGenerator: clientAddress,
 
     // Redis is the single source of truth for the limit. No local fallback and no
     // second counting algorithm: one limiter, one store.

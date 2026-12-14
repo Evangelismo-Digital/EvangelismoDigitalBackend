@@ -304,6 +304,20 @@ export default defineConfig(({ mode }) => {
         {
           extends: true,
           test: {
+            // Security regression suite (pentest seam 1): attacks over HTTP on the
+            // real app with Docker Postgres + Redis — OWASP API Top 10. Every
+            // request carries its own client address, so the Redis rate-limit
+            // counters never couple two tests. In CI on every push.
+            name: 'security',
+            dir: 'src/security',
+            include: ['**/*.security.spec.ts'],
+            environment: './prisma/vitest-environment-prisma/prisma-docker-environment.ts',
+            fileParallelism: false,
+          },
+        },
+        {
+          extends: true,
+          test: {
             name: 'e2e-users',
             dir: 'src/modules/users/controllers',
             environment: './prisma/vitest-environment-prisma/prisma-docker-environment.ts',
