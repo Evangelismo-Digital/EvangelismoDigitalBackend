@@ -51,3 +51,15 @@ from a request or any other untrusted input.
 Revisit by 2027-01-31, or sooner when eslint 10 / the plugins move to minimatch
 11 or the 3.x/10.x lines get a backport. Re-check with `npm ls minimatch`.
 """
+
+[[IgnoredVulns]]
+id = "GHSA-c859-jr93-m5j4"
+ignoreUntil = 2027-01-31T00:00:00Z
+reason = """
+minimatch 10.2.6 (stryker, eslint-plugin-sonarjs, ts-morph,
+@typescript-eslint/typescript-estree): fixed only in 11.0.8, with no 10.x
+backport — the same situation, and the same reason, as GHSA-g3hv-75wg-m249 above:
+devDependencies outside the production image, evaluating only patterns from our
+own config files. The 11.x copy (glob's) moved to 11.0.10 with the override on
+2026-12-14. Revisit by 2027-01-31 together with the entry above.
+"""

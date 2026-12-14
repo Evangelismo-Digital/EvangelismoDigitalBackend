@@ -22,27 +22,27 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
   mod
 ));
 
-// src/lib/sentry/init.ts
+// src/infra/sentry/init.ts
 var import_node = require("@sentry/node");
 var import_profiling_node = require("@sentry/profiling-node");
 
-// src/env/index.ts
+// src/config/env/index.ts
 var import_config = require("dotenv/config");
 var import_zod2 = require("zod");
 var import_ms = __toESM(require("ms"));
 
-// src/messages/constants/env/env.ts
+// src/common/messages/constants/env/env.ts
 var ENV_CONSTANTS = {
   INVALID_VARIABLES: "Invalid environment variables. Please check your .env file or environment configuration."
 };
 
-// src/env/optional-env.ts
+// src/config/env/optional-env.ts
 var import_zod = require("zod");
 function optionalEnv(schema) {
   return import_zod.z.preprocess((value) => value === "" ? void 0 : value, schema.optional());
 }
 
-// src/env/index.ts
+// src/config/env/index.ts
 var envSchema = import_zod2.z.object({
   // Environment
   NODE_ENV: import_zod2.z.enum(["development", "staging", "production", "test"]).default("development"),
@@ -77,6 +77,10 @@ var envSchema = import_zod2.z.object({
   APP_PORT: import_zod2.z.coerce.number().default(3e3),
   JWT_SECRET: import_zod2.z.string().min(60, "JWT secret must be at least 60 characters long"),
   FRONTEND_URL: import_zod2.z.url().default("http://localhost:5173"),
+  // Which peers may set X-Forwarded-For (see trust-proxy.ts). Default: nobody.
+  TRUST_PROXY: import_zod2.z.string().optional(),
+  // Serve /docs and the OpenAPI document (see api-docs.ts). Default: everywhere but production.
+  API_DOCS_ENABLED: import_zod2.z.enum(["true", "false"]).optional(),
   HASH_SALT_ROUNDS: import_zod2.z.coerce.number().default(12),
   // HTTP rate limits (test overrides supported via env)
   HTTP_RATE_LIMIT_GLOBAL_MAX: import_zod2.z.coerce.number().int().positive().default(300),
@@ -174,10 +178,13 @@ var envSchema = import_zod2.z.object({
   NOMINATIM_API_URL: import_zod2.z.string(),
   LOCATION_IQ_API_URL: import_zod2.z.string().default("https://us1.locationiq.com/v1"),
   LOCATION_IQ_API_TOKEN: import_zod2.z.string().min(1),
-  // Stadia API — only the batch matrix endpoint is called; the single-route
-  // endpoint went away with the unused `fetchRawDistance`.
-  STADIA_MAPS_MATRIX_API_URL: import_zod2.z.url().default("https://api.stadiamaps.com/sources_to_targets"),
-  STADIA_API_TOKEN: import_zod2.z.string().min(1, "STADIA_API_TOKEN is required"),
+  // OpenRouteService — last routing fallback, after Geoapify. The profile is appended
+  // to this base URL per request (`/foot-walking`, `/driving-car`, ...).
+  OPENROUTESERVICE_MATRIX_API_URL: import_zod2.z.url().default("https://api.openrouteservice.org/v2/matrix"),
+  OPENROUTESERVICE_API_TOKEN: import_zod2.z.string().min(1, "OPENROUTESERVICE_API_TOKEN is required"),
+  // Geoapify Route Matrix — primary routing provider; OpenRouteService is the fallback.
+  GEOAPIFY_ROUTE_MATRIX_API_URL: import_zod2.z.url().default("https://api.geoapify.com/v1/routematrix"),
+  GEOAPIFY_API_TOKEN: import_zod2.z.string().min(1, "GEOAPIFY_API_TOKEN is required"),
   // No `.default(...)`, deliberately. The value that used to sit here was
   // committed to the repository and applied in every NODE_ENV, so forgetting the
   // variable in a deploy did not fail the boot — it silently signed production
@@ -222,7 +229,7 @@ if (!_env.success) {
 }
 var env = _env.data;
 
-// src/lib/sentry/init.ts
+// src/infra/sentry/init.ts
 function initSentry() {
   if (!env.SENTRY_DSN) {
     return;
@@ -237,7 +244,7 @@ function initSentry() {
   });
 }
 
-// src/messages/constants/cron/cron.ts
+// src/common/messages/constants/cron/cron.ts
 var CRON_SCHEDULES = {
   /** Every day at midnight (00:00:00) */
   MIDNIGHT_DAILY: "0 0 0 * * *",
@@ -251,7 +258,7 @@ var CRON_SCHEDULES = {
   DAILY_5AM: "0 0 5 * * *"
 };
 
-// src/messages/constants/queue/queue.ts
+// src/common/messages/constants/queue/queue.ts
 var QUEUE = {
   NAMES: {
     MAIL: "mail-queue",
@@ -281,7 +288,7 @@ var QUEUE = {
   }
 };
 
-// src/messages/constants/logs/outbox.ts
+// src/common/messages/constants/logs/outbox.ts
 var OUTBOX_LOGS = {
   // outbox-signal
   SIGNAL_PUBLISH_FAILED: "N\xE3o foi poss\xEDvel publicar sinal de envio da nova outbox. O cron job continuar\xE1 funcionando como fallback.",
@@ -335,14 +342,14 @@ var OUTBOX_LOGS = {
   RETENTION_CRON_ERROR: "Cron de reten\xE7\xE3o: erro inesperado."
 };
 
-// src/lib/logger/index.ts
+// src/infra/logger/index.ts
 var import_pino = __toESM(require("pino"));
 
-// src/lib/async-local-storage/index.ts
+// src/infra/logger/async-local-storage/index.ts
 var import_node_async_hooks = require("async_hooks");
 var asyncLocalStorage = new import_node_async_hooks.AsyncLocalStorage();
 
-// src/lib/logger/index.ts
+// src/infra/logger/index.ts
 var ERROR_STACK_BREADCRUMB_LINES = 6;
 function getRequestId() {
   return asyncLocalStorage.getStore()?.requestId;
@@ -410,10 +417,10 @@ var loggerConfig = isDev ? {
 } : baseConfig;
 var logger = isDev ? (0, import_pino.default)(loggerConfig) : (0, import_pino.default)(baseConfig, (0, import_pino.multistream)(prodStreams));
 
-// src/lib/redis/connections/redis-bullMQ-connection.ts
+// src/infra/redis/connections/redis-bullMQ-connection.ts
 var import_ioredis = __toESM(require("ioredis"));
 
-// src/messages/constants/logs/redis.ts
+// src/common/messages/constants/logs/redis.ts
 var REDIS_LOGS = {
   BULLMQ_UNEXPECTED_ERROR: "Erro inesperado na conex\xE3o Redis do BullMQ",
   CACHE_UNEXPECTED_ERROR: "Erro inesperado na conex\xE3o Redis do cache",
@@ -423,7 +430,7 @@ var REDIS_LOGS = {
   CONNECTION_RECOVERED: "Conex\xE3o Redis restabelecida"
 };
 
-// src/lib/redis/connections/redis-outage-logger.ts
+// src/infra/redis/connections/redis-outage-logger.ts
 var CONNECTIVITY_ERROR_CODES = /* @__PURE__ */ new Set([
   "ECONNREFUSED",
   "ECONNRESET",
@@ -523,7 +530,7 @@ var RedisOutageLogger = class {
   }
 };
 
-// src/lib/redis/connections/attach-outage-logging.ts
+// src/infra/redis/connections/attach-outage-logging.ts
 function attachOutageLogging(redis, subsystem, unexpectedErrorMessage) {
   const outageLogger = new RedisOutageLogger({
     subsystem,
@@ -559,12 +566,16 @@ function reportError(outageLogger, subsystem, unexpectedErrorMessage, error) {
   );
 }
 
-// src/lib/redis/connections/redis-bullMQ-connection.ts
+// src/infra/redis/connections/redis-wire-protocol.ts
+var REDIS_WIRE_PROTOCOL = 2;
+
+// src/infra/redis/connections/redis-bullMQ-connection.ts
 function createRedisBullMQConnection() {
   const redis = new import_ioredis.default({
     host: env.REDIS_HOST,
     port: env.REDIS_PORT,
     password: env.REDIS_PASSWORD || void 0,
+    protocol: REDIS_WIRE_PROTOCOL,
     maxRetriesPerRequest: null,
     // Obrigatório para BullMQ
     // === CORREÇÃO DE INFRAESTRUTURA (DOCKER) ===
@@ -604,7 +615,7 @@ function attachRedisLogger(redis, context) {
   });
 }
 
-// src/lib/redis/connections/redis-cache-connection.ts
+// src/infra/redis/connections/redis-cache-connection.ts
 var import_ioredis2 = __toESM(require("ioredis"));
 var MAX_RECONNECT_ATTEMPTS = 2;
 var RECONNECT_BACKOFF_STEP_MS = 50;
@@ -614,6 +625,7 @@ function createRedisCacheConnection() {
     host: env.REDIS_HOST,
     port: env.REDIS_PORT,
     password: env.REDIS_PASSWORD || void 0,
+    protocol: REDIS_WIRE_PROTOCOL,
     commandTimeout: 1e3,
     connectTimeout: 2e3,
     enableOfflineQueue: true,
@@ -627,21 +639,22 @@ function createRedisCacheConnection() {
   return redis;
 }
 
-// src/lib/redis/connections/redis-rate-limiter-connection.ts
+// src/infra/redis/connections/redis-rate-limiter-connection.ts
 var import_ioredis3 = __toESM(require("ioredis"));
 
-// src/lib/redis/connections/redis-outbox-signal-connection.ts
+// src/infra/redis/connections/redis-outbox-signal-connection.ts
 var import_ioredis4 = __toESM(require("ioredis"));
 var baseConfig2 = {
   host: env.REDIS_HOST,
   port: env.REDIS_PORT,
   password: env.REDIS_PASSWORD || void 0,
+  protocol: REDIS_WIRE_PROTOCOL,
   lazyConnect: true,
   family: 4
   // force IPv4
 };
 
-// src/lib/redis/clients/clients.ts
+// src/infra/redis/clients/clients.ts
 var redisCacheInstance = null;
 var redisRateLimitInstance = null;
 var redisForQueueInstance = null;
@@ -676,10 +689,10 @@ async function closeAllRedisConnections() {
   );
 }
 
-// src/lib/queue/maintenance-queue.ts
+// src/infra/outbox/queue/maintenance-queue.ts
 var import_bullmq = require("bullmq");
 
-// src/messages/constants/workers/workers.ts
+// src/common/messages/constants/workers/workers.ts
 var WORKER_CONSTANTS = {
   MAIL: {
     CONCURRENCY_LIMIT: 5,
@@ -719,7 +732,7 @@ var WORKER_CONSTANTS = {
   }
 };
 
-// src/lib/queue/maintenance-queue.ts
+// src/infra/outbox/queue/maintenance-queue.ts
 var maintenanceQueueInstance = null;
 function getMaintenanceQueue() {
   if (!maintenanceQueueInstance) {
@@ -744,7 +757,7 @@ function getMaintenanceQueue() {
   return maintenanceQueueInstance;
 }
 
-// src/lib/infra/jobs/maintenance-scheduler.ts
+// src/infra/outbox/jobs/maintenance-scheduler.ts
 var MAINTENANCE_SCHEDULES = [
   {
     schedulerId: QUEUE.SCHEDULER_IDS.FIVE_MIN_SWEEP,
@@ -783,10 +796,10 @@ async function startMaintenanceScheduler(queue = getMaintenanceQueue()) {
   logger.info(OUTBOX_LOGS.SCHEDULER_CONFIGURED);
 }
 
-// src/lib/infra/jobs/maintenance-worker.ts
+// src/infra/outbox/jobs/maintenance-worker.ts
 var import_bullmq2 = require("bullmq");
 
-// src/lib/sentry/capture.ts
+// src/infra/sentry/capture.ts
 var import_node2 = require("@sentry/node");
 function captureError(error, context = {}) {
   if (!(0, import_node2.isInitialized)()) return;
@@ -801,10 +814,10 @@ function captureError(error, context = {}) {
   });
 }
 
-// src/lib/metrics/outbox-metrics.ts
+// src/infra/metrics/outbox-metrics.ts
 var import_prom_client2 = require("prom-client");
 
-// src/lib/metrics/index.ts
+// src/infra/metrics/index.ts
 var import_prom_client = require("prom-client");
 var registry = null;
 var initialized = false;
@@ -818,7 +831,7 @@ function getRegistry() {
   return registry;
 }
 
-// src/lib/metrics/outbox-metrics.ts
+// src/infra/metrics/outbox-metrics.ts
 var registry2 = getRegistry();
 var collectMetricsOutboxEventsDispatched = registry2 ? new import_prom_client2.Counter({
   name: "outbox_events_dispatched_total",
@@ -895,7 +908,7 @@ var collectMetricsOutboxDispatchEnqueueFailed = registry2 ? new import_prom_clie
   registers: [registry2]
 }) : null;
 
-// src/messages/constants/analytics/analytics.ts
+// src/common/messages/constants/analytics/analytics.ts
 var ANALYTICS_CONSTANTS = {
   LOCK_KEYS: {
     ANALYTICS_RETENTION: "lock:analytics-retention"
@@ -922,7 +935,7 @@ var ANALYTICS_LOGS = {
   RETENTION_DONE: "Varredura de reten\xE7\xE3o de analytics conclu\xEDda"
 };
 
-// src/lib/infra/jobs/maintenance-worker.ts
+// src/infra/outbox/jobs/maintenance-worker.ts
 function fiveMinSweepPhases({ processor, maintenance }) {
   return [
     {
@@ -1069,7 +1082,7 @@ function startMaintenanceWorker(deps) {
   return worker2;
 }
 
-// src/messages/constants/outbox/outbox.ts
+// src/common/messages/constants/outbox/outbox.ts
 var OUTBOX_CONSTANTS = {
   LOCK_KEYS: {
     OUTBOX_PROCESSOR: "lock:outbox-processor",
@@ -1108,10 +1121,10 @@ var OUTBOX_CONSTANTS = {
   }
 };
 
-// src/lib/queue/mail-queue.ts
+// src/infra/mail/queue/mail-queue.ts
 var import_bullmq3 = require("bullmq");
 
-// src/messages/constants/logs/worker.ts
+// src/common/messages/constants/logs/worker.ts
 var WORKER_LOGS = {
   BATCH_ALREADY_SENT: "Lote j\xE1 enviado anteriormente. Limpando DB e abortando duplicata.",
   BULLMQ_NETWORK_GLITCH: "Falha de rede interna do BullMQ ap\xF3s processamento. Ignorando.",
@@ -1127,7 +1140,7 @@ var WORKER_LOGS = {
   JOB_DATA_UPDATE_FAILED: "Falha ao atualizar o payload do job no BullMQ ap\xF3s envio parcial; a re-tentativa interna usar\xE1 o lote completo."
 };
 
-// src/lib/queue/mail-queue.ts
+// src/infra/mail/queue/mail-queue.ts
 var mailQueueInstance = null;
 function getMailQueue() {
   if (!mailQueueInstance) {
@@ -1153,7 +1166,7 @@ function getMailQueue() {
   return mailQueueInstance;
 }
 
-// src/messages/constants/logs/distributed-lock.ts
+// src/common/messages/constants/logs/distributed-lock.ts
 var LOCK_LOGS = {
   ACQUIRE_FAILED: "Falha ao tentar adquirir Distributed Lock",
   RENEW_FAILED: "Falha ao tentar renovar Distributed Lock",
@@ -1162,10 +1175,10 @@ var LOCK_LOGS = {
   RELEASE_FAILED: "Falha ao liberar Distributed Lock (ele expirar\xE1 sozinho pelo TTL)"
 };
 
-// src/lib/infra/distributed-lock/distributed-lock.ts
+// src/infra/distributed-lock/distributed-lock.ts
 var import_node_crypto = require("crypto");
 
-// src/lib/metrics/lock-metrics.ts
+// src/infra/metrics/lock-metrics.ts
 var import_prom_client3 = require("prom-client");
 var registry3 = getRegistry();
 var collectMetricsLockAcquired = registry3 ? new import_prom_client3.Counter({
@@ -1206,7 +1219,7 @@ var collectMetricsLockDuration = registry3 ? new import_prom_client3.Histogram({
   registers: [registry3]
 }) : null;
 
-// src/lib/infra/distributed-lock/distributed-lock.ts
+// src/infra/distributed-lock/distributed-lock.ts
 var lockHoldStart = /* @__PURE__ */ new Map();
 var RELEASE_SCRIPT = `
   if redis.call("get", KEYS[1]) == ARGV[1] then
@@ -1344,7 +1357,7 @@ function observeHoldDuration(key, token) {
   lockHoldStart.delete(token);
 }
 
-// src/lib/infra/distributed-lock/with-distributed-lock.ts
+// src/infra/distributed-lock/with-distributed-lock.ts
 async function withDistributedLock(params) {
   const { lockKey, ttlMs, errorMessage, skippedMessage, work } = params;
   let lockToken = null;
@@ -1368,7 +1381,7 @@ async function withDistributedLock(params) {
   }
 }
 
-// src/core/shared/result.ts
+// src/common/utils/result.ts
 var ok = (value) => ({
   success: true,
   value
@@ -1381,7 +1394,7 @@ function isErr(result) {
   return !result.success;
 }
 
-// src/lib/infra/jobs/outbox-processor.ts
+// src/infra/outbox/jobs/outbox-processor.ts
 var OutboxProcessor = class {
   constructor(outboxRepository, dispatchRegistry) {
     this.outboxRepository = outboxRepository;
@@ -1549,7 +1562,7 @@ function isExpired(event) {
   return Boolean(event.expiresAt) && new Date(event.expiresAt).getTime() <= Date.now();
 }
 
-// src/lib/infra/jobs/outbox-maintenance.ts
+// src/infra/outbox/jobs/outbox-maintenance.ts
 var import_ms2 = __toESM(require("ms"));
 var OutboxMaintenance = class {
   constructor(outboxRepository) {
@@ -1665,7 +1678,7 @@ function reportPurge(totalDeleted, totalByStatus) {
   logger.info({ deleted: totalDeleted, byStatus: totalByStatus }, OUTBOX_LOGS.RETENTION_PURGED);
 }
 
-// src/lib/metrics/analytics-metrics.ts
+// src/infra/metrics/analytics-metrics.ts
 var import_prom_client4 = require("prom-client");
 var registry4 = getRegistry();
 var collectMetricsAnalyticsRetentionDeleted = registry4 ? new import_prom_client4.Counter({
@@ -1686,7 +1699,7 @@ var collectMetricsAnalyticsCookieSupersededSecret = registry4 ? new import_prom_
   registers: [registry4]
 }) : null;
 
-// src/lib/infra/jobs/analytics-retention.ts
+// src/infra/outbox/jobs/analytics-retention.ts
 var import_ms3 = __toESM(require("ms"));
 var AnalyticsRetention = class {
   constructor(analyticsRepository) {
@@ -1769,10 +1782,10 @@ var AnalyticsRetention = class {
   }
 };
 
-// src/lib/prisma/index.ts
+// src/infra/database/prisma/index.ts
 var import_client = require("@prisma/client");
 
-// src/lib/prisma/helpers/configuration.ts
+// src/infra/database/prisma/helpers/configuration.ts
 var import_adapter_pg = require("@prisma/adapter-pg");
 var import_pg = require("pg");
 var pool = new import_pg.Pool({
@@ -1784,13 +1797,13 @@ var pool = new import_pg.Pool({
 });
 var adapter = new import_adapter_pg.PrismaPg(pool);
 
-// src/lib/prisma/index.ts
+// src/infra/database/prisma/index.ts
 var prisma = new import_client.PrismaClient({
   adapter,
   log: env.LOG_LEVEL === "debug" ? ["query", "info", "warn", "error"] : []
 });
 
-// src/errors/app-error.ts
+// src/common/errors/app-error.ts
 var AppError = class extends Error {
   type;
   body;
@@ -1828,7 +1841,7 @@ var AppError = class extends Error {
   }
 };
 
-// src/errors/infrastructure-error.ts
+// src/common/errors/infrastructure-error.ts
 var InfrastructureError = class extends AppError {
   originalError;
   constructor(detail, originalError, type = "INTERNAL_SERVER_ERROR" /* INTERNAL_SERVER_ERROR */, failureMode, telemetryReason) {
@@ -1840,7 +1853,7 @@ var InfrastructureError = class extends AppError {
   }
 };
 
-// src/messages/errors/infrastructure.ts
+// src/common/messages/errors/infrastructure.ts
 var INFRA_ERRORS = {
   SERVICE_BUSY: {
     code: "SERVICE_BUSY",
@@ -1868,7 +1881,7 @@ var INFRA_ERRORS = {
   }
 };
 
-// src/errors/infrastructure/database-query-error.ts
+// src/common/errors/infrastructure/database-query-error.ts
 var DatabaseQueryError = class extends InfrastructureError {
   constructor(originalError) {
     super(INFRA_ERRORS.DATABASE_QUERY_FAILURE, originalError, "INTERNAL_SERVER_ERROR" /* INTERNAL_SERVER_ERROR */);
@@ -1876,7 +1889,7 @@ var DatabaseQueryError = class extends InfrastructureError {
   }
 };
 
-// src/core/projections/analytics-session-attributes.ts
+// src/modules/analytics/presenters/projections/analytics-session-attributes.ts
 var OPTIONAL_SESSION_FIELDS = [
   "userId",
   "ipAddress",
@@ -1910,7 +1923,7 @@ function toEventAttributes(data) {
   };
 }
 
-// src/repositories/prisma/prisma-analytics-repository.ts
+// src/modules/analytics/repositories/prisma-analytics.repository.ts
 var PrismaAnalyticsRepository = class {
   async upsertVisitor(data) {
     try {
@@ -2108,7 +2121,7 @@ function sessionsToClaim(data) {
   return data.sessionId === null ? { sessionId: "" } : { sessionId: data.sessionId };
 }
 
-// src/core/types/outbox/outbox-event-input.ts
+// src/infra/outbox/interfaces/outbox-event-input.ts
 var OUTBOX_EVENT_TYPES = {
   FORM_SUBMISSION_CREATED: "FormSubmissionCreated",
   // The name of an outbox EVENT TYPE, not a credential — the heuristic pairs
@@ -2118,14 +2131,14 @@ var OUTBOX_EVENT_TYPES = {
   PASSWORD_RESET_REQUESTED: "PasswordResetRequested"
 };
 
-// src/templates/contact-user/contact-user-subject-text.ts
+// src/infra/mail/templates/contact-user/contact-user-subject-text.ts
 function contactUserSubjectTextTemplate(name) {
   return `
             Gra\xE7a e paz, ${name}. Ficamos felizes com o seu contato!
         `;
 }
 
-// src/templates/contact-user/contact-user-text.ts
+// src/infra/mail/templates/contact-user/contact-user-text.ts
 function contactUserTextTemplate(name) {
   return `
             Gra\xE7a e paz, ${name}! 
@@ -2135,10 +2148,10 @@ function contactUserTextTemplate(name) {
         `;
 }
 
-// src/templates/react/contact-user.tsx
+// src/infra/mail/templates/react/contact-user.tsx
 var import_components2 = require("@react-email/components");
 
-// src/templates/react/layout.tsx
+// src/infra/mail/templates/react/layout.tsx
 var import_components = require("@react-email/components");
 var import_jsx_runtime = require("react/jsx-runtime");
 function EmailLayout({ headerTitle, children, footerContent }) {
@@ -2152,7 +2165,7 @@ function EmailLayout({ headerTitle, children, footerContent }) {
   ] }) });
 }
 
-// src/templates/react/contact-user.tsx
+// src/infra/mail/templates/react/contact-user.tsx
 var import_jsx_runtime2 = require("react/jsx-runtime");
 function ContactUserEmail({ name }) {
   return /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
@@ -2178,26 +2191,28 @@ function ContactUserEmail({ name }) {
   );
 }
 
-// src/templates/contact-staff/contact-staff-subject-text.ts
+// src/infra/mail/templates/contact-staff/contact-staff-subject-text.ts
 function contactStaffSubjectTextTemplate() {
   return `
             Novo formul\xE1rio enviado
         `;
 }
 
-// src/templates/contact-staff/contact-staff-text.ts
-function contactStaffTextTemplate(name, email, ipAddress) {
+// src/infra/mail/templates/contact-staff/contact-staff-text.ts
+function contactStaffTextTemplate(name, email, ipAddress, phone) {
+  const phoneSection = phone ? `
+Telefone: ${phone}` : "";
   const ipSection = ipAddress ? `
 IP de origem: ${ipAddress}` : "";
   return `
-            ${name} <${email}> enviou um formul\xE1rio.${ipSection}
+            ${name} <${email}> enviou um formul\xE1rio.${phoneSection}${ipSection}
         `;
 }
 
-// src/templates/react/contact-staff.tsx
+// src/infra/mail/templates/react/contact-staff.tsx
 var import_components3 = require("@react-email/components");
 var import_jsx_runtime3 = require("react/jsx-runtime");
-function ContactStaffEmail({ name, lastName, email, ipAddress }) {
+function ContactStaffEmail({ name, lastName, email, phone, ipAddress }) {
   return /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(EmailLayout, { headerTitle: "Boas not\xEDcias!", children: [
     /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(import_components3.Heading, { className: "text-[20px] font-semibold text-gray-800 text-center mb-[20px]", children: "Um novo formul\xE1rio acaba de ser enviado!" }),
     /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_components3.Section, { className: "text-[16px] text-gray-700 space-y-2", children: [
@@ -2213,6 +2228,11 @@ function ContactStaffEmail({ name, lastName, email, ipAddress }) {
         " ",
         email
       ] }),
+      phone && /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_components3.Text, { className: "m-0", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("strong", { children: "Telefone:" }),
+        " ",
+        phone
+      ] }),
       ipAddress && /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_components3.Text, { className: "m-0", children: [
         /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("strong", { children: "IP de origem:" }),
         " ",
@@ -2222,7 +2242,7 @@ function ContactStaffEmail({ name, lastName, email, ipAddress }) {
   ] });
 }
 
-// src/errors/domain-error.ts
+// src/common/errors/domain-error.ts
 var DomainError = class extends AppError {
   // eslint-disable-next-line @typescript-eslint/no-useless-constructor
   constructor(detail, type, failureMode, telemetryReason) {
@@ -2230,20 +2250,51 @@ var DomainError = class extends AppError {
   }
 };
 
-// src/messages/errors/forms.ts
+// src/common/messages/errors/forms.ts
 var INVALID_FORM_PAYLOAD_ERROR_FN = (fieldName) => ({
   code: "INVALID_FORM_PAYLOAD",
   message: fieldName ? `Payload do formul\xE1rio inv\xE1lido: campo '${fieldName}' possui valor inesperado.` : "Payload do formul\xE1rio inv\xE1lido: um ou mais campos possuem valores inesperados."
 });
 
-// src/use-cases/errors/forms/invalid-form-payload-error.ts
+// src/modules/forms/errors/invalid-form-payload-error.ts
 var InvalidFormPayloadError = class extends DomainError {
   constructor(fieldName) {
     super(INVALID_FORM_PAYLOAD_ERROR_FN(fieldName), "BAD_REQUEST" /* BAD_REQUEST */);
   }
 };
 
-// src/use-cases/forms/strategies/form-payload-fields.ts
+// src/common/utils/phone.ts
+var import_zod3 = __toESM(require("zod"));
+var BRAZIL_AREA_CODES = new Set(
+  [
+    "11 12 13 14 15 16 17 18 19",
+    "21 22 24 27 28",
+    "31 32 33 34 35 37 38",
+    "41 42 43 44 45 46 47 48 49",
+    "51 53 54 55",
+    "61 62 63 64 65 66 67 68 69",
+    "71 73 74 75 77 79",
+    "81 82 83 84 85 86 87 88 89",
+    "91 92 93 94 95 96 97 98 99"
+  ].join(" ").split(" ")
+);
+var MOBILE = /^\d{2}9\d{8}$/;
+var LANDLINE = /^\d{2}[2-5]\d{7}$/;
+var INVALID_PHONE_MESSAGE = "Telefone inv\xE1lido. Informe um n\xFAmero brasileiro com DDD.";
+function normalizePhone(phone) {
+  return phone.replace(/\D/g, "");
+}
+function isValidBrazilPhone(digits) {
+  return BRAZIL_AREA_CODES.has(digits.slice(0, 2)) && (MOBILE.test(digits) || LANDLINE.test(digits));
+}
+function formatPhone(digits) {
+  if (!isValidBrazilPhone(digits)) return digits;
+  const split = digits.length - 4;
+  return `(${digits.slice(0, 2)}) ${digits.slice(2, split)}-${digits.slice(split)}`;
+}
+var optionalPhoneSchema = import_zod3.default.string().transform(normalizePhone).refine((digits) => digits === "" || isValidBrazilPhone(digits), { message: INVALID_PHONE_MESSAGE }).transform((digits) => digits || void 0).optional();
+
+// src/modules/forms/strategies/form-payload-fields.ts
 function requireStringField(value, fieldName) {
   if (typeof value === "string") {
     return ok(value);
@@ -2258,6 +2309,9 @@ function optionalStringField(value, fieldName) {
 }
 function optionalIpAddress(form) {
   return typeof form.ipAddress === "string" ? form.ipAddress : void 0;
+}
+function optionalPhone(form) {
+  return typeof form.phone === "string" ? formatPhone(form.phone) : void 0;
 }
 function requireSubmitterIdentity(form) {
   const emailResult = requireStringField(form.email, "form.email");
@@ -2296,11 +2350,12 @@ function extractContactStaffData(form) {
   return ok({
     ...identityResult.value,
     lastName: lastNameResult.value,
+    phone: optionalPhone(form),
     ipAddress: optionalIpAddress(form)
   });
 }
 
-// src/use-cases/forms/strategies/contact-email-strategy.ts
+// src/modules/forms/strategies/contact-email.strategy.ts
 var import_render = require("@react-email/render");
 var import_react = __toESM(require("react"));
 var ContactEmailStrategy = class {
@@ -2315,26 +2370,26 @@ var ContactEmailStrategy = class {
   async buildStaffEmail(form) {
     const dataResult = extractContactStaffData(form);
     if (isErr(dataResult)) return dataResult;
-    const { email, name, lastName, ipAddress } = dataResult.value;
+    const { email, name, lastName, phone, ipAddress } = dataResult.value;
     return ok(
       buildStaffMailJob({
         type: "contact",
         subject: contactStaffSubjectTextTemplate(),
-        message: contactStaffTextTemplate(name, email, ipAddress),
-        html: await (0, import_render.render)(import_react.default.createElement(ContactStaffEmail, { name, lastName, email, ipAddress }))
+        message: contactStaffTextTemplate(name, email, ipAddress, phone),
+        html: await (0, import_render.render)(import_react.default.createElement(ContactStaffEmail, { name, lastName, email, phone, ipAddress }))
       })
     );
   }
 };
 
-// src/templates/decision-for-christ-user/decision-for-christ-user-subject-text.ts
+// src/infra/mail/templates/decision-for-christ-user/decision-for-christ-user-subject-text.ts
 function decisionForChristUserSubjectText() {
   return `
         Parab\xE9ns pela sua decis\xE3o por Cristo!
     `;
 }
 
-// src/templates/decision-for-christ-user/decision-for-christ-user-text.ts
+// src/infra/mail/templates/decision-for-christ-user/decision-for-christ-user-text.ts
 function decisionForChristUserTextTemplate(name) {
   return `
         Ol\xE1 ${name}, 
@@ -2343,7 +2398,7 @@ function decisionForChristUserTextTemplate(name) {
     `;
 }
 
-// src/templates/react/decision-for-christ-user.tsx
+// src/infra/mail/templates/react/decision-for-christ-user.tsx
 var import_components4 = require("@react-email/components");
 var import_jsx_runtime4 = require("react/jsx-runtime");
 function DecisionForChristUserEmail({ name }) {
@@ -2358,29 +2413,32 @@ function DecisionForChristUserEmail({ name }) {
   ] }) });
 }
 
-// src/templates/decision-for-christ-staff/decision-for-christ-staff-subject-text.ts
+// src/infra/mail/templates/decision-for-christ-staff/decision-for-christ-staff-subject-text.ts
 function decisionForChristStaffSubjectText() {
   return `
       Nova decis\xE3o por Cristo registrada
     `;
 }
 
-// src/templates/decision-for-christ-staff/decision-for-christ-staff-text.ts
-function decisionForChristStaffTextTemplate(name, email, ipAddress) {
+// src/infra/mail/templates/decision-for-christ-staff/decision-for-christ-staff-text.ts
+function decisionForChristStaffTextTemplate(name, email, ipAddress, phone) {
+  const phoneSection = phone ? `
+Telefone: ${phone}` : "";
   const ipSection = ipAddress ? `
 IP de origem: ${ipAddress}` : "";
   return `
-            ${name} <${email}> aceitou a Cristo.${ipSection}
+            ${name} <${email}> aceitou a Cristo.${phoneSection}${ipSection}
         `;
 }
 
-// src/templates/react/decision-for-christ-staff.tsx
+// src/infra/mail/templates/react/decision-for-christ-staff.tsx
 var import_components5 = require("@react-email/components");
 var import_jsx_runtime5 = require("react/jsx-runtime");
 function DecisionForChristStaffEmail({
   name,
   lastName,
   email,
+  phone,
   location,
   ipAddress
 }) {
@@ -2399,6 +2457,11 @@ function DecisionForChristStaffEmail({
         " ",
         email
       ] }),
+      phone && /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("li", { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("strong", { children: "Telefone:" }),
+        " ",
+        phone
+      ] }),
       /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("li", { children: [
         /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("strong", { children: "Local:" }),
         " ",
@@ -2413,7 +2476,7 @@ function DecisionForChristStaffEmail({
   ] }) });
 }
 
-// src/use-cases/forms/strategies/decision-for-christ-email-strategy.ts
+// src/modules/forms/strategies/decision-for-christ-email.strategy.ts
 var import_render2 = require("@react-email/render");
 var import_react2 = __toESM(require("react"));
 var DecisionForChristEmailStrategy = class {
@@ -2436,20 +2499,21 @@ var DecisionForChristEmailStrategy = class {
     const lastName = lastNameResult.value;
     const location = locationResult.value;
     const ipAddress = optionalIpAddress(form);
+    const phone = optionalPhone(form);
     return ok(
       buildStaffMailJob({
         type: "decision-for-Christ",
         subject: decisionForChristStaffSubjectText(),
-        message: decisionForChristStaffTextTemplate(name, email, ipAddress),
+        message: decisionForChristStaffTextTemplate(name, email, ipAddress, phone),
         html: await (0, import_render2.render)(
-          import_react2.default.createElement(DecisionForChristStaffEmail, { name, lastName, email, location, ipAddress })
+          import_react2.default.createElement(DecisionForChristStaffEmail, { name, lastName, email, phone, location, ipAddress })
         )
       })
     );
   }
 };
 
-// src/use-cases/forms/strategies/form-submission-dispatch-strategy.ts
+// src/modules/forms/strategies/form-submission-dispatch.strategy.ts
 var FormSubmissionDispatchStrategy = class {
   async buildDispatch(event) {
     const payload = event.payload;
@@ -2466,20 +2530,20 @@ var FormSubmissionDispatchStrategy = class {
   }
 };
 
-// src/messages/errors/password-reset.ts
+// src/common/messages/errors/password-reset.ts
 var INVALID_PASSWORD_RESET_PAYLOAD_ERROR_FN = (fieldName) => ({
   code: "INVALID_PASSWORD_RESET_PAYLOAD",
   message: fieldName ? `Payload de reset de senha inv\xE1lido: campo '${fieldName}' possui valor inesperado.` : "Payload de reset de senha inv\xE1lido: um ou mais campos possuem valores inesperados."
 });
 
-// src/use-cases/errors/invalid-password-reset-payload-error.ts
+// src/modules/auth/errors/invalid-password-reset-payload-error.ts
 var InvalidPasswordResetPayloadError = class extends DomainError {
   constructor(fieldName) {
     super(INVALID_PASSWORD_RESET_PAYLOAD_ERROR_FN(fieldName), "BAD_REQUEST" /* BAD_REQUEST */);
   }
 };
 
-// src/messages/constants/email/email.ts
+// src/common/messages/constants/email/email.ts
 var EMAIL_CONSTANTS = {
   PASSWORD_RECOVERY_SUBJECT: "Recupera\xE7\xE3o de senha",
   PASSWORD_RESET_GENERIC_MESSAGE: "Se o usu\xE1rio existir, voc\xEA receber\xE1 um e-mail com instru\xE7\xF5es para redefinir a senha."
@@ -2490,7 +2554,7 @@ var EMAIL_LOGS = {
   SMTP_CIRCUIT_OPENED: "Circuito do SMTP aberto ap\xF3s falhas consecutivas; envios falhar\xE3o r\xE1pido e o transportador ser\xE1 recriado."
 };
 
-// src/messages/constants/auth/password-reset.ts
+// src/common/messages/constants/auth/password-reset.ts
 var PASSWORD_RESET_CONSTANTS = {
   /** Janela de validade do token — também impressa nos templates de e-mail. */
   TOKEN_EXPIRES_IN_MINUTES: 15,
@@ -2504,7 +2568,7 @@ var PASSWORD_RESET_CONSTANTS = {
   JOB_BACKOFF_DELAY_MS: 3e4
 };
 
-// src/templates/forgot-password/forgot-password-text.ts
+// src/infra/mail/templates/forgot-password/forgot-password-text.ts
 function forgotPasswordTextTemplate(userName, token) {
   const url = `${env.FRONTEND_URL}/reset-password/${token}`;
   const appName = env.APP_NAME;
@@ -2524,7 +2588,7 @@ Equipe ${appName}
   `.trim();
 }
 
-// src/templates/react/forgot-password.tsx
+// src/infra/mail/templates/react/forgot-password.tsx
 var import_components6 = require("@react-email/components");
 var import_jsx_runtime6 = require("react/jsx-runtime");
 function ForgotPasswordEmail({
@@ -2568,7 +2632,7 @@ function ForgotPasswordEmail({
   ] }) });
 }
 
-// src/use-cases/users/strategies/password-reset-dispatch-strategy.ts
+// src/modules/auth/strategies/password-reset-dispatch.strategy.ts
 var import_render3 = require("@react-email/render");
 var import_react3 = __toESM(require("react"));
 var PasswordResetDispatchStrategy = class {
@@ -2618,7 +2682,7 @@ var PasswordResetDispatchStrategy = class {
   }
 };
 
-// src/messages/errors/outbox.ts
+// src/common/messages/errors/outbox.ts
 var OUTBOX_ERRORS = {
   EVENT_NOT_FOUND: {
     code: "OUTBOX_EVENT_NOT_FOUND",
@@ -2634,14 +2698,14 @@ var UNKNOWN_OUTBOX_EVENT_TYPE_ERROR_FN = (eventType) => ({
   message: `Nenhuma estrat\xE9gia de despacho registrada para o tipo de evento '${eventType}'.`
 });
 
-// src/lib/errors/outbox/unknown-outbox-event-type-error.ts
+// src/infra/outbox/errors/unknown-outbox-event-type-error.ts
 var UnknownOutboxEventTypeError = class extends InfrastructureError {
   constructor(eventType) {
     super(UNKNOWN_OUTBOX_EVENT_TYPE_ERROR_FN(eventType));
   }
 };
 
-// src/lib/infra/jobs/outbox-dispatch-strategy-registry.ts
+// src/infra/outbox/jobs/outbox-dispatch-strategy-registry.ts
 var OutboxDispatchStrategyRegistry = class {
   strategies;
   constructor(entries) {
@@ -2656,7 +2720,7 @@ var OutboxDispatchStrategyRegistry = class {
   }
 };
 
-// src/lib/infra/jobs/make-outbox-dispatch-registry.ts
+// src/infra/outbox/jobs/make-outbox-dispatch-registry.ts
 function makeOutboxDispatchStrategyRegistry() {
   return new OutboxDispatchStrategyRegistry([
     [OUTBOX_EVENT_TYPES.FORM_SUBMISSION_CREATED, new FormSubmissionDispatchStrategy()],
@@ -2664,7 +2728,7 @@ function makeOutboxDispatchStrategyRegistry() {
   ]);
 }
 
-// src/messages/errors/system.ts
+// src/common/messages/errors/system.ts
 var SYSTEM_ERRORS = {
   ASYNC_LOCAL_STORAGE_NOT_INITIALIZED: {
     code: "ASYNC_LOCAL_STORAGE_NOT_INITIALIZED",
@@ -2672,7 +2736,7 @@ var SYSTEM_ERRORS = {
   }
 };
 
-// src/errors/system-error.ts
+// src/common/errors/system-error.ts
 var SystemError = class extends AppError {
   // eslint-disable-next-line @typescript-eslint/no-useless-constructor
   constructor(detail, type) {
@@ -2680,14 +2744,14 @@ var SystemError = class extends AppError {
   }
 };
 
-// src/lib/errors/async-local-storage/async-local-storage-not-initialized-error.ts
+// src/infra/logger/errors/async-local-storage-not-initialized-error.ts
 var AsyncLocalStorageNotInitializedError = class extends SystemError {
   constructor() {
     super(SYSTEM_ERRORS.ASYNC_LOCAL_STORAGE_NOT_INITIALIZED, "INTERNAL_SERVER_ERROR" /* INTERNAL_SERVER_ERROR */);
   }
 };
 
-// src/lib/prisma/helpers/database-context.ts
+// src/infra/database/prisma/helpers/database-context.ts
 var DatabaseContext = class {
   constructor(prisma2 = prisma) {
     this.prisma = prisma2;
@@ -2742,10 +2806,10 @@ var DatabaseContext = class {
   }
 };
 
-// src/lib/workers/mail-worker.ts
+// src/infra/mail/workers/mail-worker.ts
 var import_bullmq4 = require("bullmq");
 
-// src/messages/errors/queue.ts
+// src/common/messages/errors/queue.ts
 var QUEUE_ERRORS = {
   JOB_ALREADY_PROCESSING: {
     code: "JOB_ALREADY_PROCESSING",
@@ -2757,14 +2821,14 @@ var QUEUE_ERRORS = {
   }
 };
 
-// src/lib/errors/queue/smtp-dispatch-error.ts
+// src/infra/mail/errors/smtp-dispatch-error.ts
 var SmtpDispatchError = class extends InfrastructureError {
   constructor(originalError) {
     super(QUEUE_ERRORS.SMTP_DISPATCH_FAILED, originalError);
   }
 };
 
-// src/use-cases/email/send-email.ts
+// src/infra/mail/services/send-email.service.ts
 var SendEmailUseCase = class {
   constructor(mailSender2) {
     this.mailSender = mailSender2;
@@ -2786,7 +2850,7 @@ var SendEmailUseCase = class {
   }
 };
 
-// src/lib/mail/nodemailer-mail-sender.ts
+// src/infra/mail/nodemailer-mail-sender.ts
 var import_nodemailer = __toESM(require("nodemailer"));
 var import_cockatiel = require("cockatiel");
 var NodemailerMailSender = class {
@@ -2877,20 +2941,20 @@ function createSmtpBreaker() {
   });
 }
 
-// src/use-cases/factories/make-send-email-use-case.ts
+// src/infra/mail/factories/make-send-email.service.ts
 var mailSender = new NodemailerMailSender();
 function makeSendEmailUseCase() {
   return new SendEmailUseCase(mailSender);
 }
 
-// src/lib/errors/queue/job-already-processing-error.ts
+// src/infra/mail/errors/job-already-processing-error.ts
 var JobAlreadyProcessingError = class extends InfrastructureError {
   constructor() {
     super(QUEUE_ERRORS.JOB_ALREADY_PROCESSING);
   }
 };
 
-// src/messages/constants/redis/redis.ts
+// src/common/messages/constants/redis/redis.ts
 var REDIS_CONSTANTS = {
   CHANNELS: {
     OUTBOX_SIGNAL: "outbox-signal"
@@ -2901,7 +2965,7 @@ var REDIS_CONSTANTS = {
   }
 };
 
-// src/lib/metrics/email-metrics.ts
+// src/infra/metrics/email-metrics.ts
 var import_prom_client5 = require("prom-client");
 var registry5 = getRegistry();
 var collectMetricsEmailsSent = registry5 ? new import_prom_client5.Counter({
@@ -2933,7 +2997,7 @@ var collectMetricsEmailsPermanentRejections = registry5 ? new import_prom_client
   registers: [registry5]
 }) : null;
 
-// src/lib/workers/mail-worker.ts
+// src/infra/mail/workers/mail-worker.ts
 function createMailJobProcessor(outboxRepository) {
   return async (job) => {
     const { publicId } = job.data;
@@ -3091,9 +3155,7 @@ function throwFirstFailure(failures) {
   if (firstFailure.status === "rejected") {
     throw firstFailure.reason;
   }
-  if (isErr(firstFailure.value)) {
-    throw firstFailure.value.error;
-  }
+  throw firstFailure.value.error;
 }
 function createJobFailureHandler(outboxRepository) {
   return async (job, err2) => {
@@ -3182,7 +3244,7 @@ function startMailWorker(outboxRepository) {
   return worker2;
 }
 
-// src/lib/workers/outbox-dispatch-worker.ts
+// src/infra/outbox/workers/outbox-dispatch-worker.ts
 var import_bullmq5 = require("bullmq");
 function createOutboxDispatchJobProcessor(processor) {
   return async (job) => {
@@ -3206,7 +3268,7 @@ function startOutboxDispatchWorker(processor) {
   });
 }
 
-// src/lib/queue/outbox-dispatch-queue.ts
+// src/infra/outbox/queue/outbox-dispatch-queue.ts
 var import_bullmq6 = require("bullmq");
 var outboxDispatchQueueInstance = null;
 function getOutboxDispatchQueue() {
@@ -3239,16 +3301,16 @@ async function closeOutboxDispatchQueue() {
   }
 }
 
-// src/repositories/prisma/prisma-outbox-event-repository.ts
+// src/infra/outbox/repositories/prisma-outbox-event.repository.ts
 var import_client2 = require("@prisma/client");
 var PrismaOutboxRepository = class {
-  constructor(dbContext, httpErrorMapper, infraErrorMapper) {
+  constructor(dbContext, domainErrorMapper, infraErrorMapper) {
     this.dbContext = dbContext;
-    this.httpErrorMapper = httpErrorMapper;
+    this.domainErrorMapper = domainErrorMapper;
     this.infraErrorMapper = infraErrorMapper;
   }
   dbContext;
-  httpErrorMapper;
+  domainErrorMapper;
   infraErrorMapper;
   async create(data) {
     try {
@@ -3262,7 +3324,7 @@ var PrismaOutboxRepository = class {
       });
       return ok(this.toEntity(outboxEvent));
     } catch (error) {
-      return err(this.httpErrorMapper.mapToKnownError(error));
+      return err(this.domainErrorMapper.map(error));
     }
   }
   async findPending(limit) {
@@ -3274,7 +3336,7 @@ var PrismaOutboxRepository = class {
       });
       return ok(events.map((e) => this.toEntity(e)));
     } catch (error) {
-      return err(this.infraErrorMapper.mapToKnownError(error));
+      return err(this.infraErrorMapper.map(error));
     }
   }
   async findStuck(stuckBefore, limit) {
@@ -3289,7 +3351,7 @@ var PrismaOutboxRepository = class {
       });
       return ok(events.map((e) => this.toEntity(e)));
     } catch (error) {
-      return err(this.infraErrorMapper.mapToKnownError(error));
+      return err(this.infraErrorMapper.map(error));
     }
   }
   async findFailed(limit) {
@@ -3301,7 +3363,7 @@ var PrismaOutboxRepository = class {
       });
       return ok(events.map((e) => this.toEntity(e)));
     } catch (error) {
-      return err(this.infraErrorMapper.mapToKnownError(error));
+      return err(this.infraErrorMapper.map(error));
     }
   }
   async retryFailed(publicId) {
@@ -3319,7 +3381,7 @@ var PrismaOutboxRepository = class {
       });
       return ok(result.count === 1);
     } catch (error) {
-      return err(this.infraErrorMapper.mapToKnownError(error));
+      return err(this.infraErrorMapper.map(error));
     }
   }
   async findByPublicId(publicId) {
@@ -3329,7 +3391,7 @@ var PrismaOutboxRepository = class {
       });
       return ok(event ? this.toEntity(event) : null);
     } catch (error) {
-      return err(this.infraErrorMapper.mapToKnownError(error));
+      return err(this.infraErrorMapper.map(error));
     }
   }
   async claim(filter) {
@@ -3348,7 +3410,7 @@ var PrismaOutboxRepository = class {
       });
       return ok(result.count === 1);
     } catch (error) {
-      return err(this.infraErrorMapper.mapToKnownError(error));
+      return err(this.infraErrorMapper.map(error));
     }
   }
   async updateStatus(publicId, status) {
@@ -3363,7 +3425,7 @@ var PrismaOutboxRepository = class {
       });
       return ok(void 0);
     } catch (error) {
-      return err(this.infraErrorMapper.mapToKnownError(error));
+      return err(this.infraErrorMapper.map(error));
     }
   }
   async updatePendingRecipients(publicId, pendingRecipients) {
@@ -3374,7 +3436,7 @@ var PrismaOutboxRepository = class {
       });
       return ok(void 0);
     } catch (error) {
-      return err(this.infraErrorMapper.mapToKnownError(error));
+      return err(this.infraErrorMapper.map(error));
     }
   }
   async delete(publicId) {
@@ -3387,7 +3449,7 @@ var PrismaOutboxRepository = class {
       if (error instanceof import_client2.Prisma.PrismaClientKnownRequestError && error.code === "P2025") {
         return ok(void 0);
       }
-      return err(this.infraErrorMapper.mapToKnownError(error));
+      return err(this.infraErrorMapper.map(error));
     }
   }
   async deleteExpired(now, batchSize) {
@@ -3406,7 +3468,7 @@ var PrismaOutboxRepository = class {
       });
       return ok(result.count);
     } catch (error) {
-      return err(this.infraErrorMapper.mapToKnownError(error));
+      return err(this.infraErrorMapper.map(error));
     }
   }
   async deleteOlderThan(cutoff, batchSize) {
@@ -3430,7 +3492,7 @@ var PrismaOutboxRepository = class {
       }
       return ok({ deleted: result.count, byStatus });
     } catch (error) {
-      return err(this.infraErrorMapper.mapToKnownError(error));
+      return err(this.infraErrorMapper.map(error));
     }
   }
   async deleteFailedOlderThan(cutoff, batchSize) {
@@ -3452,7 +3514,7 @@ var PrismaOutboxRepository = class {
       });
       return ok(result.count);
     } catch (error) {
-      return err(this.infraErrorMapper.mapToKnownError(error));
+      return err(this.infraErrorMapper.map(error));
     }
   }
   // ─── Mapper ──────────────────────────────────────────────────────────────────
@@ -3472,21 +3534,21 @@ var PrismaOutboxRepository = class {
   }
 };
 
-// src/lib/prisma/utils/prisma-error-mapper.ts
+// src/infra/database/prisma/utils/prisma-error-mapper.ts
 var import_client3 = require("@prisma/client");
 
-// src/core/shared/safe-lookup.ts
+// src/common/utils/safe-lookup.ts
 function safeLookup(table, key) {
   return Object.hasOwn(table, key) ? table[key] : void 0;
 }
 
-// src/lib/prisma/utils/prisma-error-mapper.ts
+// src/infra/database/prisma/utils/prisma-error-mapper.ts
 var PrismaErrorMapper = class {
   constructor(errorMapping) {
     this.errorMapping = errorMapping;
   }
   errorMapping;
-  mapToKnownError(error) {
+  map(error) {
     if (error instanceof AppError) {
       return error;
     }
@@ -3500,13 +3562,13 @@ var PrismaErrorMapper = class {
   }
 };
 
-// src/use-cases/errors/outbox/outbox-errors.ts
-var OutboxEventNotFoundHttpError = class extends DomainError {
+// src/infra/outbox/errors/outbox-errors.ts
+var OutboxEventNotFoundDomainError = class extends DomainError {
   constructor() {
     super(OUTBOX_ERRORS.EVENT_NOT_FOUND, "NOT_FOUND" /* NOT_FOUND */);
   }
 };
-var OutboxOperationFailedHttpError = class extends SystemError {
+var OutboxOperationFailedSystemError = class extends SystemError {
   constructor() {
     super(OUTBOX_ERRORS.OPERATION_FAILED, "INTERNAL_SERVER_ERROR" /* INTERNAL_SERVER_ERROR */);
   }
@@ -3522,17 +3584,17 @@ var OutboxOperationFailedInfraError = class extends InfrastructureError {
   }
 };
 
-// src/repositories/prisma/errors/outbox-error-mapping.ts
-var outboxHttpPrismaErrorMapping = {
-  P2025: () => new OutboxEventNotFoundHttpError(),
-  P2003: () => new OutboxOperationFailedHttpError()
+// src/infra/outbox/repositories/errors/outbox-prisma-error-mapping.ts
+var outboxDomainPrismaErrorMapping = {
+  P2025: () => new OutboxEventNotFoundDomainError(),
+  P2003: () => new OutboxOperationFailedSystemError()
 };
 var outboxInfraPrismaErrorMapping = {
   P2025: (error) => new OutboxEventNotFoundInfraError(error),
   P2003: (error) => new OutboxOperationFailedInfraError(error)
 };
 
-// src/lib/shutdown/crash-shutdown.ts
+// src/infra/shutdown/crash-shutdown.ts
 var import_node3 = require("@sentry/node");
 var SENTRY_FLUSH_TIMEOUT_MS = 2e3;
 async function crashShutdown(error) {
@@ -3552,7 +3614,7 @@ async function reportToSentry(error) {
 // src/worker.ts
 var import_close_with_grace = __toESM(require("close-with-grace"));
 
-// src/lib/metrics/bullmq-metrics.ts
+// src/infra/metrics/bullmq-metrics.ts
 var import_prom_client6 = require("prom-client");
 var registry6 = getRegistry();
 var collectMetricsBullmqJobs = registry6 ? new import_prom_client6.Gauge({
@@ -3582,7 +3644,7 @@ async function collectBullMQMetrics() {
 var import_fastify = __toESM(require("fastify"));
 var import_prom_client7 = require("prom-client");
 
-// src/core/shared/abort-race.ts
+// src/common/utils/abort-race.ts
 var import_node_events = require("events");
 var toError = (reason) => {
   if (reason instanceof Error) return reason;
@@ -3634,7 +3696,7 @@ function abortRace(promise, signal, onAbort) {
   });
 }
 
-// src/http/http-status.ts
+// src/common/constants/http-status.ts
 var HTTP_STATUS = {
   OK: 200,
   CREATED: 201,
@@ -3719,9 +3781,9 @@ async function bootstrap() {
   try {
     logger.info("Inicializando servi\xE7os de background...");
     const dbContext = new DatabaseContext();
-    const outboxHttpMapper = new PrismaErrorMapper(outboxHttpPrismaErrorMapping);
-    const outboxInfraMapper = new PrismaErrorMapper(outboxInfraPrismaErrorMapping);
-    const outboxRepository = new PrismaOutboxRepository(dbContext, outboxHttpMapper, outboxInfraMapper);
+    const outboxDomainErrorMapper = new PrismaErrorMapper(outboxDomainPrismaErrorMapping);
+    const outboxInfraErrorMapper = new PrismaErrorMapper(outboxInfraPrismaErrorMapping);
+    const outboxRepository = new PrismaOutboxRepository(dbContext, outboxDomainErrorMapper, outboxInfraErrorMapper);
     worker = startMailWorker(outboxRepository);
     logger.info("Mail worker iniciado");
     registerQueue(QUEUE.NAMES.MAIL, getMailQueue());
