@@ -29,9 +29,12 @@ TOKEN="$(cat .sonar/token)"
 scan() {
   local dir="$1"
   shift
-  # The scanner reads git (blame dates new code); on a CI runner the checkout's
-  # owner differs from the container's user, which git refuses unless trusted.
+  # Runs as the user who owns the checkout (the runner is uid 1001, the image's
+  # user 1000): otherwise it cannot read the base worktree (mktemp, mode 700) or
+  # write .scannerwork into the workspace. Its cache goes to a writable path,
+  # and git is told to trust the mounted repository (it reads blame for new code).
   docker run --rm --network "$SONAR_NETWORK" -e SONAR_HOST_URL=http://sonarqube:9000 -e SONAR_TOKEN="$TOKEN" \
+    --user "$(id -u):$(id -g)" -e SONAR_USER_HOME=/tmp/sonar-user-home -e HOME=/tmp \
     -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0='*' \
     -v "$dir:/usr/src" "$SCANNER_IMAGE" "$@"
 }
