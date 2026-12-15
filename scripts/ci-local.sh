@@ -147,7 +147,7 @@ npx vitest run --coverage \
   --coverage.reportOnFailure=true \
   --coverage.thresholds.statements=92 \
   --coverage.thresholds.branches=92 \
-  --coverage.thresholds.functions=94 \
+  --coverage.thresholds.functions=95 \
   --coverage.thresholds.lines=92 \
   --reporter=default --reporter=json \
   --outputFile.json=reports/sonar/vitest-results.json
@@ -221,7 +221,7 @@ docker rm -f app-smoke-local >/dev/null
 
 # Same image scan as the docker job.
 docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.72.0 \
-  image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 evangelismo-digital-backend:local-ci
+  image --severity HIGH,CRITICAL --exit-code 1 evangelismo-digital-backend:local-ci
 stage_done 'Docker build + smoke test'
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -230,7 +230,7 @@ stage 'Snyk — open source, code, container (mirrors job: snyk + docker)'
 # warns and moves on, exactly as in CI (scripts/ci/snyk.sh).
 bash scripts/ci/snyk.sh open-source test --severity-threshold=high
 bash scripts/ci/snyk.sh code code test --severity-threshold=high
-bash scripts/ci/snyk.sh container container test evangelismo-digital-backend:local-ci --file=Dockerfile --severity-threshold=high --fail-on=all
+bash scripts/ci/snyk.sh container container test evangelismo-digital-backend:local-ci --file=Dockerfile --severity-threshold=high
 stage_done 'Snyk'
 
 # ─────────────────────────────────────────────────────────────────────────────

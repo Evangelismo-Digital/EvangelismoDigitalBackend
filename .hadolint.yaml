@@ -1,10 +1,10 @@
 # hadolint (scripts/lint-infra.sh). Warnings and errors fail; info is reported.
 failure-threshold: warning
 ignored:
-  # DL3008 (pin apt package versions): the two packages, openssl and
-  # ca-certificates, come from Debian's security channel; pinning their versions
-  # would freeze them against security fixes and break the build as soon as the
-  # mirror drops the pinned version. Reproducibility comes from the base image
-  # instead: Renovate pins node:22-slim by digest, and the image is scanned for
-  # CVEs (Trivy + Snyk Container) on every PR.
-  - DL3008
+  # DL3018 (pin apk package versions): the two packages, openssl and
+  # ca-certificates, come from Alpine's security-maintained repository; pinning
+  # their versions would freeze them against security fixes and break the build
+  # as soon as the mirror drops the pinned version. Reproducibility comes from
+  # the base image instead: Renovate pins node:22-alpine by digest, and the image
+  # is scanned for CVEs (Trivy + Snyk Container) on every PR.
+  - DL3018
