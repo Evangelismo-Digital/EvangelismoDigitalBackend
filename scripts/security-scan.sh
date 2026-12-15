@@ -65,7 +65,7 @@ docker run --rm -v "$(pwd):/src" -w /src "$SEMGREP_IMAGE" \
 # source and a sink are several functions apart.
 #
 # Authenticates the same two ways the CLI itself does: SNYK_TOKEN (CI, or
-# .env.security locally), or the OAuth login `npx snyk auth` stores in
+# .env.security locally), or the OAuth login `npm run snyk -- auth` stores in
 # ~/.config/configstore/snyk.json — the way the MissionApp projects run it on a
 # developer machine. Before the second path existed, a machine logged in with
 # `snyk auth` but without SNYK_TOKEN skipped Snyk on every run.
@@ -75,7 +75,7 @@ docker run --rm -v "$(pwd):/src" -w /src "$SEMGREP_IMAGE" \
 # train people to ignore a red pipeline. `security-report.mjs` reports the tool
 # as absent, so a skipped scan is never mistaken for a clean one.
 snyk_authenticated() {
-  [ -n "${SNYK_TOKEN:-}" ] || npx --no-install snyk whoami --experimental >/dev/null 2>&1
+  [ -n "${SNYK_TOKEN:-}" ] || bash scripts/snyk.sh whoami --experimental >/dev/null 2>&1
 }
 
 if snyk_authenticated; then
@@ -91,7 +91,7 @@ if snyk_authenticated; then
   # databases, and Snyk caught fast-uri CVE-2026-84292 / CVE-2026-84394 (reached
   # through Fastify) that OSV did not report.
   log 'snyk open source (SCA)...'
-  npx --no-install snyk test \
+  bash scripts/snyk.sh test \
     --sarif-file-output="$OUT_DIR/snyk-oss.sarif" \
     --severity-threshold=low \
     >/dev/null 2>&1 || true
@@ -102,7 +102,7 @@ if snyk_authenticated; then
   # is a licensing state rather than a scan result — so it is reported as
   # not-run instead of clean, and never fails the build.
   log 'snyk code (análise semântica / taint)...'
-  if npx --no-install snyk code test \
+  if bash scripts/snyk.sh code test \
       --sarif-file-output="$OUT_DIR/snyk-code.sarif" \
       --severity-threshold=low \
       >/dev/null 2>&1; then
@@ -112,7 +112,7 @@ if snyk_authenticated; then
     rm -f "$OUT_DIR/snyk-code.sarif"
   fi
 else
-  log 'AVISO: Snyk sem credencial — não executado. Rode `npx snyk auth` ou defina SNYK_TOKEN em .env.security (0600, gitignored).'
+  log 'AVISO: Snyk sem credencial — não executado. Rode `npm run snyk -- auth` ou defina SNYK_TOKEN em .env.security (0600, gitignored).'
   rm -f "$OUT_DIR/snyk-oss.sarif" "$OUT_DIR/snyk-code.sarif"
 fi
 
