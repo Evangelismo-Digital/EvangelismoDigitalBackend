@@ -22,8 +22,10 @@ warn() {
   echo "- ⚠️ Snyk $name: not run — $1" >>"$summary"
 }
 
-if [ -z "${SNYK_TOKEN:-}" ]; then
-  warn 'SNYK_TOKEN is not available (fork PR or missing secret)'
+# CI authenticates with SNYK_TOKEN; a developer machine with the OAuth login
+# of `npx snyk auth` (as scripts/security-scan.sh accepts) runs it too.
+if [ -z "${SNYK_TOKEN:-}" ] && ! npx --no-install snyk whoami --experimental >/dev/null 2>&1; then
+  warn 'no Snyk credential (SNYK_TOKEN unset and no `snyk auth` login)'
   exit 0
 fi
 
