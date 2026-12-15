@@ -34,9 +34,9 @@ scan() {
   # write .scannerwork into the workspace. Its cache goes to a writable path,
   # and git is told to trust the mounted repository (it reads blame for new code).
   docker run --rm --network "$SONAR_NETWORK" -e SONAR_HOST_URL=http://sonarqube:9000 -e SONAR_TOKEN="$TOKEN" \
-    --user "$(id -u):$(id -g)" -e SONAR_USER_HOME=/tmp/sonar-user-home -e HOME=/tmp \
+    --user "$(id -u):$(id -g)" -e SONAR_USER_HOME=/tmp/sonar-user-home \
     -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0='*' \
-    -v "$dir:/usr/src" "$SCANNER_IMAGE" "$@"
+    -v "$dir:/usr/src" "$SCANNER_IMAGE" -Dsonar.projectBaseDir=/usr/src -Dsonar.working.directory=/tmp/scannerwork "$@"
 }
 
 echo "==> baseline: analysing the base commit ${BASE_SHA:0:12}"
