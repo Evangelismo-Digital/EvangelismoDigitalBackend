@@ -139,22 +139,25 @@ npx vitest run --coverage \
   --project=unit-resilient-cache --project=unit-rate-limiter --project=unit-repositories \
   --project=integration-cache --project=integration-jobs \
   --project=integration-repositories --project=e2e \
+  --project=acceptance --project=security \
   --coverage.reporter=json-summary \
   --coverage.reporter=json \
   --coverage.reporter=lcov \
   --coverage.reporter=text \
   --coverage.reportOnFailure=true \
+  --coverage.thresholds.statements=92 \
+  --coverage.thresholds.branches=92 \
+  --coverage.thresholds.functions=95 \
+  --coverage.thresholds.lines=92 \
   --reporter=default --reporter=json \
   --outputFile.json=reports/sonar/vitest-results.json
 stage_done 'Tests + coverage'
 
 # ─────────────────────────────────────────────────────────────────────────────
-stage 'SonarQube — quality gate (local-only stage)'
-# Deliberately NOT mirrored in ci.yml: SonarQube needs its own Postgres and an
-# Elasticsearch heap, takes minutes to boot from a cold volume, and keeps the
-# issue history that makes the "new code" half of the gate mean anything — none
-# of which survives a fresh GitHub runner. It is a pre-push gate instead, and
-# the security stage below (which needs no server) is the part CI does mirror.
+stage 'SonarQube — Sonar way quality gate (mirrors job: sonar)'
+# CI starts a fresh server per run and analyses base then head
+# (scripts/ci/sonar-pr.sh); locally the volume keeps the history, so one scan
+# judges the new code since the last analysis — same "Sonar way" profile and gate.
 #
 # The scan reuses the coverage produced by the stage above rather than running
 # the suite a second time; it only needs the test-execution XML converted first.
@@ -215,7 +218,30 @@ if [ "$SMOKE_OK" -ne 1 ]; then
 fi
 
 docker rm -f app-smoke-local >/dev/null
+
+# Same image scan as the docker job.
+docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.72.0 \
+  image --severity HIGH,CRITICAL --exit-code 1 evangelismo-digital-backend:local-ci
 stage_done 'Docker build + smoke test'
+
+# ─────────────────────────────────────────────────────────────────────────────
+stage 'Snyk — open source, code, container (mirrors job: snyk + docker)'
+# Fails on high/critical findings; without a token or with the quota spent it
+# warns and moves on, exactly as in CI (scripts/ci/snyk.sh).
+bash scripts/ci/snyk.sh open-source test --severity-threshold=high
+bash scripts/ci/snyk.sh code code test --severity-threshold=high
+bash scripts/ci/snyk.sh container container test evangelismo-digital-backend:local-ci --file=Dockerfile --severity-threshold=high
+stage_done 'Snyk'
+
+# ─────────────────────────────────────────────────────────────────────────────
+stage 'Mutation — Stryker on the changed files (mirrors job: mutation)'
+bash scripts/ci/mutation-diff.sh "$(git merge-base origin/main HEAD)"
+stage_done 'Mutation'
+
+# ─────────────────────────────────────────────────────────────────────────────
+stage 'Black-box pentest — Schemathesis + OWASP ZAP (mirrors job: pentest)'
+npm run test:pentest
+stage_done 'Pentest'
 
 # ─────────────────────────────────────────────────────────────────────────────
 printf '\n\033[1;32m━━━ CI local: todas as etapas passaram ━━━\033[0m\n'

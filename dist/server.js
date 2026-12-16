@@ -22,27 +22,27 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
   mod
 ));
 
-// src/lib/sentry/init.ts
+// src/infra/sentry/init.ts
 var import_node = require("@sentry/node");
 var import_profiling_node = require("@sentry/profiling-node");
 
-// src/env/index.ts
+// src/config/env/index.ts
 var import_config = require("dotenv/config");
 var import_zod2 = require("zod");
 var import_ms = __toESM(require("ms"));
 
-// src/messages/constants/env/env.ts
+// src/common/messages/constants/env/env.ts
 var ENV_CONSTANTS = {
   INVALID_VARIABLES: "Invalid environment variables. Please check your .env file or environment configuration."
 };
 
-// src/env/optional-env.ts
+// src/config/env/optional-env.ts
 var import_zod = require("zod");
 function optionalEnv(schema) {
   return import_zod.z.preprocess((value) => value === "" ? void 0 : value, schema.optional());
 }
 
-// src/env/index.ts
+// src/config/env/index.ts
 var envSchema = import_zod2.z.object({
   // Environment
   NODE_ENV: import_zod2.z.enum(["development", "staging", "production", "test"]).default("development"),
@@ -77,6 +77,10 @@ var envSchema = import_zod2.z.object({
   APP_PORT: import_zod2.z.coerce.number().default(3e3),
   JWT_SECRET: import_zod2.z.string().min(60, "JWT secret must be at least 60 characters long"),
   FRONTEND_URL: import_zod2.z.url().default("http://localhost:5173"),
+  // Which peers may set X-Forwarded-For (see trust-proxy.ts). Default: nobody.
+  TRUST_PROXY: import_zod2.z.string().optional(),
+  // Serve /docs and the OpenAPI document (see api-docs.ts). Default: everywhere but production.
+  API_DOCS_ENABLED: import_zod2.z.enum(["true", "false"]).optional(),
   HASH_SALT_ROUNDS: import_zod2.z.coerce.number().default(12),
   // HTTP rate limits (test overrides supported via env)
   HTTP_RATE_LIMIT_GLOBAL_MAX: import_zod2.z.coerce.number().int().positive().default(300),
@@ -174,10 +178,13 @@ var envSchema = import_zod2.z.object({
   NOMINATIM_API_URL: import_zod2.z.string(),
   LOCATION_IQ_API_URL: import_zod2.z.string().default("https://us1.locationiq.com/v1"),
   LOCATION_IQ_API_TOKEN: import_zod2.z.string().min(1),
-  // Stadia API — only the batch matrix endpoint is called; the single-route
-  // endpoint went away with the unused `fetchRawDistance`.
-  STADIA_MAPS_MATRIX_API_URL: import_zod2.z.url().default("https://api.stadiamaps.com/sources_to_targets"),
-  STADIA_API_TOKEN: import_zod2.z.string().min(1, "STADIA_API_TOKEN is required"),
+  // OpenRouteService — last routing fallback, after Geoapify. The profile is appended
+  // to this base URL per request (`/foot-walking`, `/driving-car`, ...).
+  OPENROUTESERVICE_MATRIX_API_URL: import_zod2.z.url().default("https://api.openrouteservice.org/v2/matrix"),
+  OPENROUTESERVICE_API_TOKEN: import_zod2.z.string().min(1, "OPENROUTESERVICE_API_TOKEN is required"),
+  // Geoapify Route Matrix — primary routing provider; OpenRouteService is the fallback.
+  GEOAPIFY_ROUTE_MATRIX_API_URL: import_zod2.z.url().default("https://api.geoapify.com/v1/routematrix"),
+  GEOAPIFY_API_TOKEN: import_zod2.z.string().min(1, "GEOAPIFY_API_TOKEN is required"),
   // No `.default(...)`, deliberately. The value that used to sit here was
   // committed to the repository and applied in every NODE_ENV, so forgetting the
   // variable in a deploy did not fail the boot — it silently signed production
@@ -222,7 +229,7 @@ if (!_env.success) {
 }
 var env = _env.data;
 
-// src/lib/sentry/init.ts
+// src/infra/sentry/init.ts
 function initSentry() {
   if (!env.SENTRY_DSN) {
     return;
@@ -240,446 +247,33 @@ function initSentry() {
 // src/app.ts
 var import_fastify = __toESM(require("fastify"));
 
-// src/lib/async-local-storage/index.ts
+// src/config/env/trust-proxy.ts
+var FIXED = /* @__PURE__ */ new Map([
+  ["", false],
+  ["false", false],
+  ["true", true]
+]);
+function parseTrustProxy(value) {
+  const trimmed = value?.trim() ?? "";
+  const fixed = FIXED.get(trimmed);
+  if (fixed !== void 0) return fixed;
+  return trimmed.split(",").map((entry) => entry.trim());
+}
+
+// src/config/env/api-docs.ts
+function shouldServeApiDocs({ nodeEnv, flag }) {
+  if (flag !== void 0) return flag === "true";
+  return nodeEnv !== "production";
+}
+
+// src/infra/logger/index.ts
+var import_pino = __toESM(require("pino"));
+
+// src/infra/logger/async-local-storage/index.ts
 var import_node_async_hooks = require("async_hooks");
 var asyncLocalStorage = new import_node_async_hooks.AsyncLocalStorage();
 
-// src/messages/errors/system.ts
-var SYSTEM_ERRORS = {
-  ASYNC_LOCAL_STORAGE_NOT_INITIALIZED: {
-    code: "ASYNC_LOCAL_STORAGE_NOT_INITIALIZED",
-    message: "Async Local Storage is not initialized."
-  }
-};
-
-// src/errors/app-error.ts
-var AppError = class extends Error {
-  type;
-  body;
-  /**
-   * Machine-readable routing hint used by resilient fallback chains and cache
-   * managers.  Subclasses that participate in fallback/caching declare their
-   * own failure mode once; callers never need `instanceof` to branch on it.
-   */
-  failureMode;
-  /**
-   * Self-describing observability tag, parallel to `failureMode` but for metric
-   * labels. Subclasses declare their own reason once; consumers read it without
-   * `instanceof`. See {@link TelemetryReason}.
-   */
-  telemetryReason;
-  /**
-   * @param detail         – the error descriptor (code + message + optional extras)
-   * @param type           – the HTTP-level error type
-   * @param failureMode    – optional routing failure mode (RETRYABLE | NOT_FOUND)
-   * @param telemetryReason – optional observability reason for metric labels
-   */
-  constructor(detail, type, failureMode, telemetryReason) {
-    super(detail.message);
-    this.name = this.constructor.name;
-    this.type = type;
-    this.failureMode = failureMode;
-    this.telemetryReason = telemetryReason;
-    this.body = {
-      code: detail.code,
-      message: detail.message,
-      ...detail.issues && { issues: detail.issues }
-    };
-    Error.captureStackTrace(this, this.constructor);
-    Object.setPrototypeOf(this, new.target.prototype);
-  }
-};
-
-// src/errors/system-error.ts
-var SystemError = class extends AppError {
-  // eslint-disable-next-line @typescript-eslint/no-useless-constructor
-  constructor(detail, type) {
-    super(detail, type);
-  }
-};
-
-// src/lib/errors/async-local-storage/async-local-storage-not-initialized-error.ts
-var AsyncLocalStorageNotInitializedError = class extends SystemError {
-  constructor() {
-    super(SYSTEM_ERRORS.ASYNC_LOCAL_STORAGE_NOT_INITIALIZED, "INTERNAL_SERVER_ERROR" /* INTERNAL_SERVER_ERROR */);
-  }
-};
-
-// src/lib/prisma/index.ts
-var import_client = require("@prisma/client");
-
-// src/lib/prisma/helpers/configuration.ts
-var import_adapter_pg = require("@prisma/adapter-pg");
-var import_pg = require("pg");
-var pool = new import_pg.Pool({
-  connectionString: env.DATABASE_URL_LOCAL || env.DATABASE_URL,
-  max: env.DB_POOL_MAX,
-  min: env.DB_POOL_MIN,
-  connectionTimeoutMillis: env.DB_CONNECTION_TIMEOUT,
-  idleTimeoutMillis: env.DB_IDLE_TIMEOUT
-});
-var adapter = new import_adapter_pg.PrismaPg(pool);
-
-// src/lib/prisma/index.ts
-var prisma = new import_client.PrismaClient({
-  adapter,
-  log: env.LOG_LEVEL === "debug" ? ["query", "info", "warn", "error"] : []
-});
-
-// src/lib/prisma/helpers/database-context.ts
-var DatabaseContext = class {
-  constructor(prisma2 = prisma) {
-    this.prisma = prisma2;
-  }
-  prisma;
-  get client() {
-    const prismaTx = asyncLocalStorage.getStore()?.prismaTransaction;
-    return prismaTx ?? this.prisma;
-  }
-  /**
-   * Executes a callback function within a database transaction.
-   *
-   * This method provides automatic transaction management with the following features:
-   * - **Nested transaction support**: If already in a transaction, reuses the existing one
-   * - **Automatic rollback**: Rolls back on errors
-   * - **Context propagation**: Transaction context is available to all nested calls
-   *
-   * @template T - The return type of the callback function
-   * @param callback - The async function to execute within the transaction
-   * @param options - Optional transaction configuration
-   * @param options.isolationLevel - The isolation level for the transaction (e.g., 'ReadCommitted', 'Serializable')
-   * @param options.maxWait - Maximum time to wait for a transaction slot (in milliseconds)
-   * @param options.timeout - Maximum time for the transaction to complete (in milliseconds)
-   *
-   * @returns A promise that resolves with the callback's return value
-   *
-   * @throws {AsyncLocalStorageNotInitializedError} When AsyncLocalStorage is not properly initialized
-   * @throws {Error} Any error thrown by the callback will cause a rollback and be re-thrown
-   * @remarks
-   * - When nested, the inner transaction options are ignored and the outer transaction is reused
-   * - All database operations within the callback should use `db.client` to participate in the transaction
-   * - The transaction will automatically commit if the callback completes successfully
-   * - The transaction will automatically rollback if the callback throws an error
-   */
-  async runInTransaction(callback, options) {
-    const store = asyncLocalStorage.getStore();
-    if (!store) {
-      throw new AsyncLocalStorageNotInitializedError();
-    }
-    if (store.prismaTransaction) {
-      return await callback();
-    }
-    return await this.prisma.$transaction(async (tx) => {
-      return await asyncLocalStorage.run(
-        {
-          ...store,
-          prismaTransaction: tx
-        },
-        callback
-      );
-    }, options);
-  }
-};
-
-// src/core/shared/result.ts
-var ok = (value) => ({
-  success: true,
-  value
-});
-var err = (error) => ({
-  success: false,
-  error
-});
-function isOk(result) {
-  return result.success;
-}
-function isErr(result) {
-  return !result.success;
-}
-
-// src/core/constants/pagination.ts
-var USERS_PAGE_SIZE = 20;
-
-// src/repositories/prisma/prisma-users-repository.ts
-var PrismaUsersRepository = class {
-  constructor(errorMapper, dbContext = new DatabaseContext()) {
-    this.errorMapper = errorMapper;
-    this.dbContext = dbContext;
-  }
-  errorMapper;
-  dbContext;
-  async create(data) {
-    try {
-      const user = await this.dbContext.client.user.create({
-        data: {
-          name: data.name,
-          email: data.email,
-          cpf: data.cpf,
-          username: data.username,
-          passwordHash: data.passwordHash,
-          role: data.role
-        }
-      });
-      return ok(user);
-    } catch (error) {
-      return err(this.errorMapper.mapToKnownError(error));
-    }
-  }
-  async findBy(where) {
-    try {
-      const conditions = buildLookupConditions(where);
-      if (conditions.length === 0) {
-        return ok(null);
-      }
-      const user = await this.dbContext.client.user.findFirst({
-        where: conditions.length === 1 ? conditions[0] : { OR: conditions }
-      });
-      return ok(user);
-    } catch (error) {
-      return err(this.errorMapper.mapToKnownError(error));
-    }
-  }
-  async findByToken({ token }) {
-    try {
-      const user = await this.dbContext.client.user.findFirst({
-        where: {
-          token
-        }
-      });
-      return ok(user);
-    } catch (error) {
-      return err(this.errorMapper.mapToKnownError(error));
-    }
-  }
-  async list() {
-    try {
-      const users = await this.dbContext.client.user.findMany();
-      return ok(users);
-    } catch (error) {
-      return err(this.errorMapper.mapToKnownError(error));
-    }
-  }
-  async search(query, page) {
-    try {
-      const users = await this.dbContext.client.user.findMany({
-        where: {
-          name: {
-            contains: query,
-            mode: "insensitive"
-          }
-        },
-        skip: (page - 1) * USERS_PAGE_SIZE,
-        take: USERS_PAGE_SIZE
-      });
-      return ok(users);
-    } catch (error) {
-      return err(this.errorMapper.mapToKnownError(error));
-    }
-  }
-  async update(publicId, data) {
-    return await this.applyUpdate(publicId, data);
-  }
-  async updatePassword(publicId, data) {
-    return await this.applyUpdate(publicId, data);
-  }
-  /**
-   * The two public methods stay separate because the CONTRACTS differ — one
-   * accepts profile fields, the other only a password hash and its reset token,
-   * and that distinction is what stops a caller from clearing a password
-   * through the profile route. The write itself is the same statement, and
-   * having written it twice is how the two drift apart.
-   */
-  async applyUpdate(publicId, data) {
-    try {
-      const user = await this.dbContext.client.user.update({
-        where: { publicId },
-        data
-      });
-      return ok(user);
-    } catch (error) {
-      return err(this.errorMapper.mapToKnownError(error));
-    }
-  }
-  async delete(publicId) {
-    try {
-      const user = await this.dbContext.client.user.delete({
-        where: {
-          publicId
-        }
-      });
-      return ok(user);
-    } catch (error) {
-      return err(this.errorMapper.mapToKnownError(error));
-    }
-  }
-};
-var USER_LOOKUP_FIELDS = ["id", "publicId", "email", "username", "cpf", "token"];
-function buildLookupConditions(where) {
-  return USER_LOOKUP_FIELDS.filter((field) => where[field] !== void 0).map((field) => ({ [field]: where[field] }));
-}
-
-// src/lib/prisma/utils/prisma-error-mapper.ts
-var import_client2 = require("@prisma/client");
-
-// src/errors/infrastructure-error.ts
-var InfrastructureError = class extends AppError {
-  originalError;
-  constructor(detail, originalError, type = "INTERNAL_SERVER_ERROR" /* INTERNAL_SERVER_ERROR */, failureMode, telemetryReason) {
-    super(detail, type, failureMode, telemetryReason);
-    this.originalError = originalError;
-    if (originalError) {
-      this.cause = originalError;
-    }
-  }
-};
-
-// src/messages/errors/infrastructure.ts
-var INFRA_ERRORS = {
-  SERVICE_BUSY: {
-    code: "SERVICE_BUSY",
-    message: "Servi\xE7o temporariamente indispon\xEDvel devido ao limite de requisi\xE7\xF5es."
-  },
-  PROVIDER_FAILURE: {
-    code: "PROVIDER_FAILURE",
-    message: "Falha de sistema ao processar dados no provedor de servi\xE7os externos."
-  },
-  DATABASE_QUERY_FAILURE: {
-    code: "DATABASE_QUERY_FAILURE",
-    message: "Falha de sistema ao processar consulta no banco de dados."
-  },
-  DEADLINE_EXCEEDED: {
-    code: "DEADLINE_EXCEEDED",
-    message: "O tempo limite total da requisi\xE7\xE3o foi atingido antes da conclus\xE3o da opera\xE7\xE3o."
-  },
-  CIRCUIT_OPEN: {
-    code: "CIRCUIT_OPEN",
-    message: "Provedor externo temporariamente suspenso ap\xF3s falhas repetidas."
-  },
-  SERVICE_OVERLOAD: {
-    code: "SERVICE_OVERLOAD",
-    message: "N\xFAmero de requisi\xE7\xF5es simult\xE2neas excedeu o limite de maxPendingFetches na mem\xF3ria cache do Redis."
-  }
-};
-
-// src/errors/infrastructure/database-query-error.ts
-var DatabaseQueryError = class extends InfrastructureError {
-  constructor(originalError) {
-    super(INFRA_ERRORS.DATABASE_QUERY_FAILURE, originalError, "INTERNAL_SERVER_ERROR" /* INTERNAL_SERVER_ERROR */);
-    this.name = "DatabaseQueryError";
-  }
-};
-
-// src/core/shared/safe-lookup.ts
-function safeLookup(table, key) {
-  return Object.hasOwn(table, key) ? table[key] : void 0;
-}
-
-// src/lib/prisma/utils/prisma-error-mapper.ts
-var PrismaErrorMapper = class {
-  constructor(errorMapping) {
-    this.errorMapping = errorMapping;
-  }
-  errorMapping;
-  mapToKnownError(error) {
-    if (error instanceof AppError) {
-      return error;
-    }
-    if (error instanceof import_client2.Prisma.PrismaClientKnownRequestError) {
-      const errorFactory = safeLookup(this.errorMapping, error.code);
-      if (errorFactory) {
-        return errorFactory(error);
-      }
-    }
-    return new DatabaseQueryError(error);
-  }
-};
-
-// src/errors/domain-error.ts
-var DomainError = class extends AppError {
-  // eslint-disable-next-line @typescript-eslint/no-useless-constructor
-  constructor(detail, type, failureMode, telemetryReason) {
-    super(detail, type, failureMode, telemetryReason);
-  }
-};
-
-// src/messages/errors/users.ts
-var USER_ERRORS = {
-  NOT_FOUND: {
-    code: "USER_NOT_FOUND",
-    message: "Usu\xE1rio n\xE3o encontrado."
-  },
-  ALREADY_EXISTS: {
-    code: "USER_ALREADY_EXISTS",
-    message: "Usu\xE1rio j\xE1 existe !"
-  },
-  NOT_CREATED: {
-    code: "USER_NOT_CREATED",
-    message: "Falha ao criar o usu\xE1rio."
-  },
-  NOT_FOUND_FOR_PASSWORD_RESET: {
-    code: "USER_NOT_FOUND_FOR_PASSWORD_RESET",
-    message: "Se o usu\xE1rio existir, voc\xEA receber\xE1 um e-mail com instru\xE7\xF5es para redefinir a senha."
-  }
-};
-
-// src/use-cases/errors/user-already-exists-error.ts
-var UserAlreadyExistsError = class extends DomainError {
-  constructor() {
-    super(USER_ERRORS.ALREADY_EXISTS, "CONFLICT" /* CONFLICT */);
-  }
-};
-
-// src/use-cases/errors/user-not-found-error.ts
-var UserNotFoundError = class extends DomainError {
-  constructor() {
-    super(USER_ERRORS.NOT_FOUND, "NOT_FOUND" /* NOT_FOUND */);
-  }
-};
-
-// src/repositories/prisma/errors/users-error-mapping.ts
-var userPrismaErrorMapping = {
-  P2002: () => new UserAlreadyExistsError(),
-  // Unique constraint violation (create)
-  P2025: () => new UserNotFoundError()
-  // Record not found (delete/update)
-};
-
-// src/use-cases/users/reset-password.ts
-var import_bcryptjs = require("bcryptjs");
-
-// src/messages/errors/auth.ts
-var AUTH_ERRORS = {
-  UNAUTHORIZED: {
-    code: "UNAUTHORIZED",
-    message: "N\xE3o autorizado!"
-  },
-  FORBIDDEN: {
-    code: "FORBIDDEN",
-    message: "Acesso negado!"
-  },
-  INVALID_CREDENTIALS: {
-    code: "INVALID_CREDENTIALS",
-    message: "Credenciais inv\xE1lidas!"
-  },
-  INVALID_TOKEN: {
-    code: "INVALID_TOKEN",
-    message: "Token inv\xE1lido ou expirado!"
-  },
-  PASSWORD_CHANGE_REQUIRED: {
-    code: "PASSWORD_CHANGE_REQUIRED",
-    message: "\xC9 necess\xE1rio alterar a senha antes de acessar o sistema!"
-  }
-};
-
-// src/use-cases/errors/invalid-token-error.ts
-var InvalidTokenError = class extends DomainError {
-  constructor() {
-    super(AUTH_ERRORS.INVALID_TOKEN, "UNAUTHORIZED" /* UNAUTHORIZED */);
-  }
-};
-
-// src/lib/logger/index.ts
-var import_pino = __toESM(require("pino"));
+// src/infra/logger/index.ts
 var ERROR_STACK_BREADCRUMB_LINES = 6;
 function getRequestId() {
   return asyncLocalStorage.getStore()?.requestId;
@@ -753,76 +347,588 @@ var loggerConfig = isDev ? {
 } : baseConfig;
 var logger = isDev ? (0, import_pino.default)(loggerConfig) : (0, import_pino.default)(baseConfig, (0, import_pino.multistream)(prodStreams));
 
-// src/use-cases/users/helpers/token-hash.ts
-var import_node_crypto = require("crypto");
-function hashResetToken(rawToken) {
-  return (0, import_node_crypto.createHash)("sha256").update(rawToken).digest("hex");
-}
-
-// src/use-cases/users/reset-password.ts
-var ResetPasswordUseCase = class {
-  constructor(usersRepository) {
-    this.usersRepository = usersRepository;
+// src/common/messages/errors/system.ts
+var SYSTEM_ERRORS = {
+  ASYNC_LOCAL_STORAGE_NOT_INITIALIZED: {
+    code: "ASYNC_LOCAL_STORAGE_NOT_INITIALIZED",
+    message: "Async Local Storage is not initialized."
   }
-  usersRepository;
-  async execute({
-    token,
-    password
-  }) {
-    const userResult = await this.usersRepository.findByToken({ token: hashResetToken(token) });
-    if (isErr(userResult)) {
-      return userResult;
-    }
-    const userExists = userResult.value;
-    if (!userExists) {
-      return err(new InvalidTokenError());
-    }
-    if (!userExists.tokenExpiresAt || userExists.tokenExpiresAt < /* @__PURE__ */ new Date()) {
-      await this.discardExpiredToken(userExists.publicId);
-      return err(new InvalidTokenError());
-    }
-    const passwordHash = await (0, import_bcryptjs.hash)(password, env.HASH_SALT_ROUNDS);
-    const updateResult = await this.usersRepository.updatePassword(userExists.publicId, {
-      passwordHash,
-      passwordChangedAt: /* @__PURE__ */ new Date(),
-      token: null,
-      tokenExpiresAt: null,
-      updatedAt: /* @__PURE__ */ new Date()
-    });
-    if (isErr(updateResult)) {
-      return updateResult;
-    }
-    const user = updateResult.value;
-    return ok({ user });
+};
+
+// src/common/errors/app-error.ts
+var AppError = class extends Error {
+  type;
+  body;
+  /**
+   * Machine-readable routing hint used by resilient fallback chains and cache
+   * managers.  Subclasses that participate in fallback/caching declare their
+   * own failure mode once; callers never need `instanceof` to branch on it.
+   */
+  failureMode;
+  /**
+   * Self-describing observability tag, parallel to `failureMode` but for metric
+   * labels. Subclasses declare their own reason once; consumers read it without
+   * `instanceof`. See {@link TelemetryReason}.
+   */
+  telemetryReason;
+  /**
+   * @param detail         – the error descriptor (code + message + optional extras)
+   * @param type           – the HTTP-level error type
+   * @param failureMode    – optional routing failure mode (RETRYABLE | NOT_FOUND)
+   * @param telemetryReason – optional observability reason for metric labels
+   */
+  constructor(detail, type, failureMode, telemetryReason) {
+    super(detail.message);
+    this.name = this.constructor.name;
+    this.type = type;
+    this.failureMode = failureMode;
+    this.telemetryReason = telemetryReason;
+    this.body = {
+      code: detail.code,
+      message: detail.message,
+      ...detail.issues && { issues: detail.issues }
+    };
+    Error.captureStackTrace(this, this.constructor);
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+};
+
+// src/common/errors/system-error.ts
+var SystemError = class extends AppError {
+  // eslint-disable-next-line @typescript-eslint/no-useless-constructor
+  constructor(detail, type) {
+    super(detail, type);
+  }
+};
+
+// src/infra/logger/errors/async-local-storage-not-initialized-error.ts
+var AsyncLocalStorageNotInitializedError = class extends SystemError {
+  constructor() {
+    super(SYSTEM_ERRORS.ASYNC_LOCAL_STORAGE_NOT_INITIALIZED, "INTERNAL_SERVER_ERROR" /* INTERNAL_SERVER_ERROR */);
+  }
+};
+
+// src/infra/database/prisma/index.ts
+var import_client = require("@prisma/client");
+
+// src/infra/database/prisma/helpers/configuration.ts
+var import_adapter_pg = require("@prisma/adapter-pg");
+var import_pg = require("pg");
+var pool = new import_pg.Pool({
+  connectionString: env.DATABASE_URL_LOCAL || env.DATABASE_URL,
+  max: env.DB_POOL_MAX,
+  min: env.DB_POOL_MIN,
+  connectionTimeoutMillis: env.DB_CONNECTION_TIMEOUT,
+  idleTimeoutMillis: env.DB_IDLE_TIMEOUT
+});
+var adapter = new import_adapter_pg.PrismaPg(pool);
+
+// src/infra/database/prisma/index.ts
+var prisma = new import_client.PrismaClient({
+  adapter,
+  log: env.LOG_LEVEL === "debug" ? ["query", "info", "warn", "error"] : []
+});
+
+// src/infra/database/prisma/helpers/database-context.ts
+var DatabaseContext = class {
+  constructor(prisma2 = prisma) {
+    this.prisma = prisma2;
+  }
+  prisma;
+  get client() {
+    const prismaTx = asyncLocalStorage.getStore()?.prismaTransaction;
+    return prismaTx ?? this.prisma;
   }
   /**
-   * Higiene preguiçosa: um token expirado é limpo na primeira tentativa de uso,
-   * em vez de permanecer no banco até o próximo pedido de reset. Best-effort —
-   * a falha da limpeza nunca mascara o InvalidTokenError, já que o token
-   * continua inválido de qualquer forma.
+   * Executes a callback function within a database transaction.
+   *
+   * This method provides automatic transaction management with the following features:
+   * - **Nested transaction support**: If already in a transaction, reuses the existing one
+   * - **Automatic rollback**: Rolls back on errors
+   * - **Context propagation**: Transaction context is available to all nested calls
+   *
+   * @template T - The return type of the callback function
+   * @param callback - The async function to execute within the transaction
+   * @param options - Optional transaction configuration
+   * @param options.isolationLevel - The isolation level for the transaction (e.g., 'ReadCommitted', 'Serializable')
+   * @param options.maxWait - Maximum time to wait for a transaction slot (in milliseconds)
+   * @param options.timeout - Maximum time for the transaction to complete (in milliseconds)
+   *
+   * @returns A promise that resolves with the callback's return value
+   *
+   * @throws {AsyncLocalStorageNotInitializedError} When AsyncLocalStorage is not properly initialized
+   * @throws {Error} Any error thrown by the callback will cause a rollback and be re-thrown
+   * @remarks
+   * - When nested, the inner transaction options are ignored and the outer transaction is reused
+   * - All database operations within the callback should use `db.client` to participate in the transaction
+   * - The transaction will automatically commit if the callback completes successfully
+   * - The transaction will automatically rollback if the callback throws an error
    */
-  async discardExpiredToken(publicId) {
-    const cleanupResult = await this.usersRepository.updatePassword(publicId, {
-      token: null,
-      tokenExpiresAt: null
-    });
-    if (isErr(cleanupResult)) {
-      logger.error(
-        { publicId, error: cleanupResult.error },
-        "Falha ao limpar token de reset expirado; o token permanece inv\xE1lido e expira naturalmente"
+  async runInTransaction(callback, options) {
+    const store = asyncLocalStorage.getStore();
+    if (!store) {
+      throw new AsyncLocalStorageNotInitializedError();
+    }
+    if (store.prismaTransaction) {
+      return await callback();
+    }
+    return await this.prisma.$transaction(async (tx) => {
+      return await asyncLocalStorage.run(
+        {
+          ...store,
+          prismaTransaction: tx
+        },
+        callback
       );
+    }, options);
+  }
+};
+
+// src/common/utils/result.ts
+var ok = (value) => ({
+  success: true,
+  value
+});
+var err = (error) => ({
+  success: false,
+  error
+});
+function isOk(result) {
+  return result.success;
+}
+function isErr(result) {
+  return !result.success;
+}
+
+// src/common/constants/pagination.ts
+var USERS_PAGE_SIZE = 20;
+
+// src/modules/users/repositories/prisma-users.repository.ts
+var PrismaUsersRepository = class {
+  constructor(errorMapper, dbContext = new DatabaseContext()) {
+    this.errorMapper = errorMapper;
+    this.dbContext = dbContext;
+  }
+  errorMapper;
+  dbContext;
+  async create(data) {
+    try {
+      const user = await this.dbContext.client.user.create({
+        data: {
+          name: data.name,
+          email: data.email,
+          cpf: data.cpf,
+          username: data.username,
+          passwordHash: data.passwordHash,
+          role: data.role
+        }
+      });
+      return ok(user);
+    } catch (error) {
+      return err(this.errorMapper.map(error));
+    }
+  }
+  async findBy(where) {
+    try {
+      const conditions = buildLookupConditions(where);
+      if (conditions.length === 0) {
+        return ok(null);
+      }
+      const user = await this.dbContext.client.user.findFirst({
+        where: conditions.length === 1 ? conditions[0] : { OR: conditions }
+      });
+      return ok(user);
+    } catch (error) {
+      return err(this.errorMapper.map(error));
+    }
+  }
+  async findByToken({ token }) {
+    try {
+      const user = await this.dbContext.client.user.findFirst({
+        where: {
+          token
+        }
+      });
+      return ok(user);
+    } catch (error) {
+      return err(this.errorMapper.map(error));
+    }
+  }
+  async list() {
+    try {
+      const users = await this.dbContext.client.user.findMany();
+      return ok(users);
+    } catch (error) {
+      return err(this.errorMapper.map(error));
+    }
+  }
+  async search(query, page) {
+    try {
+      const users = await this.dbContext.client.user.findMany({
+        where: {
+          name: {
+            contains: query,
+            mode: "insensitive"
+          }
+        },
+        skip: (page - 1) * USERS_PAGE_SIZE,
+        take: USERS_PAGE_SIZE
+      });
+      return ok(users);
+    } catch (error) {
+      return err(this.errorMapper.map(error));
+    }
+  }
+  async update(publicId, data) {
+    return await this.applyUpdate(publicId, data);
+  }
+  async updatePassword(publicId, data) {
+    return await this.applyUpdate(publicId, data);
+  }
+  /**
+   * The two public methods stay separate because the CONTRACTS differ — one
+   * accepts profile fields, the other only a password hash and its reset token,
+   * and that distinction is what stops a caller from clearing a password
+   * through the profile route. The write itself is the same statement, and
+   * having written it twice is how the two drift apart.
+   */
+  async applyUpdate(publicId, data) {
+    try {
+      const user = await this.dbContext.client.user.update({
+        where: { publicId },
+        data
+      });
+      return ok(user);
+    } catch (error) {
+      return err(this.errorMapper.map(error));
+    }
+  }
+  async delete(publicId) {
+    try {
+      const user = await this.dbContext.client.user.delete({
+        where: {
+          publicId
+        }
+      });
+      return ok(user);
+    } catch (error) {
+      return err(this.errorMapper.map(error));
+    }
+  }
+};
+var USER_LOOKUP_FIELDS = ["id", "publicId", "email", "username", "cpf", "token"];
+function buildLookupConditions(where) {
+  return USER_LOOKUP_FIELDS.filter((field) => where[field] !== void 0).map((field) => ({ [field]: where[field] }));
+}
+
+// src/infra/database/prisma/utils/prisma-error-mapper.ts
+var import_client2 = require("@prisma/client");
+
+// src/common/errors/infrastructure-error.ts
+var InfrastructureError = class extends AppError {
+  originalError;
+  constructor(detail, originalError, type = "INTERNAL_SERVER_ERROR" /* INTERNAL_SERVER_ERROR */, failureMode, telemetryReason) {
+    super(detail, type, failureMode, telemetryReason);
+    this.originalError = originalError;
+    if (originalError) {
+      this.cause = originalError;
     }
   }
 };
 
-// src/use-cases/factories/make-reset-password-use-case.ts
-function makeResetPasswordUseCase() {
-  const errorMapper = new PrismaErrorMapper(userPrismaErrorMapping);
-  const usersRepository = new PrismaUsersRepository(errorMapper);
-  return new ResetPasswordUseCase(usersRepository);
+// src/common/messages/errors/infrastructure.ts
+var INFRA_ERRORS = {
+  SERVICE_BUSY: {
+    code: "SERVICE_BUSY",
+    message: "Servi\xE7o temporariamente indispon\xEDvel devido ao limite de requisi\xE7\xF5es."
+  },
+  PROVIDER_FAILURE: {
+    code: "PROVIDER_FAILURE",
+    message: "Falha de sistema ao processar dados no provedor de servi\xE7os externos."
+  },
+  DATABASE_QUERY_FAILURE: {
+    code: "DATABASE_QUERY_FAILURE",
+    message: "Falha de sistema ao processar consulta no banco de dados."
+  },
+  DEADLINE_EXCEEDED: {
+    code: "DEADLINE_EXCEEDED",
+    message: "O tempo limite total da requisi\xE7\xE3o foi atingido antes da conclus\xE3o da opera\xE7\xE3o."
+  },
+  CIRCUIT_OPEN: {
+    code: "CIRCUIT_OPEN",
+    message: "Provedor externo temporariamente suspenso ap\xF3s falhas repetidas."
+  },
+  SERVICE_OVERLOAD: {
+    code: "SERVICE_OVERLOAD",
+    message: "N\xFAmero de requisi\xE7\xF5es simult\xE2neas excedeu o limite de maxPendingFetches na mem\xF3ria cache do Redis."
+  }
+};
+
+// src/common/errors/infrastructure/database-query-error.ts
+var DatabaseQueryError = class extends InfrastructureError {
+  constructor(originalError) {
+    super(INFRA_ERRORS.DATABASE_QUERY_FAILURE, originalError, "INTERNAL_SERVER_ERROR" /* INTERNAL_SERVER_ERROR */);
+    this.name = "DatabaseQueryError";
+  }
+};
+
+// src/common/utils/safe-lookup.ts
+function safeLookup(table, key) {
+  return Object.hasOwn(table, key) ? table[key] : void 0;
 }
 
-// src/http/http-status.ts
+// src/infra/database/prisma/utils/prisma-error-mapper.ts
+var PrismaErrorMapper = class {
+  constructor(errorMapping) {
+    this.errorMapping = errorMapping;
+  }
+  errorMapping;
+  map(error) {
+    if (error instanceof AppError) {
+      return error;
+    }
+    if (error instanceof import_client2.Prisma.PrismaClientKnownRequestError) {
+      const errorFactory = safeLookup(this.errorMapping, error.code);
+      if (errorFactory) {
+        return errorFactory(error);
+      }
+    }
+    return new DatabaseQueryError(error);
+  }
+};
+
+// src/common/errors/domain-error.ts
+var DomainError = class extends AppError {
+  // eslint-disable-next-line @typescript-eslint/no-useless-constructor
+  constructor(detail, type, failureMode, telemetryReason) {
+    super(detail, type, failureMode, telemetryReason);
+  }
+};
+
+// src/common/messages/errors/users.ts
+var USER_ERRORS = {
+  NOT_FOUND: {
+    code: "USER_NOT_FOUND",
+    message: "Usu\xE1rio n\xE3o encontrado."
+  },
+  ALREADY_EXISTS: {
+    code: "USER_ALREADY_EXISTS",
+    message: "Usu\xE1rio j\xE1 existe !"
+  },
+  NOT_CREATED: {
+    code: "USER_NOT_CREATED",
+    message: "Falha ao criar o usu\xE1rio."
+  },
+  NOT_FOUND_FOR_PASSWORD_RESET: {
+    code: "USER_NOT_FOUND_FOR_PASSWORD_RESET",
+    message: "Se o usu\xE1rio existir, voc\xEA receber\xE1 um e-mail com instru\xE7\xF5es para redefinir a senha."
+  }
+};
+
+// src/modules/users/errors/user-already-exists-error.ts
+var UserAlreadyExistsError = class extends DomainError {
+  constructor() {
+    super(USER_ERRORS.ALREADY_EXISTS, "CONFLICT" /* CONFLICT */);
+  }
+};
+
+// src/modules/users/errors/user-not-found-error.ts
+var UserNotFoundError = class extends DomainError {
+  constructor() {
+    super(USER_ERRORS.NOT_FOUND, "NOT_FOUND" /* NOT_FOUND */);
+  }
+};
+
+// src/modules/users/repositories/errors/users-prisma-error-mapping.ts
+var usersPrismaErrorMapping = {
+  P2002: () => new UserAlreadyExistsError(),
+  // Unique constraint violation (create)
+  P2025: () => new UserNotFoundError()
+  // Record not found (delete/update)
+};
+
+// src/common/utils/email.ts
+var import_zod3 = __toESM(require("zod"));
+var MAX_LOCAL_PART = 64;
+var MAX_ADDRESS = 254;
+var emailSchema = import_zod3.default.email().superRefine((email, ctx) => {
+  if (email.length > MAX_ADDRESS || email.indexOf("@") > MAX_LOCAL_PART) {
+    ctx.addIssue({ code: "invalid_format", format: "email", input: email });
+  }
+}).transform((email) => email.toLowerCase());
+
+// src/modules/auth/services/authenticate-user.service.ts
+var import_client3 = require("@prisma/client");
+
+// src/common/messages/errors/auth.ts
+var AUTH_ERRORS = {
+  UNAUTHORIZED: {
+    code: "UNAUTHORIZED",
+    message: "N\xE3o autorizado!"
+  },
+  FORBIDDEN: {
+    code: "FORBIDDEN",
+    message: "Acesso negado!"
+  },
+  INVALID_CREDENTIALS: {
+    code: "INVALID_CREDENTIALS",
+    message: "Credenciais inv\xE1lidas!"
+  },
+  INVALID_TOKEN: {
+    code: "INVALID_TOKEN",
+    message: "Token inv\xE1lido ou expirado!"
+  },
+  PASSWORD_CHANGE_REQUIRED: {
+    code: "PASSWORD_CHANGE_REQUIRED",
+    message: "\xC9 necess\xE1rio alterar a senha antes de acessar o sistema!"
+  }
+};
+
+// src/modules/auth/errors/invalid-credentials-error.ts
+var InvalidCredentialsError = class extends DomainError {
+  constructor() {
+    super(AUTH_ERRORS.INVALID_CREDENTIALS, "UNAUTHORIZED" /* UNAUTHORIZED */);
+  }
+};
+
+// src/modules/auth/services/authenticate-user.service.ts
+var import_bcryptjs = require("bcryptjs");
+var AuthenticateUserUseCase = class {
+  constructor(usersRepository, authenticationAuditUseCase) {
+    this.usersRepository = usersRepository;
+    this.authenticationAuditUseCase = authenticationAuditUseCase;
+  }
+  usersRepository;
+  authenticationAuditUseCase;
+  async execute({
+    login,
+    password,
+    auditContext
+  }) {
+    const userResult = await this.findByLogin(login);
+    if (isErr(userResult)) {
+      return userResult;
+    }
+    const user = userResult.value;
+    if (!user) {
+      return await this.auditAndReject({ ...auditContext, status: import_client3.AuthenticationStatus.USER_NOT_EXISTS });
+    }
+    const doesPasswordMatch = await (0, import_bcryptjs.compare)(password, user.passwordHash);
+    if (!doesPasswordMatch) {
+      return await this.auditAndReject({
+        ...auditContext,
+        status: import_client3.AuthenticationStatus.INCORRECT_PASSWORD,
+        userId: user.id
+      });
+    }
+    await this.authenticationAuditUseCase.execute({
+      ...auditContext,
+      status: import_client3.AuthenticationStatus.SUCCESS,
+      userId: user.id
+    });
+    return ok({ user });
+  }
+  /** The login field is either an email or a username; nothing else differs. */
+  async findByLogin(login) {
+    return emailSchema.safeParse(login).success ? await this.usersRepository.findBy({ email: login }) : await this.usersRepository.findBy({ username: login });
+  }
+  /**
+   * Every rejection is audited and then reported identically — deliberately, so
+   * a wrong password and an unknown user are indistinguishable to the caller.
+   */
+  async auditAndReject(audit) {
+    await this.authenticationAuditUseCase.execute(audit);
+    return err(new InvalidCredentialsError());
+  }
+};
+
+// src/modules/auth/repositories/prisma-authentication-audit.repository.ts
+var PrismaAuthenticationAuditRepository = class {
+  async create(data) {
+    try {
+      const audit = await prisma.authenticationAudit.create({ data: toAuditRow(data) });
+      return ok(audit);
+    } catch (error) {
+      return err(new DatabaseQueryError(error));
+    }
+  }
+};
+function toAuditRow(data) {
+  return {
+    status: data.status,
+    userId: data.userId ?? null,
+    ipAddress: data.ipAddress ?? null,
+    remotePort: data.remotePort ?? null,
+    userAgent: data.userAgent ?? null,
+    origin: data.origin ?? null
+  };
+}
+
+// src/infra/sentry/capture.ts
+var import_node2 = require("@sentry/node");
+function captureError(error, context = {}) {
+  if (!(0, import_node2.isInitialized)()) return;
+  const normalized = error instanceof Error ? error : new Error(String(error));
+  (0, import_node2.withScope)((scope) => {
+    const userId = getUserId();
+    if (userId) {
+      scope.setUser({ id: userId });
+    }
+    scope.setContext("runtime", { requestId: getRequestId(), ...context });
+    (0, import_node2.captureException)(normalized);
+  });
+}
+
+// src/modules/auth/services/authentication-audit.service.ts
+var AuthenticationAuditUseCase = class {
+  constructor(authenticationAuditRepository) {
+    this.authenticationAuditRepository = authenticationAuditRepository;
+  }
+  authenticationAuditRepository;
+  async execute(data) {
+    const result = await this.authenticationAuditRepository.create(data);
+    if (isErr(result)) {
+      logger.error({ error: result.error }, "Falha ao criar registro de auditoria de autentica\xE7\xE3o");
+      captureError(result.error, { status: data.status });
+      return result;
+    }
+    return ok(void 0);
+  }
+};
+
+// src/modules/auth/factories/make-authentication-audit.service.ts
+function makeAuthenticationAuditUseCase() {
+  const authenticationAuditRepository = new PrismaAuthenticationAuditRepository();
+  return new AuthenticationAuditUseCase(authenticationAuditRepository);
+}
+
+// src/modules/auth/factories/make-authenticate-user.service.ts
+function makeAuthenticateUserUseCase() {
+  const usersErrorMapper = new PrismaErrorMapper(usersPrismaErrorMapping);
+  const usersRepository = new PrismaUsersRepository(usersErrorMapper);
+  const authenticationAuditUseCase = makeAuthenticationAuditUseCase();
+  return new AuthenticateUserUseCase(usersRepository, authenticationAuditUseCase);
+}
+
+// src/modules/users/presenters/user.presenter.ts
+var UserPresenter = class {
+  static toHTTP(input) {
+    if (Array.isArray(input)) {
+      return input.map((u) => this.toHTTP(u));
+    }
+    return {
+      publicId: input.publicId,
+      name: input.name,
+      email: input.email,
+      cpf: input.cpf,
+      role: input.role,
+      createdAt: input.createdAt,
+      updatedAt: input.updatedAt
+    };
+  }
+};
+
+// src/common/constants/http-status.ts
 var HTTP_STATUS = {
   OK: 200,
   CREATED: 201,
@@ -838,7 +944,7 @@ var HTTP_STATUS = {
   SERVICE_UNAVAILABLE: 503
 };
 
-// src/errors/http-errors/http-error-status.mapper.ts
+// src/common/filters/http-error-status.mapper.ts
 var STATUS_MAP = {
   ["OK" /* OK */]: HTTP_STATUS.OK,
   ["BAD_REQUEST" /* BAD_REQUEST */]: HTTP_STATUS.BAD_REQUEST,
@@ -855,7 +961,7 @@ function toHttpStatus(type) {
   return safeLookup(STATUS_MAP, type) ?? HTTP_STATUS.INTERNAL_SERVER_ERROR;
 }
 
-// src/errors/http-errors/http-error-mapper.ts
+// src/common/filters/http-error-mapper.ts
 var HttpErrorMapper = class {
   static map(error, reply) {
     if (reply.sent) {
@@ -873,85 +979,312 @@ var HttpErrorMapper = class {
   }
 };
 
-// src/messages/constants/auth/auth.ts
-var AUTH_CONSTANTS = {
-  PASSWORD_CHANGED_SUCCESS: "Password changed successfully!"
-};
-
-// src/http/controllers/users/reset-password.controller.ts
-async function resetPassword(request, reply) {
-  const { password, token } = request.body;
-  const resetPasswordUseCase = makeResetPasswordUseCase();
-  const result = await resetPasswordUseCase.execute({ password, token });
+// src/modules/auth/controllers/authenticate-user.controller.ts
+function getAuthenticationAuditContext(request) {
+  return {
+    ipAddress: request.ip,
+    remotePort: request.socket.remotePort?.toString() ?? null,
+    userAgent: typeof request.headers["user-agent"] === "string" ? request.headers["user-agent"] : null,
+    origin: typeof request.headers.origin === "string" ? request.headers.origin : null
+  };
+}
+async function authenticateUser(request, reply) {
+  const { login, password } = request.body;
+  const auditContext = getAuthenticationAuditContext(request);
+  const authenticateUserUseCase = makeAuthenticateUserUseCase();
+  const result = await authenticateUserUseCase.execute({
+    login,
+    password,
+    auditContext
+  });
   if (isErr(result)) {
+    logger.warn({ login, ip: request.ip }, "Tentativa de login falhou");
     return HttpErrorMapper.map(result.error, reply);
   }
   const { user } = result.value;
-  logger.info({ userId: user.publicId }, AUTH_CONSTANTS.PASSWORD_CHANGED_SUCCESS);
-  return reply.code(HTTP_STATUS.OK).send({ message: AUTH_CONSTANTS.PASSWORD_CHANGED_SUCCESS });
+  logger.info("Usu\xE1rio autenticado com sucesso!");
+  const token = await reply.jwtSign({ sub: user.publicId, role: user.role, iatMs: Date.now() }, { expiresIn: "1d" });
+  return reply.code(HTTP_STATUS.OK).send({ token, user: UserPresenter.toHTTP(user) });
 }
 
-// src/use-cases/users/register-user.ts
-var import_bcryptjs2 = require("bcryptjs");
+// src/infra/outbox/repositories/prisma-outbox-event.repository.ts
+var import_client4 = require("@prisma/client");
+var PrismaOutboxRepository = class {
+  constructor(dbContext, domainErrorMapper, infraErrorMapper) {
+    this.dbContext = dbContext;
+    this.domainErrorMapper = domainErrorMapper;
+    this.infraErrorMapper = infraErrorMapper;
+  }
+  dbContext;
+  domainErrorMapper;
+  infraErrorMapper;
+  async create(data) {
+    try {
+      const outboxEvent = await this.dbContext.client.outboxEvent.create({
+        data: {
+          type: data.type,
+          status: data.status,
+          payload: data.payload,
+          expiresAt: data.expiresAt ?? null
+        }
+      });
+      return ok(this.toEntity(outboxEvent));
+    } catch (error) {
+      return err(this.domainErrorMapper.map(error));
+    }
+  }
+  async findPending(limit) {
+    try {
+      const events = await this.dbContext.client.outboxEvent.findMany({
+        where: { status: "PENDING" /* PENDING */ },
+        orderBy: { occurredAt: "asc" },
+        take: limit
+      });
+      return ok(events.map((e) => this.toEntity(e)));
+    } catch (error) {
+      return err(this.infraErrorMapper.map(error));
+    }
+  }
+  async findStuck(stuckBefore, limit) {
+    try {
+      const events = await this.dbContext.client.outboxEvent.findMany({
+        where: {
+          status: "SENDING" /* SENDING */,
+          sendingAt: { lte: stuckBefore }
+        },
+        orderBy: { sendingAt: "asc" },
+        take: limit
+      });
+      return ok(events.map((e) => this.toEntity(e)));
+    } catch (error) {
+      return err(this.infraErrorMapper.map(error));
+    }
+  }
+  async findFailed(limit) {
+    try {
+      const events = await this.dbContext.client.outboxEvent.findMany({
+        where: { status: "FAILED" /* FAILED */ },
+        orderBy: { occurredAt: "desc" },
+        take: limit
+      });
+      return ok(events.map((e) => this.toEntity(e)));
+    } catch (error) {
+      return err(this.infraErrorMapper.map(error));
+    }
+  }
+  async retryFailed(publicId) {
+    try {
+      const result = await this.dbContext.client.outboxEvent.updateMany({
+        where: {
+          publicId,
+          status: "FAILED" /* FAILED */
+        },
+        data: {
+          status: "PENDING" /* PENDING */,
+          sendingAt: null,
+          attempts: 0
+        }
+      });
+      return ok(result.count === 1);
+    } catch (error) {
+      return err(this.infraErrorMapper.map(error));
+    }
+  }
+  async findByPublicId(publicId) {
+    try {
+      const event = await this.dbContext.client.outboxEvent.findUnique({
+        where: { publicId }
+      });
+      return ok(event ? this.toEntity(event) : null);
+    } catch (error) {
+      return err(this.infraErrorMapper.map(error));
+    }
+  }
+  async claim(filter) {
+    try {
+      const result = await this.dbContext.client.outboxEvent.updateMany({
+        where: {
+          publicId: filter.publicId,
+          status: filter.fromStatus,
+          ...filter.stuckBefore ? { sendingAt: { lte: filter.stuckBefore } } : {}
+        },
+        data: {
+          status: "SENDING" /* SENDING */,
+          sendingAt: /* @__PURE__ */ new Date(),
+          attempts: { increment: 1 }
+        }
+      });
+      return ok(result.count === 1);
+    } catch (error) {
+      return err(this.infraErrorMapper.map(error));
+    }
+  }
+  async updateStatus(publicId, status) {
+    try {
+      await this.dbContext.client.outboxEvent.update({
+        where: { publicId },
+        data: {
+          status,
+          // SENDING marca o início do ciclo de despacho; demais status limpam o marcador
+          ...status === "SENDING" /* SENDING */ ? { sendingAt: /* @__PURE__ */ new Date(), attempts: { increment: 1 } } : { sendingAt: null }
+        }
+      });
+      return ok(void 0);
+    } catch (error) {
+      return err(this.infraErrorMapper.map(error));
+    }
+  }
+  async updatePendingRecipients(publicId, pendingRecipients) {
+    try {
+      await this.dbContext.client.outboxEvent.update({
+        where: { publicId },
+        data: { pendingRecipients }
+      });
+      return ok(void 0);
+    } catch (error) {
+      return err(this.infraErrorMapper.map(error));
+    }
+  }
+  async delete(publicId) {
+    try {
+      await this.dbContext.client.outboxEvent.delete({
+        where: { publicId }
+      });
+      return ok(void 0);
+    } catch (error) {
+      if (error instanceof import_client4.Prisma.PrismaClientKnownRequestError && error.code === "P2025") {
+        return ok(void 0);
+      }
+      return err(this.infraErrorMapper.map(error));
+    }
+  }
+  async deleteExpired(now, batchSize) {
+    try {
+      const batch = await this.dbContext.client.outboxEvent.findMany({
+        where: { expiresAt: { lte: now } },
+        select: { id: true },
+        orderBy: { expiresAt: "asc" },
+        take: batchSize
+      });
+      if (batch.length === 0) {
+        return ok(0);
+      }
+      const result = await this.dbContext.client.outboxEvent.deleteMany({
+        where: { id: { in: batch.map((e) => e.id) } }
+      });
+      return ok(result.count);
+    } catch (error) {
+      return err(this.infraErrorMapper.map(error));
+    }
+  }
+  async deleteOlderThan(cutoff, batchSize) {
+    try {
+      const batch = await this.dbContext.client.outboxEvent.findMany({
+        where: { occurredAt: { lt: cutoff } },
+        select: { id: true, status: true },
+        orderBy: { occurredAt: "asc" },
+        take: batchSize
+      });
+      if (batch.length === 0) {
+        return ok({ deleted: 0, byStatus: {} });
+      }
+      const result = await this.dbContext.client.outboxEvent.deleteMany({
+        where: { id: { in: batch.map((e) => e.id) } }
+      });
+      const byStatus = {};
+      for (const event of batch) {
+        const status = event.status;
+        byStatus[status] = (byStatus[status] ?? 0) + 1;
+      }
+      return ok({ deleted: result.count, byStatus });
+    } catch (error) {
+      return err(this.infraErrorMapper.map(error));
+    }
+  }
+  async deleteFailedOlderThan(cutoff, batchSize) {
+    try {
+      const batch = await this.dbContext.client.outboxEvent.findMany({
+        where: {
+          status: "FAILED" /* FAILED */,
+          occurredAt: { lt: cutoff }
+        },
+        select: { id: true },
+        orderBy: { occurredAt: "asc" },
+        take: batchSize
+      });
+      if (batch.length === 0) {
+        return ok(0);
+      }
+      const result = await this.dbContext.client.outboxEvent.deleteMany({
+        where: { id: { in: batch.map((e) => e.id) } }
+      });
+      return ok(result.count);
+    } catch (error) {
+      return err(this.infraErrorMapper.map(error));
+    }
+  }
+  // ─── Mapper ──────────────────────────────────────────────────────────────────
+  toEntity(raw) {
+    return {
+      id: raw.id,
+      publicId: raw.publicId,
+      type: raw.type,
+      status: raw.status,
+      payload: raw.payload,
+      attempts: raw.attempts,
+      occurredAt: raw.occurredAt,
+      sendingAt: raw.sendingAt || void 0,
+      expiresAt: raw.expiresAt || void 0,
+      pendingRecipients: raw.pendingRecipients
+    };
+  }
+};
 
-// src/use-cases/errors/user-not-created-error.ts
-var UserNotCreatedError = class extends DomainError {
+// src/common/messages/errors/outbox.ts
+var OUTBOX_ERRORS = {
+  EVENT_NOT_FOUND: {
+    code: "OUTBOX_EVENT_NOT_FOUND",
+    message: "O evento de outbox solicitado n\xE3o foi encontrado no banco de dados."
+  },
+  OPERATION_FAILED: {
+    code: "OUTBOX_OPERATION_FAILED",
+    message: "Falha ao processar opera\xE7\xE3o da outbox no banco de dados."
+  }
+};
+
+// src/infra/outbox/errors/outbox-errors.ts
+var OutboxEventNotFoundDomainError = class extends DomainError {
   constructor() {
-    super(USER_ERRORS.NOT_CREATED, "INTERNAL_SERVER_ERROR" /* INTERNAL_SERVER_ERROR */);
+    super(OUTBOX_ERRORS.EVENT_NOT_FOUND, "NOT_FOUND" /* NOT_FOUND */);
+  }
+};
+var OutboxOperationFailedSystemError = class extends SystemError {
+  constructor() {
+    super(OUTBOX_ERRORS.OPERATION_FAILED, "INTERNAL_SERVER_ERROR" /* INTERNAL_SERVER_ERROR */);
+  }
+};
+var OutboxEventNotFoundInfraError = class extends InfrastructureError {
+  constructor(originalError) {
+    super(OUTBOX_ERRORS.EVENT_NOT_FOUND, originalError);
+  }
+};
+var OutboxOperationFailedInfraError = class extends InfrastructureError {
+  constructor(originalError) {
+    super(OUTBOX_ERRORS.OPERATION_FAILED, originalError);
   }
 };
 
-// src/use-cases/users/register-user.ts
-var RegisterUserUseCase = class {
-  constructor(usersRepository) {
-    this.usersRepository = usersRepository;
-  }
-  usersRepository;
-  async execute({
-    name,
-    email,
-    cpf: cpf2,
-    username,
-    password,
-    role
-  }) {
-    const taken = await this.findExistingUser({ email, cpf: cpf2, username });
-    if (taken) {
-      return taken;
-    }
-    const passwordHash = await (0, import_bcryptjs2.hash)(password, env.HASH_SALT_ROUNDS);
-    const createResult = await this.usersRepository.create({
-      name,
-      email,
-      cpf: cpf2,
-      username,
-      passwordHash,
-      role
-    });
-    if (isErr(createResult)) {
-      return createResult;
-    }
-    const user = createResult.value;
-    if (!user) {
-      return err(new UserNotCreatedError());
-    }
-    return ok({ user });
-  }
-  /**
-   * Email, CPF and username are all unique; any one of them already in use
-   * means the same answer. Returns the failure to propagate, or null when the
-   * identity is free.
-   */
-  async findExistingUser(params) {
-    const existing = await this.usersRepository.findBy(params);
-    if (isErr(existing)) {
-      return existing;
-    }
-    return existing.value ? err(new UserAlreadyExistsError()) : null;
-  }
+// src/infra/outbox/repositories/errors/outbox-prisma-error-mapping.ts
+var outboxDomainPrismaErrorMapping = {
+  P2025: () => new OutboxEventNotFoundDomainError(),
+  P2003: () => new OutboxOperationFailedSystemError()
+};
+var outboxInfraPrismaErrorMapping = {
+  P2025: (error) => new OutboxEventNotFoundInfraError(error),
+  P2003: (error) => new OutboxOperationFailedInfraError(error)
 };
 
-// src/use-cases/decorators/transactional-use-case.decorator.ts
+// src/common/decorators/transactional-use-case.decorator.ts
 var RollbackTransactionError = class extends Error {
   constructor(result) {
     super("Rollback requested by domain logic");
@@ -984,587 +1317,7 @@ var TransactionalUseCaseDecorator = class {
   }
 };
 
-// src/use-cases/factories/make-register-user-use-case.ts
-function makeRegisterUserUseCase() {
-  const dbContext = new DatabaseContext();
-  const errorMapper = new PrismaErrorMapper(userPrismaErrorMapping);
-  const usersRepository = new PrismaUsersRepository(errorMapper, dbContext);
-  const registerUseCase = new RegisterUserUseCase(usersRepository);
-  return new TransactionalUseCaseDecorator(registerUseCase, dbContext);
-}
-
-// src/http/presenters/user-presenter.ts
-var UserPresenter = class {
-  static toHTTP(input) {
-    if (Array.isArray(input)) {
-      return input.map((u) => this.toHTTP(u));
-    }
-    return {
-      publicId: input.publicId,
-      name: input.name,
-      email: input.email,
-      cpf: input.cpf,
-      role: input.role,
-      createdAt: input.createdAt,
-      updatedAt: input.updatedAt
-    };
-  }
-};
-
-// src/http/controllers/users/register-user.controller.ts
-async function register(request, reply) {
-  const { name, email, cpf: cpf2, username, password } = request.body;
-  const registerUseCase = makeRegisterUserUseCase();
-  const result = await registerUseCase.execute({
-    name,
-    email,
-    cpf: cpf2,
-    password,
-    username,
-    role: "DEFAULT" /* DEFAULT */
-  });
-  if (isErr(result)) {
-    return HttpErrorMapper.map(result.error, reply);
-  }
-  const { user } = result.value;
-  logger.info({ userId: user.publicId }, "Usu\xE1rio comum registrado com sucesso!");
-  return reply.code(HTTP_STATUS.CREATED).send({ user: UserPresenter.toHTTP(user) });
-}
-async function registerAdmin(request, reply) {
-  const { name, email, cpf: cpf2, username, password } = request.body;
-  const registerUseCase = makeRegisterUserUseCase();
-  const result = await registerUseCase.execute({
-    name,
-    email,
-    cpf: cpf2,
-    username,
-    password,
-    role: "ADMIN" /* ADMIN */
-  });
-  if (isErr(result)) {
-    return HttpErrorMapper.map(result.error, reply);
-  }
-  const { user } = result.value;
-  logger.info({ userId: user.publicId }, "Usu\xE1rio administrador registrado com sucesso!");
-  return reply.code(HTTP_STATUS.CREATED).send({ user: UserPresenter.toHTTP(user) });
-}
-
-// src/http/middlewares/verify-jwt.middleware.ts
-async function verifyJwt(request, reply) {
-  try {
-    await request.jwtVerify();
-  } catch {
-    return reply.code(HTTP_STATUS.UNAUTHORIZED).send({ message: AUTH_ERRORS.UNAUTHORIZED.message });
-  }
-}
-
-// src/http/middlewares/verify-user-role.middleware.ts
-function verifyUserRole(allowedRoles) {
-  return async (request, reply) => {
-    const { role } = request.user;
-    if (!role) {
-      return reply.code(HTTP_STATUS.UNAUTHORIZED).send({ message: AUTH_ERRORS.UNAUTHORIZED.message });
-    }
-    if (!allowedRoles.includes(role)) {
-      return reply.code(HTTP_STATUS.FORBIDDEN).send({ message: AUTH_ERRORS.FORBIDDEN.message });
-    }
-  };
-}
-
-// src/core/validation/email.ts
-var import_zod3 = __toESM(require("zod"));
-var emailSchema = import_zod3.default.email().transform((email) => email.toLowerCase());
-
-// src/use-cases/users/authenticate-user.ts
-var import_client3 = require("@prisma/client");
-
-// src/use-cases/errors/invalid-credentials-error.ts
-var InvalidCredentialsError = class extends DomainError {
-  constructor() {
-    super(AUTH_ERRORS.INVALID_CREDENTIALS, "UNAUTHORIZED" /* UNAUTHORIZED */);
-  }
-};
-
-// src/use-cases/users/authenticate-user.ts
-var import_bcryptjs3 = require("bcryptjs");
-var AuthenticateUserUseCase = class {
-  constructor(usersRepository, authenticationAuditUseCase) {
-    this.usersRepository = usersRepository;
-    this.authenticationAuditUseCase = authenticationAuditUseCase;
-  }
-  usersRepository;
-  authenticationAuditUseCase;
-  async execute({
-    login,
-    password,
-    auditContext
-  }) {
-    const userResult = await this.findByLogin(login);
-    if (isErr(userResult)) {
-      return userResult;
-    }
-    const user = userResult.value;
-    if (!user) {
-      return await this.auditAndReject({ ...auditContext, status: import_client3.AuthenticationStatus.USER_NOT_EXISTS });
-    }
-    const doesPasswordMatch = await (0, import_bcryptjs3.compare)(password, user.passwordHash);
-    if (!doesPasswordMatch) {
-      return await this.auditAndReject({
-        ...auditContext,
-        status: import_client3.AuthenticationStatus.INCORRECT_PASSWORD,
-        userId: user.id
-      });
-    }
-    await this.authenticationAuditUseCase.execute({
-      ...auditContext,
-      status: import_client3.AuthenticationStatus.SUCCESS,
-      userId: user.id
-    });
-    return ok({ user });
-  }
-  /** The login field is either an email or a username; nothing else differs. */
-  async findByLogin(login) {
-    return emailSchema.safeParse(login).success ? await this.usersRepository.findBy({ email: login }) : await this.usersRepository.findBy({ username: login });
-  }
-  /**
-   * Every rejection is audited and then reported identically — deliberately, so
-   * a wrong password and an unknown user are indistinguishable to the caller.
-   */
-  async auditAndReject(audit) {
-    await this.authenticationAuditUseCase.execute(audit);
-    return err(new InvalidCredentialsError());
-  }
-};
-
-// src/repositories/prisma/prisma-authentication-audit-repository.ts
-var PrismaAuthenticationAuditRepository = class {
-  async create(data) {
-    try {
-      const audit = await prisma.authenticationAudit.create({ data: toAuditRow(data) });
-      return ok(audit);
-    } catch (error) {
-      return err(new DatabaseQueryError(error));
-    }
-  }
-};
-function toAuditRow(data) {
-  return {
-    status: data.status,
-    userId: data.userId ?? null,
-    ipAddress: data.ipAddress ?? null,
-    remotePort: data.remotePort ?? null,
-    userAgent: data.userAgent ?? null,
-    origin: data.origin ?? null
-  };
-}
-
-// src/lib/sentry/capture.ts
-var import_node2 = require("@sentry/node");
-function captureError(error, context = {}) {
-  if (!(0, import_node2.isInitialized)()) return;
-  const normalized = error instanceof Error ? error : new Error(String(error));
-  (0, import_node2.withScope)((scope) => {
-    const userId = getUserId();
-    if (userId) {
-      scope.setUser({ id: userId });
-    }
-    scope.setContext("runtime", { requestId: getRequestId(), ...context });
-    (0, import_node2.captureException)(normalized);
-  });
-}
-
-// src/use-cases/authentication-audit/authentication-audit.ts
-var AuthenticationAuditUseCase = class {
-  constructor(authenticationAuditRepository) {
-    this.authenticationAuditRepository = authenticationAuditRepository;
-  }
-  authenticationAuditRepository;
-  async execute(data) {
-    const result = await this.authenticationAuditRepository.create(data);
-    if (isErr(result)) {
-      logger.error({ error: result.error }, "Falha ao criar registro de auditoria de autentica\xE7\xE3o");
-      captureError(result.error, { status: data.status });
-      return result;
-    }
-    return ok(void 0);
-  }
-};
-
-// src/use-cases/factories/make-authentication-audit-use-case.ts
-function makeAuthenticationAuditUseCase() {
-  const authenticationAuditRepository = new PrismaAuthenticationAuditRepository();
-  return new AuthenticationAuditUseCase(authenticationAuditRepository);
-}
-
-// src/use-cases/factories/make-authenticate-user-use-case.ts
-function makeAuthenticateUserUseCase() {
-  const errorMapper = new PrismaErrorMapper(userPrismaErrorMapping);
-  const usersRepository = new PrismaUsersRepository(errorMapper);
-  const authenticationAuditUseCase = makeAuthenticationAuditUseCase();
-  return new AuthenticateUserUseCase(usersRepository, authenticationAuditUseCase);
-}
-
-// src/http/controllers/users/authenticate-user.controller.ts
-function getAuthenticationAuditContext(request) {
-  return {
-    ipAddress: request.ip,
-    remotePort: request.socket.remotePort?.toString() ?? null,
-    userAgent: typeof request.headers["user-agent"] === "string" ? request.headers["user-agent"] : null,
-    origin: typeof request.headers.origin === "string" ? request.headers.origin : null
-  };
-}
-async function authenticateUser(request, reply) {
-  const { login, password } = request.body;
-  const auditContext = getAuthenticationAuditContext(request);
-  const authenticateUserUseCase = makeAuthenticateUserUseCase();
-  const result = await authenticateUserUseCase.execute({
-    login,
-    password,
-    auditContext
-  });
-  if (isErr(result)) {
-    logger.warn({ login, ip: request.ip }, "Tentativa de login falhou");
-    return HttpErrorMapper.map(result.error, reply);
-  }
-  const { user } = result.value;
-  logger.info("Usu\xE1rio autenticado com sucesso!");
-  const token = await reply.jwtSign({ sub: user.publicId, role: user.role }, { expiresIn: "1d" });
-  return reply.code(HTTP_STATUS.OK).send({ token, user: UserPresenter.toHTTP(user) });
-}
-
-// src/use-cases/users/delete-user.ts
-var DeleteUserUseCase = class {
-  constructor(usersRepository) {
-    this.usersRepository = usersRepository;
-  }
-  usersRepository;
-  async execute({ publicId }) {
-    const userResult = await this.usersRepository.findBy({ publicId });
-    if (isErr(userResult)) {
-      return userResult;
-    }
-    const userExists = userResult.value;
-    if (!userExists) {
-      return err(new UserNotFoundError());
-    }
-    const deleteResult = await this.usersRepository.delete(userExists.publicId);
-    if (isErr(deleteResult)) {
-      return deleteResult;
-    }
-    return ok(void 0);
-  }
-};
-
-// src/use-cases/factories/make-delete-user-use-case.ts
-function makeDeleteUserUseCase() {
-  const errorMapper = new PrismaErrorMapper(userPrismaErrorMapping);
-  const usersRepository = new PrismaUsersRepository(errorMapper);
-  return new DeleteUserUseCase(usersRepository);
-}
-
-// src/http/controllers/users/delete-user.controller.ts
-async function deleteUser(request, reply) {
-  const deleteUserUseCase = makeDeleteUserUseCase();
-  const result = await deleteUserUseCase.execute({
-    publicId: request.user.sub
-  });
-  if (isErr(result)) {
-    return HttpErrorMapper.map(result.error, reply);
-  }
-  logger.info("Usu\xE1rio deletado com sucesso!");
-  return reply.code(HTTP_STATUS.NO_CONTENT).send();
-}
-async function deleteUserByPublicId(request, reply) {
-  const { publicId } = request.params;
-  const deleteUserUseCase = makeDeleteUserUseCase();
-  const result = await deleteUserUseCase.execute({
-    publicId
-  });
-  if (isErr(result)) {
-    return HttpErrorMapper.map(result.error, reply);
-  }
-  logger.info({ targetId: publicId }, "Usu\xE1rio deletado com sucesso!");
-  return reply.code(HTTP_STATUS.NO_CONTENT).send();
-}
-
-// src/repositories/prisma/prisma-outbox-event-repository.ts
-var import_client4 = require("@prisma/client");
-var PrismaOutboxRepository = class {
-  constructor(dbContext, httpErrorMapper, infraErrorMapper) {
-    this.dbContext = dbContext;
-    this.httpErrorMapper = httpErrorMapper;
-    this.infraErrorMapper = infraErrorMapper;
-  }
-  dbContext;
-  httpErrorMapper;
-  infraErrorMapper;
-  async create(data) {
-    try {
-      const outboxEvent = await this.dbContext.client.outboxEvent.create({
-        data: {
-          type: data.type,
-          status: data.status,
-          payload: data.payload,
-          expiresAt: data.expiresAt ?? null
-        }
-      });
-      return ok(this.toEntity(outboxEvent));
-    } catch (error) {
-      return err(this.httpErrorMapper.mapToKnownError(error));
-    }
-  }
-  async findPending(limit) {
-    try {
-      const events = await this.dbContext.client.outboxEvent.findMany({
-        where: { status: "PENDING" /* PENDING */ },
-        orderBy: { occurredAt: "asc" },
-        take: limit
-      });
-      return ok(events.map((e) => this.toEntity(e)));
-    } catch (error) {
-      return err(this.infraErrorMapper.mapToKnownError(error));
-    }
-  }
-  async findStuck(stuckBefore, limit) {
-    try {
-      const events = await this.dbContext.client.outboxEvent.findMany({
-        where: {
-          status: "SENDING" /* SENDING */,
-          sendingAt: { lte: stuckBefore }
-        },
-        orderBy: { sendingAt: "asc" },
-        take: limit
-      });
-      return ok(events.map((e) => this.toEntity(e)));
-    } catch (error) {
-      return err(this.infraErrorMapper.mapToKnownError(error));
-    }
-  }
-  async findFailed(limit) {
-    try {
-      const events = await this.dbContext.client.outboxEvent.findMany({
-        where: { status: "FAILED" /* FAILED */ },
-        orderBy: { occurredAt: "desc" },
-        take: limit
-      });
-      return ok(events.map((e) => this.toEntity(e)));
-    } catch (error) {
-      return err(this.infraErrorMapper.mapToKnownError(error));
-    }
-  }
-  async retryFailed(publicId) {
-    try {
-      const result = await this.dbContext.client.outboxEvent.updateMany({
-        where: {
-          publicId,
-          status: "FAILED" /* FAILED */
-        },
-        data: {
-          status: "PENDING" /* PENDING */,
-          sendingAt: null,
-          attempts: 0
-        }
-      });
-      return ok(result.count === 1);
-    } catch (error) {
-      return err(this.infraErrorMapper.mapToKnownError(error));
-    }
-  }
-  async findByPublicId(publicId) {
-    try {
-      const event = await this.dbContext.client.outboxEvent.findUnique({
-        where: { publicId }
-      });
-      return ok(event ? this.toEntity(event) : null);
-    } catch (error) {
-      return err(this.infraErrorMapper.mapToKnownError(error));
-    }
-  }
-  async claim(filter) {
-    try {
-      const result = await this.dbContext.client.outboxEvent.updateMany({
-        where: {
-          publicId: filter.publicId,
-          status: filter.fromStatus,
-          ...filter.stuckBefore ? { sendingAt: { lte: filter.stuckBefore } } : {}
-        },
-        data: {
-          status: "SENDING" /* SENDING */,
-          sendingAt: /* @__PURE__ */ new Date(),
-          attempts: { increment: 1 }
-        }
-      });
-      return ok(result.count === 1);
-    } catch (error) {
-      return err(this.infraErrorMapper.mapToKnownError(error));
-    }
-  }
-  async updateStatus(publicId, status) {
-    try {
-      await this.dbContext.client.outboxEvent.update({
-        where: { publicId },
-        data: {
-          status,
-          // SENDING marca o início do ciclo de despacho; demais status limpam o marcador
-          ...status === "SENDING" /* SENDING */ ? { sendingAt: /* @__PURE__ */ new Date(), attempts: { increment: 1 } } : { sendingAt: null }
-        }
-      });
-      return ok(void 0);
-    } catch (error) {
-      return err(this.infraErrorMapper.mapToKnownError(error));
-    }
-  }
-  async updatePendingRecipients(publicId, pendingRecipients) {
-    try {
-      await this.dbContext.client.outboxEvent.update({
-        where: { publicId },
-        data: { pendingRecipients }
-      });
-      return ok(void 0);
-    } catch (error) {
-      return err(this.infraErrorMapper.mapToKnownError(error));
-    }
-  }
-  async delete(publicId) {
-    try {
-      await this.dbContext.client.outboxEvent.delete({
-        where: { publicId }
-      });
-      return ok(void 0);
-    } catch (error) {
-      if (error instanceof import_client4.Prisma.PrismaClientKnownRequestError && error.code === "P2025") {
-        return ok(void 0);
-      }
-      return err(this.infraErrorMapper.mapToKnownError(error));
-    }
-  }
-  async deleteExpired(now, batchSize) {
-    try {
-      const batch = await this.dbContext.client.outboxEvent.findMany({
-        where: { expiresAt: { lte: now } },
-        select: { id: true },
-        orderBy: { expiresAt: "asc" },
-        take: batchSize
-      });
-      if (batch.length === 0) {
-        return ok(0);
-      }
-      const result = await this.dbContext.client.outboxEvent.deleteMany({
-        where: { id: { in: batch.map((e) => e.id) } }
-      });
-      return ok(result.count);
-    } catch (error) {
-      return err(this.infraErrorMapper.mapToKnownError(error));
-    }
-  }
-  async deleteOlderThan(cutoff, batchSize) {
-    try {
-      const batch = await this.dbContext.client.outboxEvent.findMany({
-        where: { occurredAt: { lt: cutoff } },
-        select: { id: true, status: true },
-        orderBy: { occurredAt: "asc" },
-        take: batchSize
-      });
-      if (batch.length === 0) {
-        return ok({ deleted: 0, byStatus: {} });
-      }
-      const result = await this.dbContext.client.outboxEvent.deleteMany({
-        where: { id: { in: batch.map((e) => e.id) } }
-      });
-      const byStatus = {};
-      for (const event of batch) {
-        const status = event.status;
-        byStatus[status] = (byStatus[status] ?? 0) + 1;
-      }
-      return ok({ deleted: result.count, byStatus });
-    } catch (error) {
-      return err(this.infraErrorMapper.mapToKnownError(error));
-    }
-  }
-  async deleteFailedOlderThan(cutoff, batchSize) {
-    try {
-      const batch = await this.dbContext.client.outboxEvent.findMany({
-        where: {
-          status: "FAILED" /* FAILED */,
-          occurredAt: { lt: cutoff }
-        },
-        select: { id: true },
-        orderBy: { occurredAt: "asc" },
-        take: batchSize
-      });
-      if (batch.length === 0) {
-        return ok(0);
-      }
-      const result = await this.dbContext.client.outboxEvent.deleteMany({
-        where: { id: { in: batch.map((e) => e.id) } }
-      });
-      return ok(result.count);
-    } catch (error) {
-      return err(this.infraErrorMapper.mapToKnownError(error));
-    }
-  }
-  // ─── Mapper ──────────────────────────────────────────────────────────────────
-  toEntity(raw) {
-    return {
-      id: raw.id,
-      publicId: raw.publicId,
-      type: raw.type,
-      status: raw.status,
-      payload: raw.payload,
-      attempts: raw.attempts,
-      occurredAt: raw.occurredAt,
-      sendingAt: raw.sendingAt || void 0,
-      expiresAt: raw.expiresAt || void 0,
-      pendingRecipients: raw.pendingRecipients
-    };
-  }
-};
-
-// src/messages/errors/outbox.ts
-var OUTBOX_ERRORS = {
-  EVENT_NOT_FOUND: {
-    code: "OUTBOX_EVENT_NOT_FOUND",
-    message: "O evento de outbox solicitado n\xE3o foi encontrado no banco de dados."
-  },
-  OPERATION_FAILED: {
-    code: "OUTBOX_OPERATION_FAILED",
-    message: "Falha ao processar opera\xE7\xE3o da outbox no banco de dados."
-  }
-};
-
-// src/use-cases/errors/outbox/outbox-errors.ts
-var OutboxEventNotFoundHttpError = class extends DomainError {
-  constructor() {
-    super(OUTBOX_ERRORS.EVENT_NOT_FOUND, "NOT_FOUND" /* NOT_FOUND */);
-  }
-};
-var OutboxOperationFailedHttpError = class extends SystemError {
-  constructor() {
-    super(OUTBOX_ERRORS.OPERATION_FAILED, "INTERNAL_SERVER_ERROR" /* INTERNAL_SERVER_ERROR */);
-  }
-};
-var OutboxEventNotFoundInfraError = class extends InfrastructureError {
-  constructor(originalError) {
-    super(OUTBOX_ERRORS.EVENT_NOT_FOUND, originalError);
-  }
-};
-var OutboxOperationFailedInfraError = class extends InfrastructureError {
-  constructor(originalError) {
-    super(OUTBOX_ERRORS.OPERATION_FAILED, originalError);
-  }
-};
-
-// src/repositories/prisma/errors/outbox-error-mapping.ts
-var outboxHttpPrismaErrorMapping = {
-  P2025: () => new OutboxEventNotFoundHttpError(),
-  P2003: () => new OutboxOperationFailedHttpError()
-};
-var outboxInfraPrismaErrorMapping = {
-  P2025: (error) => new OutboxEventNotFoundInfraError(error),
-  P2003: (error) => new OutboxOperationFailedInfraError(error)
-};
-
-// src/use-cases/outbox-event/outbox-event-use-case.ts
+// src/infra/outbox/services/outbox-event.service.ts
 var OutboxEventUseCase = class {
   constructor(outboxRepository) {
     this.outboxRepository = outboxRepository;
@@ -1578,10 +1331,10 @@ var OutboxEventUseCase = class {
   }
 };
 
-// src/use-cases/users/forgot-password.ts
+// src/modules/auth/services/forgot-password.service.ts
 var import_node_crypto2 = require("crypto");
 
-// src/core/types/outbox/outbox-event-input.ts
+// src/infra/outbox/interfaces/outbox-event-input.ts
 var OUTBOX_EVENT_TYPES = {
   FORM_SUBMISSION_CREATED: "FormSubmissionCreated",
   // The name of an outbox EVENT TYPE, not a credential — the heuristic pairs
@@ -1591,7 +1344,7 @@ var OUTBOX_EVENT_TYPES = {
   PASSWORD_RESET_REQUESTED: "PasswordResetRequested"
 };
 
-// src/messages/constants/auth/password-reset.ts
+// src/common/messages/constants/auth/password-reset.ts
 var PASSWORD_RESET_CONSTANTS = {
   /** Janela de validade do token — também impressa nos templates de e-mail. */
   TOKEN_EXPIRES_IN_MINUTES: 15,
@@ -1605,7 +1358,13 @@ var PASSWORD_RESET_CONSTANTS = {
   JOB_BACKOFF_DELAY_MS: 3e4
 };
 
-// src/use-cases/users/forgot-password.ts
+// src/modules/auth/helpers/token-hash.ts
+var import_node_crypto = require("crypto");
+function hashResetToken(rawToken) {
+  return (0, import_node_crypto.createHash)("sha256").update(rawToken).digest("hex");
+}
+
+// src/modules/auth/services/forgot-password.service.ts
 var import_ms2 = __toESM(require("ms"));
 var ForgotPasswordUseCase = class {
   constructor(usersRepository, eventRegistration) {
@@ -1660,20 +1419,20 @@ var ForgotPasswordUseCase = class {
   }
 };
 
-// src/use-cases/factories/make-forgot-password-use-case.ts
+// src/modules/auth/factories/make-forgot-password.service.ts
 function makeForgotPasswordUseCase() {
   const dbContext = new DatabaseContext();
-  const userErrorMapper = new PrismaErrorMapper(userPrismaErrorMapping);
-  const outboxHttpMapper = new PrismaErrorMapper(outboxHttpPrismaErrorMapping);
-  const outboxInfraMapper = new PrismaErrorMapper(outboxInfraPrismaErrorMapping);
-  const usersRepository = new PrismaUsersRepository(userErrorMapper, dbContext);
-  const outboxRepository = new PrismaOutboxRepository(dbContext, outboxHttpMapper, outboxInfraMapper);
+  const usersErrorMapper = new PrismaErrorMapper(usersPrismaErrorMapping);
+  const outboxDomainErrorMapper = new PrismaErrorMapper(outboxDomainPrismaErrorMapping);
+  const outboxInfraErrorMapper = new PrismaErrorMapper(outboxInfraPrismaErrorMapping);
+  const usersRepository = new PrismaUsersRepository(usersErrorMapper, dbContext);
+  const outboxRepository = new PrismaOutboxRepository(dbContext, outboxDomainErrorMapper, outboxInfraErrorMapper);
   const eventRegistration = new OutboxEventUseCase(outboxRepository);
   const useCase = new ForgotPasswordUseCase(usersRepository, eventRegistration);
   return new TransactionalUseCaseDecorator(useCase, dbContext);
 }
 
-// src/messages/constants/queue/queue.ts
+// src/common/messages/constants/queue/queue.ts
 var QUEUE = {
   NAMES: {
     MAIL: "mail-queue",
@@ -1703,10 +1462,10 @@ var QUEUE = {
   }
 };
 
-// src/lib/redis/connections/redis-bullMQ-connection.ts
+// src/infra/redis/connections/redis-bullMQ-connection.ts
 var import_ioredis = __toESM(require("ioredis"));
 
-// src/messages/constants/logs/redis.ts
+// src/common/messages/constants/logs/redis.ts
 var REDIS_LOGS = {
   BULLMQ_UNEXPECTED_ERROR: "Erro inesperado na conex\xE3o Redis do BullMQ",
   CACHE_UNEXPECTED_ERROR: "Erro inesperado na conex\xE3o Redis do cache",
@@ -1716,7 +1475,7 @@ var REDIS_LOGS = {
   CONNECTION_RECOVERED: "Conex\xE3o Redis restabelecida"
 };
 
-// src/lib/redis/connections/redis-outage-logger.ts
+// src/infra/redis/connections/redis-outage-logger.ts
 var CONNECTIVITY_ERROR_CODES = /* @__PURE__ */ new Set([
   "ECONNREFUSED",
   "ECONNRESET",
@@ -1816,7 +1575,7 @@ var RedisOutageLogger = class {
   }
 };
 
-// src/lib/redis/connections/attach-outage-logging.ts
+// src/infra/redis/connections/attach-outage-logging.ts
 function attachOutageLogging(redis, subsystem, unexpectedErrorMessage) {
   const outageLogger = new RedisOutageLogger({
     subsystem,
@@ -1852,12 +1611,16 @@ function reportError(outageLogger, subsystem, unexpectedErrorMessage, error) {
   );
 }
 
-// src/lib/redis/connections/redis-bullMQ-connection.ts
+// src/infra/redis/connections/redis-wire-protocol.ts
+var REDIS_WIRE_PROTOCOL = 2;
+
+// src/infra/redis/connections/redis-bullMQ-connection.ts
 function createRedisBullMQConnection() {
   const redis = new import_ioredis.default({
     host: env.REDIS_HOST,
     port: env.REDIS_PORT,
     password: env.REDIS_PASSWORD || void 0,
+    protocol: REDIS_WIRE_PROTOCOL,
     maxRetriesPerRequest: null,
     // Obrigatório para BullMQ
     // === CORREÇÃO DE INFRAESTRUTURA (DOCKER) ===
@@ -1897,7 +1660,7 @@ function attachRedisLogger(redis, context) {
   });
 }
 
-// src/lib/redis/connections/redis-cache-connection.ts
+// src/infra/redis/connections/redis-cache-connection.ts
 var import_ioredis2 = __toESM(require("ioredis"));
 var MAX_RECONNECT_ATTEMPTS = 2;
 var RECONNECT_BACKOFF_STEP_MS = 50;
@@ -1907,6 +1670,7 @@ function createRedisCacheConnection() {
     host: env.REDIS_HOST,
     port: env.REDIS_PORT,
     password: env.REDIS_PASSWORD || void 0,
+    protocol: REDIS_WIRE_PROTOCOL,
     commandTimeout: 1e3,
     connectTimeout: 2e3,
     enableOfflineQueue: true,
@@ -1920,13 +1684,14 @@ function createRedisCacheConnection() {
   return redis;
 }
 
-// src/lib/redis/connections/redis-rate-limiter-connection.ts
+// src/infra/redis/connections/redis-rate-limiter-connection.ts
 var import_ioredis3 = __toESM(require("ioredis"));
 function createRedisRateLimiterConnection() {
   const redis = new import_ioredis3.default({
     host: env.REDIS_HOST,
     port: env.REDIS_PORT,
     password: env.REDIS_PASSWORD || void 0,
+    protocol: REDIS_WIRE_PROTOCOL,
     // === DIFERENÇAS CHAVE PARA O RATE LIMITER ===
     // 1. Timeout agressivo. Rate Limit tem que ser instantâneo.
     // Se demorar mais que 100ms, aborta para não segurar a API.
@@ -1945,18 +1710,19 @@ function createRedisRateLimiterConnection() {
   return redis;
 }
 
-// src/lib/redis/connections/redis-outbox-signal-connection.ts
+// src/infra/redis/connections/redis-outbox-signal-connection.ts
 var import_ioredis4 = __toESM(require("ioredis"));
 var baseConfig2 = {
   host: env.REDIS_HOST,
   port: env.REDIS_PORT,
   password: env.REDIS_PASSWORD || void 0,
+  protocol: REDIS_WIRE_PROTOCOL,
   lazyConnect: true,
   family: 4
   // force IPv4
 };
 
-// src/lib/redis/clients/clients.ts
+// src/infra/redis/clients/clients.ts
 var redisCacheInstance = null;
 var redisRateLimitInstance = null;
 var redisForQueueInstance = null;
@@ -1992,13 +1758,13 @@ async function closeAllRedisConnections() {
   );
 }
 
-// src/lib/queue/outbox-dispatch-queue.ts
+// src/infra/outbox/queue/outbox-dispatch-queue.ts
 var import_bullmq = require("bullmq");
 
-// src/lib/metrics/outbox-metrics.ts
+// src/infra/metrics/outbox-metrics.ts
 var import_prom_client2 = require("prom-client");
 
-// src/lib/metrics/index.ts
+// src/infra/metrics/index.ts
 var import_prom_client = require("prom-client");
 var registry = null;
 var initialized = false;
@@ -2012,7 +1778,7 @@ function getRegistry() {
   return registry;
 }
 
-// src/lib/metrics/outbox-metrics.ts
+// src/infra/metrics/outbox-metrics.ts
 var registry2 = getRegistry();
 var collectMetricsOutboxEventsDispatched = registry2 ? new import_prom_client2.Counter({
   name: "outbox_events_dispatched_total",
@@ -2089,7 +1855,7 @@ var collectMetricsOutboxDispatchEnqueueFailed = registry2 ? new import_prom_clie
   registers: [registry2]
 }) : null;
 
-// src/messages/constants/logs/worker.ts
+// src/common/messages/constants/logs/worker.ts
 var WORKER_LOGS = {
   BATCH_ALREADY_SENT: "Lote j\xE1 enviado anteriormente. Limpando DB e abortando duplicata.",
   BULLMQ_NETWORK_GLITCH: "Falha de rede interna do BullMQ ap\xF3s processamento. Ignorando.",
@@ -2105,7 +1871,7 @@ var WORKER_LOGS = {
   JOB_DATA_UPDATE_FAILED: "Falha ao atualizar o payload do job no BullMQ ap\xF3s envio parcial; a re-tentativa interna usar\xE1 o lote completo."
 };
 
-// src/lib/queue/outbox-dispatch-queue.ts
+// src/infra/outbox/queue/outbox-dispatch-queue.ts
 var outboxDispatchQueueInstance = null;
 function getOutboxDispatchQueue() {
   if (!outboxDispatchQueueInstance) {
@@ -2146,13 +1912,13 @@ async function enqueueOutboxDispatch(event) {
   }
 }
 
-// src/messages/constants/email/email.ts
+// src/common/messages/constants/email/email.ts
 var EMAIL_CONSTANTS = {
   PASSWORD_RECOVERY_SUBJECT: "Recupera\xE7\xE3o de senha",
   PASSWORD_RESET_GENERIC_MESSAGE: "Se o usu\xE1rio existir, voc\xEA receber\xE1 um e-mail com instru\xE7\xF5es para redefinir a senha."
 };
 
-// src/http/controllers/users/forgot-password.controller.ts
+// src/modules/auth/controllers/forgot-password.controller.ts
 async function forgotPassword(request, reply) {
   const { email } = request.body;
   if (!email) {
@@ -2170,235 +1936,193 @@ async function forgotPassword(request, reply) {
   return reply.code(HTTP_STATUS.OK).send({ message: EMAIL_CONSTANTS.PASSWORD_RESET_GENERIC_MESSAGE });
 }
 
-// src/use-cases/users/get-user-profile.ts
-var GetUserProfileUseCase = class {
-  constructor(usersRepository) {
-    this.usersRepository = usersRepository;
-  }
-  usersRepository;
-  async execute({ publicId }) {
-    const userResult = await this.usersRepository.findBy({ publicId });
-    if (isErr(userResult)) {
-      return userResult;
-    }
-    const user = userResult.value;
-    if (!user) {
-      return err(new UserNotFoundError());
-    }
-    return ok({ user });
+// src/modules/auth/services/reset-password.service.ts
+var import_bcryptjs2 = require("bcryptjs");
+
+// src/modules/auth/errors/invalid-token-error.ts
+var InvalidTokenError = class extends DomainError {
+  constructor() {
+    super(AUTH_ERRORS.INVALID_TOKEN, "UNAUTHORIZED" /* UNAUTHORIZED */);
   }
 };
 
-// src/use-cases/factories/make-get-user-profile-use-case.ts
-function makeGetUserProfileUseCase() {
-  const errorMapper = new PrismaErrorMapper(userPrismaErrorMapping);
-  const usersRepository = new PrismaUsersRepository(errorMapper);
-  return new GetUserProfileUseCase(usersRepository);
-}
-
-// src/http/schemas/utils/public-id-schema.ts
-var import_zod4 = require("zod");
-var publicIdSchema = import_zod4.z.object({
-  publicId: import_zod4.z.uuid()
-});
-
-// src/http/controllers/users/get-user-profile.controller.ts
-async function getUserProfile(request, reply) {
-  const getUserProfileUseCase = makeGetUserProfileUseCase();
-  const data = { publicId: request.user.sub };
-  const { publicId } = publicIdSchema.parse(data);
-  const result = await getUserProfileUseCase.execute({ publicId });
-  if (isErr(result)) {
-    return HttpErrorMapper.map(result.error, reply);
-  }
-  const { user } = result.value;
-  logger.info("Perfil do usu\xE1rio obtido com sucesso!");
-  return reply.code(HTTP_STATUS.OK).send(UserPresenter.toHTTP(user));
-}
-async function getUserByPublicId(request, reply) {
-  const { publicId } = request.params;
-  const getUserProfileUseCase = makeGetUserProfileUseCase();
-  const result = await getUserProfileUseCase.execute({ publicId });
-  if (isErr(result)) {
-    return HttpErrorMapper.map(result.error, reply);
-  }
-  const { user } = result.value;
-  logger.info("Usu\xE1rio obtido com sucesso!");
-  return reply.code(HTTP_STATUS.OK).send(UserPresenter.toHTTP(user));
-}
-
-// src/use-cases/users/update-user.ts
-var UpdateUserUseCase = class {
+// src/modules/auth/services/reset-password.service.ts
+var ResetPasswordUseCase = class {
   constructor(usersRepository) {
     this.usersRepository = usersRepository;
   }
   usersRepository;
   async execute({
-    publicId,
-    name,
-    email,
-    username
+    token,
+    password
   }) {
-    const userResult = await this.usersRepository.findBy({ publicId });
+    const userResult = await this.usersRepository.findByToken({ token: hashResetToken(token) });
     if (isErr(userResult)) {
       return userResult;
     }
-    const userToBeUpdated = userResult.value;
-    if (!userToBeUpdated) {
-      return err(new UserNotFoundError());
+    const userExists = userResult.value;
+    if (!userExists) {
+      return err(new InvalidTokenError());
     }
-    const conflict = await this.findUniquenessConflict({ email, username }, userToBeUpdated.publicId);
-    if (conflict) {
-      return conflict;
+    if (!userExists.tokenExpiresAt || userExists.tokenExpiresAt < /* @__PURE__ */ new Date()) {
+      await this.discardExpiredToken(userExists.publicId);
+      return err(new InvalidTokenError());
     }
-    const updateResult = await this.usersRepository.update(
-      userToBeUpdated.publicId,
-      buildUpdate({ name, email, username })
-    );
+    const passwordHash = await (0, import_bcryptjs2.hash)(password, env.HASH_SALT_ROUNDS);
+    const updateResult = await this.usersRepository.updatePassword(userExists.publicId, {
+      passwordHash,
+      passwordChangedAt: /* @__PURE__ */ new Date(),
+      token: null,
+      tokenExpiresAt: null,
+      updatedAt: /* @__PURE__ */ new Date()
+    });
     if (isErr(updateResult)) {
       return updateResult;
     }
-    return ok({ user: updateResult.value });
+    const user = updateResult.value;
+    return ok({ user });
   }
   /**
-   * Email and username are both unique, and were checked with two copies of the
-   * same six lines. Checked in that order, as before: whichever conflicts first
-   * is the one reported.
+   * Higiene preguiçosa: um token expirado é limpo na primeira tentativa de uso,
+   * em vez de permanecer no banco até o próximo pedido de reset. Best-effort —
+   * a falha da limpeza nunca mascara o InvalidTokenError, já que o token
+   * continua inválido de qualquer forma.
    */
-  async findUniquenessConflict(fields, currentPublicId) {
-    const entries = Object.entries(fields);
-    const provided = entries.filter(([, value]) => value != null);
-    for (const [field, value] of provided) {
-      const result = await this.usersRepository.findBy({ [field]: value });
-      if (isErr(result)) {
-        return result;
-      }
-      const owner = result.value;
-      if (owner && owner.publicId !== currentPublicId) {
-        return err(new UserAlreadyExistsError());
-      }
+  async discardExpiredToken(publicId) {
+    const cleanupResult = await this.usersRepository.updatePassword(publicId, {
+      token: null,
+      tokenExpiresAt: null
+    });
+    if (isErr(cleanupResult)) {
+      logger.error(
+        // codeql[js/clear-text-logging] False positive: flagged only because the enclosing class is named "ResetPassword". publicId is the user's public UUID and the error is an AppError from a write that carried no secret (token and expiry set to null).
+        { publicId, error: cleanupResult.error },
+        "Falha ao limpar token de reset expirado; o token permanece inv\xE1lido e expira naturalmente"
+      );
     }
-    return null;
   }
 };
-function buildUpdate({ name, email, username }) {
-  const data = {};
-  if (name !== void 0) data.name = name;
-  if (email !== void 0) data.email = email;
-  if (username !== void 0) data.username = username;
-  data.updatedAt = /* @__PURE__ */ new Date();
-  return data;
+
+// src/modules/auth/factories/make-reset-password.service.ts
+function makeResetPasswordUseCase() {
+  const usersErrorMapper = new PrismaErrorMapper(usersPrismaErrorMapping);
+  const usersRepository = new PrismaUsersRepository(usersErrorMapper);
+  return new ResetPasswordUseCase(usersRepository);
 }
 
-// src/use-cases/factories/make-update-user-use-case.ts
-function makeUpdateUserUseCase() {
-  const errorMapper = new PrismaErrorMapper(userPrismaErrorMapping);
-  const usersRepository = new PrismaUsersRepository(errorMapper);
-  return new UpdateUserUseCase(usersRepository);
-}
+// src/common/messages/constants/auth/auth.ts
+var AUTH_CONSTANTS = {
+  PASSWORD_CHANGED_SUCCESS: "Password changed successfully!"
+};
 
-// src/http/controllers/users/update-user.controller.ts
-async function updateUser(request, reply) {
-  const { name, username, email } = request.body;
-  const authUser = request.user;
-  const publicId = authUser.publicId ?? authUser.sub;
-  if (!publicId) {
-    return reply.code(HTTP_STATUS.UNAUTHORIZED).send({ message: AUTH_ERRORS.UNAUTHORIZED.message });
-  }
-  const { publicId: validatedPublicId } = publicIdSchema.parse({ publicId });
-  const updateUserUseCase = makeUpdateUserUseCase();
-  const result = await updateUserUseCase.execute({
-    publicId: validatedPublicId,
-    name,
-    email,
-    username
-  });
+// src/modules/auth/controllers/reset-password.controller.ts
+async function resetPassword(request, reply) {
+  const { password, token } = request.body;
+  const resetPasswordUseCase = makeResetPasswordUseCase();
+  const result = await resetPasswordUseCase.execute({ password, token });
   if (isErr(result)) {
     return HttpErrorMapper.map(result.error, reply);
   }
   const { user } = result.value;
-  logger.info("Usu\xE1rio atualizado com sucesso!");
-  return reply.code(HTTP_STATUS.OK).send(UserPresenter.toHTTP(user));
+  logger.info({ userId: user.publicId }, AUTH_CONSTANTS.PASSWORD_CHANGED_SUCCESS);
+  return reply.code(HTTP_STATUS.OK).send({ message: AUTH_CONSTANTS.PASSWORD_CHANGED_SUCCESS });
 }
 
-// src/http/controllers/users/users.routes.ts
-var import_client5 = require("@prisma/client");
+// src/modules/auth/dto/authenticate.dto.ts
+var import_zod5 = require("zod");
 
-// src/use-cases/users/list-users.ts
-var ListUsersUseCase = class {
-  constructor(usersRepository) {
-    this.usersRepository = usersRepository;
-  }
-  usersRepository;
-  async execute() {
-    const listResult = await this.usersRepository.list();
-    if (isErr(listResult)) {
-      return listResult;
-    }
-    const users = listResult.value;
-    return ok({ users });
+// src/common/dto/utils/username.dto.ts
+var import_zod4 = __toESM(require("zod"));
+
+// src/common/constants/validation-limits.ts
+var VALIDATION_LIMITS = {
+  /** Matches the `varchar(255)` columns the values are stored in. */
+  NAME_MIN: 4,
+  NAME_MAX: 255,
+  CHURCH_NAME_MIN: 3,
+  CHURCH_ADDRESS_MIN: 5,
+  USERNAME_MIN: 3,
+  USERNAME_MAX: 60,
+  PASSWORD_MIN: 8,
+  PASSWORD_MAX: 64,
+  /** A CPF is always eleven digits once punctuation is stripped. */
+  CPF_DIGITS: 11,
+  /**
+   * Analytics ingestion ceilings (§4.2).
+   *
+   * The previous schema had none — `eventType` and `path` were `z.string()` and
+   * `payload` was `z.record(z.any())`. With Fastify's default 1 MiB body limit
+   * and 300 req/min/IP that is roughly 300 MB/min/IP of arbitrary JSON going
+   * straight into Postgres, without forging anything.
+   */
+  ANALYTICS_PATH_MAX: 2048,
+  ANALYTICS_TITLE_MAX: 512,
+  ANALYTICS_REFERRER_MAX: 2048,
+  ANALYTICS_LANGUAGE_MAX: 35,
+  ANALYTICS_PAYLOAD_VALUE_MAX: 512,
+  ANALYTICS_PAYLOAD_KEYS_MAX: 20,
+  ANALYTICS_EVENTS_PER_BATCH_MAX: 50,
+  /** A day in milliseconds: anything longer is a clock problem, not a reading. */
+  ANALYTICS_DURATION_MS_MAX: 864e5,
+  ANALYTICS_SCROLL_DEPTH_MAX: 100,
+  /** A UUIDv7 with room to spare; the value is opaque and always ours. */
+  ANALYTICS_VISITOR_ID_MAX: 64,
+  ANALYTICS_READ_PAGE_DEFAULT: 50,
+  ANALYTICS_READ_PAGE_MAX: 200,
+  /** Visits shown alongside a visitor profile, newest first. */
+  ANALYTICS_READ_VISITS_LIMIT: 100
+};
+
+// src/common/dto/utils/username.dto.ts
+var usernameSchema = import_zod4.default.string().trim().min(VALIDATION_LIMITS.USERNAME_MIN).max(VALIDATION_LIMITS.USERNAME_MAX);
+
+// src/modules/auth/dto/authenticate.dto.ts
+var authenticateSchema = import_zod5.z.object({
+  login: import_zod5.z.union([usernameSchema, emailSchema]),
+  password: import_zod5.z.string().trim().min(4)
+});
+
+// src/modules/auth/dto/forgot-password.dto.ts
+var import_zod6 = require("zod");
+var forgotPasswordSchema = import_zod6.z.object({
+  email: emailSchema
+});
+
+// src/modules/auth/dto/reset-password.dto.ts
+var import_zod8 = require("zod");
+
+// src/common/dto/utils/password.dto.ts
+var import_zod7 = require("zod");
+
+// src/common/messages/constants/validation/validation.ts
+var VALIDATION_CONSTANTS = {
+  CPF: {
+    INVALID: "CPF inv\xE1lido!"
+  },
+  PASSWORD: {
+    TOO_SHORT: "A senha deve ter pelo menos 8 caracteres.",
+    TOO_LONG: "A senha deve ter no m\xE1ximo 64 caracteres.",
+    UPPERCASE: "A senha deve conter pelo menos uma letra mai\xFAscula.",
+    LOWERCASE: "A senha deve conter pelo menos uma letra min\xFAscula.",
+    DIGIT: "A senha deve conter pelo menos um n\xFAmero.",
+    SPECIAL: "A senha deve conter pelo menos um caractere especial.",
+    NO_SPACES: "A senha n\xE3o pode conter espa\xE7os."
+  },
+  CEP: {
+    INVALID_FORMAT: "CEP inv\xE1lido. Use o formato 12345-678 ou 12345678."
   }
 };
 
-// src/use-cases/factories/make-list-users-use-case.ts
-function makeListUsersUseCase() {
-  const errorMapper = new PrismaErrorMapper(userPrismaErrorMapping);
-  const usersRepository = new PrismaUsersRepository(errorMapper);
-  return new ListUsersUseCase(usersRepository);
-}
+// src/common/dto/utils/password.dto.ts
+var passwordSchema = import_zod7.z.string().trim().min(VALIDATION_LIMITS.PASSWORD_MIN, { message: VALIDATION_CONSTANTS.PASSWORD.TOO_SHORT }).max(VALIDATION_LIMITS.PASSWORD_MAX, { message: VALIDATION_CONSTANTS.PASSWORD.TOO_LONG }).regex(/[A-Z]/, { message: VALIDATION_CONSTANTS.PASSWORD.UPPERCASE }).regex(/[a-z]/, { message: VALIDATION_CONSTANTS.PASSWORD.LOWERCASE }).regex(/\d/, { message: VALIDATION_CONSTANTS.PASSWORD.DIGIT }).regex(/[\W_]/, { message: VALIDATION_CONSTANTS.PASSWORD.SPECIAL }).refine((val) => !val.includes(" "), { message: VALIDATION_CONSTANTS.PASSWORD.NO_SPACES });
 
-// src/http/controllers/users/list-users.controller.ts
-async function listUsers(_request, reply) {
-  const listUsersUseCase = makeListUsersUseCase();
-  const result = await listUsersUseCase.execute();
-  if (isErr(result)) {
-    return HttpErrorMapper.map(result.error, reply);
-  }
-  const { users } = result.value;
-  logger.info("Usu\xE1rios obtidos com sucesso!");
-  return reply.code(HTTP_STATUS.OK).send({ users: UserPresenter.toHTTP(users) });
-}
+// src/modules/auth/dto/reset-password.dto.ts
+var resetPasswordSchema = import_zod8.z.object({
+  password: passwordSchema,
+  token: import_zod8.z.string()
+});
 
-// src/use-cases/users/search-users-use-case.ts
-var SearchUsersUseCase = class {
-  constructor(usersRepository) {
-    this.usersRepository = usersRepository;
-  }
-  usersRepository;
-  async execute({ query, page }) {
-    const searchResult = await this.usersRepository.search(query, page);
-    if (isErr(searchResult)) {
-      return searchResult;
-    }
-    const users = searchResult.value;
-    return ok({ users });
-  }
-};
-
-// src/use-cases/factories/make-search-users-use-case.ts
-function makeSearchUsersUseCase() {
-  const errorMapper = new PrismaErrorMapper(userPrismaErrorMapping);
-  const usersRepository = new PrismaUsersRepository(errorMapper);
-  return new SearchUsersUseCase(usersRepository);
-}
-
-// src/http/controllers/users/search-users.controller.ts
-async function searchUsersController(request, reply) {
-  const { query, page } = request.query;
-  const searchUsersUseCase = makeSearchUsersUseCase();
-  const result = await searchUsersUseCase.execute({
-    query,
-    page
-  });
-  if (isErr(result)) {
-    return HttpErrorMapper.map(result.error, reply);
-  }
-  const { users } = result.value;
-  logger.info(`Encontrados ${users.length} usu\xE1rios para a consulta: "${query}" na p\xE1gina ${page}.`);
-  return reply.code(HTTP_STATUS.OK).send({ users });
-}
-
-// src/http/policies/rate-limit.ts
+// src/common/plugins/policies/rate-limit.ts
 var HTTP_RATE_LIMIT_POLICIES = {
   global: {
     max: env.HTTP_RATE_LIMIT_GLOBAL_MAX,
@@ -2471,148 +2195,555 @@ var HTTP_RATE_LIMIT_POLICIES = {
   }
 };
 
-// src/http/schemas/users/authenticate-schema.ts
-var import_zod6 = require("zod");
+// src/modules/auth/auth.module.ts
+async function authRoutes(appInst) {
+  const app2 = appInst.withTypeProvider();
+  app2.post(
+    "/sessions",
+    {
+      config: { rateLimit: HTTP_RATE_LIMIT_POLICIES.auth.session },
+      schema: { tags: ["Auth"], summary: "Authenticate user", body: authenticateSchema }
+    },
+    authenticateUser
+  );
+  app2.post(
+    "/forgot-password",
+    {
+      config: { rateLimit: HTTP_RATE_LIMIT_POLICIES.auth.forgotPassword },
+      schema: { tags: ["Auth"], summary: "Forgot password", body: forgotPasswordSchema }
+    },
+    forgotPassword
+  );
+  app2.patch(
+    "/reset-password",
+    {
+      config: { rateLimit: HTTP_RATE_LIMIT_POLICIES.auth.resetPassword },
+      schema: { tags: ["Auth"], summary: "Reset password", body: resetPasswordSchema }
+    },
+    resetPassword
+  );
+}
 
-// src/http/schemas/utils/username.ts
-var import_zod5 = __toESM(require("zod"));
+// src/common/docs/openapi-security.ts
+var BEARER_AUTH = [{ bearerAuth: [] }];
 
-// src/http/schemas/validation-limits.ts
-var VALIDATION_LIMITS = {
-  /** Matches the `varchar(255)` columns the values are stored in. */
-  NAME_MIN: 4,
-  NAME_MAX: 255,
-  CHURCH_NAME_MIN: 3,
-  CHURCH_ADDRESS_MIN: 5,
-  USERNAME_MIN: 3,
-  USERNAME_MAX: 60,
-  PASSWORD_MIN: 8,
-  PASSWORD_MAX: 64,
-  /** A CPF is always eleven digits once punctuation is stripped. */
-  CPF_DIGITS: 11,
-  /**
-   * Analytics ingestion ceilings (§4.2).
-   *
-   * The previous schema had none — `eventType` and `path` were `z.string()` and
-   * `payload` was `z.record(z.any())`. With Fastify's default 1 MiB body limit
-   * and 300 req/min/IP that is roughly 300 MB/min/IP of arbitrary JSON going
-   * straight into Postgres, without forging anything.
-   */
-  ANALYTICS_PATH_MAX: 2048,
-  ANALYTICS_TITLE_MAX: 512,
-  ANALYTICS_REFERRER_MAX: 2048,
-  ANALYTICS_LANGUAGE_MAX: 35,
-  ANALYTICS_PAYLOAD_VALUE_MAX: 512,
-  ANALYTICS_PAYLOAD_KEYS_MAX: 20,
-  ANALYTICS_EVENTS_PER_BATCH_MAX: 50,
-  /** A day in milliseconds: anything longer is a clock problem, not a reading. */
-  ANALYTICS_DURATION_MS_MAX: 864e5,
-  ANALYTICS_SCROLL_DEPTH_MAX: 100,
-  /** A UUIDv7 with room to spare; the value is opaque and always ours. */
-  ANALYTICS_VISITOR_ID_MAX: 64,
-  ANALYTICS_READ_PAGE_DEFAULT: 50,
-  ANALYTICS_READ_PAGE_MAX: 200,
-  /** Visits shown alongside a visitor profile, newest first. */
-  ANALYTICS_READ_VISITS_LIMIT: 100
-};
+// src/modules/users/services/register-user.service.ts
+var import_bcryptjs3 = require("bcryptjs");
 
-// src/http/schemas/utils/username.ts
-var usernameSchema = import_zod5.default.string().trim().min(VALIDATION_LIMITS.USERNAME_MIN).max(VALIDATION_LIMITS.USERNAME_MAX);
-
-// src/http/schemas/users/authenticate-schema.ts
-var authenticateSchema = import_zod6.z.object({
-  login: import_zod6.z.union([usernameSchema, emailSchema]),
-  password: import_zod6.z.string().trim().min(4)
-});
-
-// src/http/schemas/users/forgot-password-schema.ts
-var import_zod7 = require("zod");
-var forgotPasswordSchema = import_zod7.z.object({
-  email: emailSchema
-});
-
-// src/http/schemas/users/register-schema.ts
-var import_zod10 = require("zod");
-
-// src/http/schemas/utils/cpf.ts
-var import_zod8 = require("zod");
-var import_cpf_cnpj_validator = require("cpf-cnpj-validator");
-
-// src/messages/constants/validation/validation.ts
-var VALIDATION_CONSTANTS = {
-  CPF: {
-    INVALID: "CPF inv\xE1lido!"
-  },
-  PASSWORD: {
-    TOO_SHORT: "A senha deve ter pelo menos 8 caracteres.",
-    TOO_LONG: "A senha deve ter no m\xE1ximo 64 caracteres.",
-    UPPERCASE: "A senha deve conter pelo menos uma letra mai\xFAscula.",
-    LOWERCASE: "A senha deve conter pelo menos uma letra min\xFAscula.",
-    DIGIT: "A senha deve conter pelo menos um n\xFAmero.",
-    SPECIAL: "A senha deve conter pelo menos um caractere especial.",
-    NO_SPACES: "A senha n\xE3o pode conter espa\xE7os."
-  },
-  CEP: {
-    INVALID_FORMAT: "CEP inv\xE1lido. Use o formato 12345-678 ou 12345678."
+// src/modules/users/errors/user-not-created-error.ts
+var UserNotCreatedError = class extends SystemError {
+  constructor() {
+    super(USER_ERRORS.NOT_CREATED, "INTERNAL_SERVER_ERROR" /* INTERNAL_SERVER_ERROR */);
   }
 };
 
-// src/http/schemas/utils/cpf.ts
-var cpfSchema = import_zod8.z.preprocess(
+// src/modules/users/services/register-user.service.ts
+var RegisterUserUseCase = class {
+  constructor(usersRepository) {
+    this.usersRepository = usersRepository;
+  }
+  usersRepository;
+  async execute({
+    name,
+    email,
+    cpf: cpf2,
+    username,
+    password,
+    role
+  }) {
+    const taken = await this.findExistingUser({ email, cpf: cpf2, username });
+    if (taken) {
+      return taken;
+    }
+    const passwordHash = await (0, import_bcryptjs3.hash)(password, env.HASH_SALT_ROUNDS);
+    const createResult = await this.usersRepository.create({
+      name,
+      email,
+      cpf: cpf2,
+      username,
+      passwordHash,
+      role
+    });
+    if (isErr(createResult)) {
+      return createResult;
+    }
+    const user = createResult.value;
+    if (!user) {
+      return err(new UserNotCreatedError());
+    }
+    return ok({ user });
+  }
+  /**
+   * Email, CPF and username are all unique; any one of them already in use
+   * means the same answer. Returns the failure to propagate, or null when the
+   * identity is free.
+   */
+  async findExistingUser(params) {
+    const existing = await this.usersRepository.findBy(params);
+    if (isErr(existing)) {
+      return existing;
+    }
+    return existing.value ? err(new UserAlreadyExistsError()) : null;
+  }
+};
+
+// src/modules/users/factories/make-register-user.service.ts
+function makeRegisterUserUseCase() {
+  const dbContext = new DatabaseContext();
+  const usersErrorMapper = new PrismaErrorMapper(usersPrismaErrorMapping);
+  const usersRepository = new PrismaUsersRepository(usersErrorMapper, dbContext);
+  const registerUseCase = new RegisterUserUseCase(usersRepository);
+  return new TransactionalUseCaseDecorator(registerUseCase, dbContext);
+}
+
+// src/modules/users/controllers/register-user.controller.ts
+async function register(request, reply) {
+  const { name, email, cpf: cpf2, username, password } = request.body;
+  const registerUseCase = makeRegisterUserUseCase();
+  const result = await registerUseCase.execute({
+    name,
+    email,
+    cpf: cpf2,
+    password,
+    username,
+    role: "DEFAULT" /* DEFAULT */
+  });
+  if (isErr(result)) {
+    return HttpErrorMapper.map(result.error, reply);
+  }
+  const { user } = result.value;
+  logger.info({ userId: user.publicId }, "Usu\xE1rio comum registrado com sucesso!");
+  return reply.code(HTTP_STATUS.CREATED).send({ user: UserPresenter.toHTTP(user) });
+}
+async function registerAdmin(request, reply) {
+  const { name, email, cpf: cpf2, username, password } = request.body;
+  const registerUseCase = makeRegisterUserUseCase();
+  const result = await registerUseCase.execute({
+    name,
+    email,
+    cpf: cpf2,
+    username,
+    password,
+    role: "ADMIN" /* ADMIN */
+  });
+  if (isErr(result)) {
+    return HttpErrorMapper.map(result.error, reply);
+  }
+  const { user } = result.value;
+  logger.info({ userId: user.publicId }, "Usu\xE1rio administrador registrado com sucesso!");
+  return reply.code(HTTP_STATUS.CREATED).send({ user: UserPresenter.toHTTP(user) });
+}
+
+// src/modules/auth/errors/session-revoked-error.ts
+var SessionRevokedError = class extends DomainError {
+  constructor() {
+    super(AUTH_ERRORS.UNAUTHORIZED, "UNAUTHORIZED" /* UNAUTHORIZED */);
+  }
+};
+
+// src/modules/auth/services/verify-session.service.ts
+var VerifySessionUseCase = class {
+  constructor(usersRepository) {
+    this.usersRepository = usersRepository;
+  }
+  usersRepository;
+  async execute({ publicId, issuedAt: issuedAt2 }) {
+    const found = await this.usersRepository.findBy({ publicId });
+    if (isErr(found)) return found;
+    const user = found.value;
+    if (!user || issuedAt2.getTime() < (user.passwordChangedAt?.getTime() ?? Number.NEGATIVE_INFINITY)) {
+      return err(new SessionRevokedError());
+    }
+    return ok({ role: user.role });
+  }
+};
+
+// src/modules/auth/factories/make-verify-session.service.ts
+function makeVerifySessionUseCase() {
+  const usersErrorMapper = new PrismaErrorMapper(usersPrismaErrorMapping);
+  const usersRepository = new PrismaUsersRepository(usersErrorMapper);
+  return new VerifySessionUseCase(usersRepository);
+}
+
+// src/modules/auth/guards/verify-jwt.guard.ts
+var SECOND_MS = 1e3;
+function issuedAt(user) {
+  return new Date(user.iatMs ?? (user.iat ?? 0) * SECOND_MS);
+}
+async function verifyJwt(request, reply) {
+  try {
+    await request.jwtVerify();
+  } catch {
+    return reply.code(HTTP_STATUS.UNAUTHORIZED).send({ message: AUTH_ERRORS.UNAUTHORIZED.message });
+  }
+  const session = await makeVerifySessionUseCase().execute({
+    publicId: request.user.sub,
+    issuedAt: issuedAt(request.user)
+  });
+  if (isErr(session)) {
+    if (session.error instanceof SessionRevokedError) {
+      return reply.code(HTTP_STATUS.UNAUTHORIZED).send({ message: AUTH_ERRORS.UNAUTHORIZED.message });
+    }
+    return HttpErrorMapper.map(session.error, reply);
+  }
+  request.user = { ...request.user, role: session.value.role };
+}
+
+// src/modules/auth/guards/verify-user-role.guard.ts
+function verifyUserRole(allowedRoles) {
+  return async (request, reply) => {
+    const { role } = request.user;
+    if (!role) {
+      return reply.code(HTTP_STATUS.UNAUTHORIZED).send({ message: AUTH_ERRORS.UNAUTHORIZED.message });
+    }
+    if (!allowedRoles.includes(role)) {
+      return reply.code(HTTP_STATUS.FORBIDDEN).send({ message: AUTH_ERRORS.FORBIDDEN.message });
+    }
+  };
+}
+
+// src/modules/users/services/delete-user.service.ts
+var DeleteUserUseCase = class {
+  constructor(usersRepository) {
+    this.usersRepository = usersRepository;
+  }
+  usersRepository;
+  async execute({ publicId }) {
+    const userResult = await this.usersRepository.findBy({ publicId });
+    if (isErr(userResult)) {
+      return userResult;
+    }
+    const userExists = userResult.value;
+    if (!userExists) {
+      return err(new UserNotFoundError());
+    }
+    const deleteResult = await this.usersRepository.delete(userExists.publicId);
+    if (isErr(deleteResult)) {
+      return deleteResult;
+    }
+    return ok(void 0);
+  }
+};
+
+// src/modules/users/factories/make-delete-user.service.ts
+function makeDeleteUserUseCase() {
+  const usersErrorMapper = new PrismaErrorMapper(usersPrismaErrorMapping);
+  const usersRepository = new PrismaUsersRepository(usersErrorMapper);
+  return new DeleteUserUseCase(usersRepository);
+}
+
+// src/modules/users/controllers/delete-user.controller.ts
+async function deleteUser(request, reply) {
+  const deleteUserUseCase = makeDeleteUserUseCase();
+  const result = await deleteUserUseCase.execute({
+    publicId: request.user.sub
+  });
+  if (isErr(result)) {
+    return HttpErrorMapper.map(result.error, reply);
+  }
+  logger.info("Usu\xE1rio deletado com sucesso!");
+  return reply.code(HTTP_STATUS.NO_CONTENT).send();
+}
+async function deleteUserByPublicId(request, reply) {
+  const { publicId } = request.params;
+  const deleteUserUseCase = makeDeleteUserUseCase();
+  const result = await deleteUserUseCase.execute({
+    publicId
+  });
+  if (isErr(result)) {
+    return HttpErrorMapper.map(result.error, reply);
+  }
+  logger.info({ targetId: publicId }, "Usu\xE1rio deletado com sucesso!");
+  return reply.code(HTTP_STATUS.NO_CONTENT).send();
+}
+
+// src/modules/users/services/get-user-profile.service.ts
+var GetUserProfileUseCase = class {
+  constructor(usersRepository) {
+    this.usersRepository = usersRepository;
+  }
+  usersRepository;
+  async execute({ publicId }) {
+    const userResult = await this.usersRepository.findBy({ publicId });
+    if (isErr(userResult)) {
+      return userResult;
+    }
+    const user = userResult.value;
+    if (!user) {
+      return err(new UserNotFoundError());
+    }
+    return ok({ user });
+  }
+};
+
+// src/modules/users/factories/make-get-user-profile.service.ts
+function makeGetUserProfileUseCase() {
+  const usersErrorMapper = new PrismaErrorMapper(usersPrismaErrorMapping);
+  const usersRepository = new PrismaUsersRepository(usersErrorMapper);
+  return new GetUserProfileUseCase(usersRepository);
+}
+
+// src/common/dto/utils/public-id.dto.ts
+var import_zod9 = require("zod");
+var publicIdSchema = import_zod9.z.object({
+  publicId: import_zod9.z.uuid()
+});
+
+// src/modules/users/controllers/get-user-profile.controller.ts
+async function getUserProfile(request, reply) {
+  const getUserProfileUseCase = makeGetUserProfileUseCase();
+  const data = { publicId: request.user.sub };
+  const { publicId } = publicIdSchema.parse(data);
+  const result = await getUserProfileUseCase.execute({ publicId });
+  if (isErr(result)) {
+    return HttpErrorMapper.map(result.error, reply);
+  }
+  const { user } = result.value;
+  logger.info("Perfil do usu\xE1rio obtido com sucesso!");
+  return reply.code(HTTP_STATUS.OK).send(UserPresenter.toHTTP(user));
+}
+async function getUserByPublicId(request, reply) {
+  const { publicId } = request.params;
+  const getUserProfileUseCase = makeGetUserProfileUseCase();
+  const result = await getUserProfileUseCase.execute({ publicId });
+  if (isErr(result)) {
+    return HttpErrorMapper.map(result.error, reply);
+  }
+  const { user } = result.value;
+  logger.info("Usu\xE1rio obtido com sucesso!");
+  return reply.code(HTTP_STATUS.OK).send(UserPresenter.toHTTP(user));
+}
+
+// src/modules/users/services/update-user.service.ts
+var UpdateUserUseCase = class {
+  constructor(usersRepository) {
+    this.usersRepository = usersRepository;
+  }
+  usersRepository;
+  async execute({
+    publicId,
+    name,
+    email,
+    username
+  }) {
+    const userResult = await this.usersRepository.findBy({ publicId });
+    if (isErr(userResult)) {
+      return userResult;
+    }
+    const userToBeUpdated = userResult.value;
+    if (!userToBeUpdated) {
+      return err(new UserNotFoundError());
+    }
+    const conflict = await this.findUniquenessConflict({ email, username }, userToBeUpdated.publicId);
+    if (conflict) {
+      return conflict;
+    }
+    const updateResult = await this.usersRepository.update(
+      userToBeUpdated.publicId,
+      buildUpdate({ name, email, username })
+    );
+    if (isErr(updateResult)) {
+      return updateResult;
+    }
+    return ok({ user: updateResult.value });
+  }
+  /**
+   * Email and username are both unique, and were checked with two copies of the
+   * same six lines. Checked in that order, as before: whichever conflicts first
+   * is the one reported.
+   */
+  async findUniquenessConflict(fields, currentPublicId) {
+    const entries = Object.entries(fields);
+    const provided = entries.filter(([, value]) => value != null);
+    for (const [field, value] of provided) {
+      const result = await this.usersRepository.findBy({ [field]: value });
+      if (isErr(result)) {
+        return result;
+      }
+      const owner = result.value;
+      if (owner && owner.publicId !== currentPublicId) {
+        return err(new UserAlreadyExistsError());
+      }
+    }
+    return null;
+  }
+};
+function buildUpdate({ name, email, username }) {
+  const data = {};
+  if (name !== void 0) data.name = name;
+  if (email !== void 0) data.email = email;
+  if (username !== void 0) data.username = username;
+  data.updatedAt = /* @__PURE__ */ new Date();
+  return data;
+}
+
+// src/modules/users/factories/make-update-user.service.ts
+function makeUpdateUserUseCase() {
+  const usersErrorMapper = new PrismaErrorMapper(usersPrismaErrorMapping);
+  const usersRepository = new PrismaUsersRepository(usersErrorMapper);
+  return new UpdateUserUseCase(usersRepository);
+}
+
+// src/modules/users/controllers/update-user.controller.ts
+async function updateUser(request, reply) {
+  const { name, username, email } = request.body;
+  const authUser = request.user;
+  const publicId = authUser.publicId ?? authUser.sub;
+  if (!publicId) {
+    return reply.code(HTTP_STATUS.UNAUTHORIZED).send({ message: AUTH_ERRORS.UNAUTHORIZED.message });
+  }
+  const { publicId: validatedPublicId } = publicIdSchema.parse({ publicId });
+  const updateUserUseCase = makeUpdateUserUseCase();
+  const result = await updateUserUseCase.execute({
+    publicId: validatedPublicId,
+    name,
+    email,
+    username
+  });
+  if (isErr(result)) {
+    return HttpErrorMapper.map(result.error, reply);
+  }
+  const { user } = result.value;
+  logger.info("Usu\xE1rio atualizado com sucesso!");
+  return reply.code(HTTP_STATUS.OK).send(UserPresenter.toHTTP(user));
+}
+
+// src/modules/users/users.module.ts
+var import_client5 = require("@prisma/client");
+
+// src/modules/users/services/list-users.service.ts
+var ListUsersUseCase = class {
+  constructor(usersRepository) {
+    this.usersRepository = usersRepository;
+  }
+  usersRepository;
+  async execute() {
+    const listResult = await this.usersRepository.list();
+    if (isErr(listResult)) {
+      return listResult;
+    }
+    const users = listResult.value;
+    return ok({ users });
+  }
+};
+
+// src/modules/users/factories/make-list-users.service.ts
+function makeListUsersUseCase() {
+  const usersErrorMapper = new PrismaErrorMapper(usersPrismaErrorMapping);
+  const usersRepository = new PrismaUsersRepository(usersErrorMapper);
+  return new ListUsersUseCase(usersRepository);
+}
+
+// src/modules/users/controllers/list-users.controller.ts
+async function listUsers(_request, reply) {
+  const listUsersUseCase = makeListUsersUseCase();
+  const result = await listUsersUseCase.execute();
+  if (isErr(result)) {
+    return HttpErrorMapper.map(result.error, reply);
+  }
+  const { users } = result.value;
+  logger.info("Usu\xE1rios obtidos com sucesso!");
+  return reply.code(HTTP_STATUS.OK).send({ users: UserPresenter.toHTTP(users) });
+}
+
+// src/modules/users/services/search-users.service.ts
+var SearchUsersUseCase = class {
+  constructor(usersRepository) {
+    this.usersRepository = usersRepository;
+  }
+  usersRepository;
+  async execute({ query, page }) {
+    const searchResult = await this.usersRepository.search(query, page);
+    if (isErr(searchResult)) {
+      return searchResult;
+    }
+    const users = searchResult.value;
+    return ok({ users });
+  }
+};
+
+// src/modules/users/factories/make-search-users.service.ts
+function makeSearchUsersUseCase() {
+  const usersErrorMapper = new PrismaErrorMapper(usersPrismaErrorMapping);
+  const usersRepository = new PrismaUsersRepository(usersErrorMapper);
+  return new SearchUsersUseCase(usersRepository);
+}
+
+// src/modules/users/controllers/search-users.controller.ts
+async function searchUsersController(request, reply) {
+  const { query, page } = request.query;
+  const searchUsersUseCase = makeSearchUsersUseCase();
+  const result = await searchUsersUseCase.execute({
+    query,
+    page
+  });
+  if (isErr(result)) {
+    return HttpErrorMapper.map(result.error, reply);
+  }
+  const { users } = result.value;
+  logger.info({ query, page, count: users.length }, "Busca de usu\xE1rios conclu\xEDda");
+  return reply.code(HTTP_STATUS.OK).send({ users: UserPresenter.toHTTP(users) });
+}
+
+// src/common/dto/utils/name.dto.ts
+var import_zod10 = __toESM(require("zod"));
+var nameSchema = import_zod10.default.string().trim().min(VALIDATION_LIMITS.NAME_MIN).max(VALIDATION_LIMITS.NAME_MAX);
+
+// src/modules/users/dto/register-user.dto.ts
+var import_zod12 = require("zod");
+
+// src/common/dto/utils/cpf.dto.ts
+var import_zod11 = require("zod");
+var import_cpf_cnpj_validator = require("cpf-cnpj-validator");
+var cpfSchema = import_zod11.z.preprocess(
   (val) => typeof val === "string" ? val.replace(/\D/g, "") : val,
-  import_zod8.z.string().length(VALIDATION_LIMITS.CPF_DIGITS, { message: VALIDATION_CONSTANTS.CPF.INVALID }).refine(import_cpf_cnpj_validator.cpf.isValid, { message: VALIDATION_CONSTANTS.CPF.INVALID }).transform(import_cpf_cnpj_validator.cpf.format)
+  import_zod11.z.string().length(VALIDATION_LIMITS.CPF_DIGITS, { message: VALIDATION_CONSTANTS.CPF.INVALID }).refine(import_cpf_cnpj_validator.cpf.isValid, { message: VALIDATION_CONSTANTS.CPF.INVALID }).transform(import_cpf_cnpj_validator.cpf.format)
 );
 
-// src/http/schemas/utils/password.ts
-var import_zod9 = require("zod");
-var passwordSchema = import_zod9.z.string().trim().min(VALIDATION_LIMITS.PASSWORD_MIN, { message: VALIDATION_CONSTANTS.PASSWORD.TOO_SHORT }).max(VALIDATION_LIMITS.PASSWORD_MAX, { message: VALIDATION_CONSTANTS.PASSWORD.TOO_LONG }).regex(/[A-Z]/, { message: VALIDATION_CONSTANTS.PASSWORD.UPPERCASE }).regex(/[a-z]/, { message: VALIDATION_CONSTANTS.PASSWORD.LOWERCASE }).regex(/\d/, { message: VALIDATION_CONSTANTS.PASSWORD.DIGIT }).regex(/[\W_]/, { message: VALIDATION_CONSTANTS.PASSWORD.SPECIAL }).refine((val) => !val.includes(" "), { message: VALIDATION_CONSTANTS.PASSWORD.NO_SPACES });
-
-// src/http/schemas/users/register-schema.ts
-var registerSchema = import_zod10.z.object({
-  name: import_zod10.z.string().trim().min(VALIDATION_LIMITS.NAME_MIN).max(VALIDATION_LIMITS.NAME_MAX),
+// src/modules/users/dto/register-user.dto.ts
+var registerSchema = import_zod12.z.object({
+  name: nameSchema,
   username: usernameSchema,
   email: emailSchema,
   cpf: cpfSchema,
   password: passwordSchema
 });
 
-// src/http/schemas/users/reset-password-schema.ts
-var import_zod11 = require("zod");
-var resetPasswordSchema = import_zod11.z.object({
-  password: passwordSchema,
-  token: import_zod11.z.string()
-});
-
-// src/http/schemas/users/search-users-schema.ts
-var import_zod12 = require("zod");
-var searchUsersSchema = import_zod12.z.object({
-  query: import_zod12.z.string().optional().default(""),
-  page: import_zod12.z.coerce.number().int().positive().default(1)
-});
-
-// src/http/schemas/users/update-schema.ts
+// src/modules/users/dto/search-users.dto.ts
 var import_zod13 = require("zod");
-var updateSchema = import_zod13.z.object({
-  name: import_zod13.z.string().trim().min(4).optional(),
+var searchUsersSchema = import_zod13.z.object({
+  query: import_zod13.z.string().optional().default(""),
+  page: import_zod13.z.coerce.number().int().positive().default(1)
+});
+
+// src/modules/users/dto/update-user.dto.ts
+var import_zod14 = require("zod");
+var updateSchema = import_zod14.z.object({
+  name: nameSchema.optional(),
   email: emailSchema.optional(),
   username: usernameSchema.optional()
 });
 
-// src/http/controllers/users/users.routes.ts
+// src/modules/users/users.module.ts
 async function usersRoutes(appInst) {
   const app2 = appInst.withTypeProvider();
-  registerAuthRoutes(app2);
+  registerRegistrationRoutes(app2);
   registerProfileRoutes(app2);
   registerAdminRoutes(app2);
 }
-function registerAuthRoutes(appInst) {
+function registerRegistrationRoutes(appInst) {
   const app2 = appInst.withTypeProvider();
   app2.post(
     "/register/admin",
     {
       onRequest: [verifyJwt, verifyUserRole([import_client5.UserRole.ADMIN])],
       config: { rateLimit: HTTP_RATE_LIMIT_POLICIES.auth.register },
-      schema: { tags: ["Users"], summary: "Register admin", body: registerSchema }
+      schema: {
+        security: BEARER_AUTH,
+        tags: ["Users"],
+        summary: "Register admin",
+        body: registerSchema
+      }
     },
     registerAdmin
   );
@@ -2624,30 +2755,6 @@ function registerAuthRoutes(appInst) {
     },
     register
   );
-  app2.post(
-    "/sessions",
-    {
-      config: { rateLimit: HTTP_RATE_LIMIT_POLICIES.auth.session },
-      schema: { tags: ["Users"], summary: "Authenticate user", body: authenticateSchema }
-    },
-    authenticateUser
-  );
-  app2.post(
-    "/forgot-password",
-    {
-      config: { rateLimit: HTTP_RATE_LIMIT_POLICIES.auth.forgotPassword },
-      schema: { tags: ["Users"], summary: "Forgot password", body: forgotPasswordSchema }
-    },
-    forgotPassword
-  );
-  app2.patch(
-    "/reset-password",
-    {
-      config: { rateLimit: HTTP_RATE_LIMIT_POLICIES.auth.resetPassword },
-      schema: { tags: ["Users"], summary: "Reset password", body: resetPasswordSchema }
-    },
-    resetPassword
-  );
 }
 function registerProfileRoutes(appInst) {
   const app2 = appInst.withTypeProvider();
@@ -2655,7 +2762,12 @@ function registerProfileRoutes(appInst) {
     "/me",
     {
       onRequest: [verifyJwt],
-      schema: { tags: ["Users"], summary: "Update profile", body: updateSchema }
+      schema: {
+        security: BEARER_AUTH,
+        tags: ["Users"],
+        summary: "Update profile",
+        body: updateSchema
+      }
     },
     updateUser
   );
@@ -2663,7 +2775,11 @@ function registerProfileRoutes(appInst) {
     "/me",
     {
       onRequest: [verifyJwt],
-      schema: { tags: ["Users"], summary: "Get profile" }
+      schema: {
+        security: BEARER_AUTH,
+        tags: ["Users"],
+        summary: "Get profile"
+      }
     },
     getUserProfile
   );
@@ -2671,7 +2787,11 @@ function registerProfileRoutes(appInst) {
     "/me",
     {
       onRequest: [verifyJwt],
-      schema: { tags: ["Users"], summary: "Delete profile" }
+      schema: {
+        security: BEARER_AUTH,
+        tags: ["Users"],
+        summary: "Delete profile"
+      }
     },
     deleteUser
   );
@@ -2685,7 +2805,11 @@ function registerAdminRoutes(appInst) {
     {
       onRequest: adminOnly,
       config: { rateLimit: HTTP_RATE_LIMIT_POLICIES.users.list },
-      schema: { tags: ["Users"], summary: "List users" }
+      schema: {
+        security: BEARER_AUTH,
+        tags: ["Users"],
+        summary: "List users"
+      }
     },
     listUsers
   );
@@ -2693,7 +2817,12 @@ function registerAdminRoutes(appInst) {
     "/search",
     {
       onRequest: adminOnly,
-      schema: { tags: ["Users"], summary: "Search users", querystring: searchUsersSchema }
+      schema: {
+        security: BEARER_AUTH,
+        tags: ["Users"],
+        summary: "Search users",
+        querystring: searchUsersSchema
+      }
     },
     searchUsersController
   );
@@ -2701,7 +2830,13 @@ function registerAdminRoutes(appInst) {
     byPublicId,
     {
       onRequest: adminOnly,
-      schema: { tags: ["Users"], summary: "Update user", params: publicIdSchema, body: updateSchema }
+      schema: {
+        security: BEARER_AUTH,
+        tags: ["Users"],
+        summary: "Update user",
+        params: publicIdSchema,
+        body: updateSchema
+      }
     },
     updateUser
   );
@@ -2710,7 +2845,12 @@ function registerAdminRoutes(appInst) {
     {
       onRequest: adminOnly,
       config: { rateLimit: HTTP_RATE_LIMIT_POLICIES.users.delete },
-      schema: { tags: ["Users"], summary: "Delete user", params: publicIdSchema }
+      schema: {
+        security: BEARER_AUTH,
+        tags: ["Users"],
+        summary: "Delete user",
+        params: publicIdSchema
+      }
     },
     deleteUserByPublicId
   );
@@ -2718,13 +2858,18 @@ function registerAdminRoutes(appInst) {
     byPublicId,
     {
       onRequest: adminOnly,
-      schema: { tags: ["Users"], summary: "Get user by public ID", params: publicIdSchema }
+      schema: {
+        security: BEARER_AUTH,
+        tags: ["Users"],
+        summary: "Get user by public ID",
+        params: publicIdSchema
+      }
     },
     getUserByPublicId
   );
 }
 
-// src/messages/errors/forms.ts
+// src/common/messages/errors/forms.ts
 var FORM_ERRORS = {
   SUBMISSION: {
     code: "FORM_SUBMISSION_ERROR",
@@ -2740,14 +2885,14 @@ var FORM_ERRORS = {
   }
 };
 
-// src/use-cases/errors/forms/forms-not-found-error.ts
-var FormsNotFoundError = class extends DomainError {
+// src/modules/forms/errors/form-not-found-error.ts
+var FormNotFoundError = class extends DomainError {
   constructor() {
     super(FORM_ERRORS.NOT_FOUND, "NOT_FOUND" /* NOT_FOUND */);
   }
 };
 
-// src/repositories/prisma/prisma-forms-repository.ts
+// src/modules/forms/repositories/prisma-forms.repository.ts
 var PrismaFormsRepository = class {
   constructor(dbContext, errorMapper) {
     this.dbContext = dbContext;
@@ -2762,7 +2907,7 @@ var PrismaFormsRepository = class {
       });
       return ok(formSubmission2);
     } catch (error) {
-      return err(this.errorMapper.mapToKnownError(error));
+      return err(this.errorMapper.map(error));
     }
   }
   async findByEmail(email) {
@@ -2773,23 +2918,23 @@ var PrismaFormsRepository = class {
         }
       });
       if (!formSubmission2) {
-        return err(new FormsNotFoundError());
+        return err(new FormNotFoundError());
       }
       return ok(formSubmission2);
     } catch (error) {
-      return err(this.errorMapper.mapToKnownError(error));
+      return err(this.errorMapper.map(error));
     }
   }
 };
 
-// src/use-cases/errors/forms/forms-already-exists-error.ts
-var FormsAlreadyExistsError = class extends DomainError {
+// src/modules/forms/errors/form-already-exists-error.ts
+var FormAlreadyExistsError = class extends DomainError {
   constructor() {
     super(FORM_ERRORS.ALREADY_EXISTS, "CONFLICT" /* CONFLICT */);
   }
 };
 
-// src/use-cases/forms/forms-submission.ts
+// src/modules/forms/services/forms-submission.service.ts
 var FormsSubmissionUseCase = class {
   constructor(formsSubmissionRepository, eventRegistration) {
     this.formsSubmissionRepository = formsSubmissionRepository;
@@ -2800,7 +2945,7 @@ var FormsSubmissionUseCase = class {
   async execute(request) {
     const findEmailResult = await this.formsSubmissionRepository.findByEmail(request.email);
     if (isOk(findEmailResult)) {
-      return err(new FormsAlreadyExistsError());
+      return err(new FormAlreadyExistsError());
     }
     if (findEmailResult.error.body.code !== "FORM_NOT_FOUND") {
       return findEmailResult;
@@ -2809,6 +2954,7 @@ var FormsSubmissionUseCase = class {
       name: request.name,
       lastName: request.lastName,
       email: request.email,
+      phone: request.phone,
       decisaoPorCristo: request.decisaoPorCristo,
       location: request.location || void 0,
       ipAddress: request.ipAddress || void 0
@@ -2833,6 +2979,7 @@ var FormsSubmissionUseCase = class {
         name: sanitizedFormSubmission.name,
         lastName: sanitizedFormSubmission.lastName,
         email: sanitizedFormSubmission.email,
+        phone: sanitizedFormSubmission.phone,
         decisaoPorCristo: sanitizedFormSubmission.decisaoPorCristo,
         location: sanitizedFormSubmission.location
       }
@@ -2851,40 +2998,41 @@ function sanitize(formSubmission2) {
     name: formSubmission2.name,
     lastName: formSubmission2.lastName,
     email: formSubmission2.email,
+    phone: formSubmission2.phone ?? null,
     decisaoPorCristo: formSubmission2.decisaoPorCristo,
     location: formSubmission2.location ?? null,
     ipAddress: formSubmission2.ipAddress ?? null
   };
 }
 
-// src/use-cases/errors/forms/forms-submission-error.ts
-var FormsSubmissionError = class extends DomainError {
+// src/modules/forms/errors/form-submission-error.ts
+var FormSubmissionError = class extends DomainError {
   constructor() {
     super(FORM_ERRORS.SUBMISSION, "BAD_REQUEST" /* BAD_REQUEST */);
   }
 };
 
-// src/repositories/prisma/errors/forms-error-mapping.ts
+// src/modules/forms/repositories/errors/forms-prisma-error-mapping.ts
 var formsPrismaErrorMapping = {
-  P2002: () => new FormsAlreadyExistsError(),
-  P2025: () => new FormsNotFoundError(),
-  P2003: () => new FormsSubmissionError()
+  P2002: () => new FormAlreadyExistsError(),
+  P2025: () => new FormNotFoundError(),
+  P2003: () => new FormSubmissionError()
 };
 
-// src/use-cases/forms/factories/make-form-submission-use-case.ts
+// src/modules/forms/factories/make-form-submission.service.ts
 function makeFormSubmissionUseCase() {
   const dbContext = new DatabaseContext();
   const formsErrorMapper = new PrismaErrorMapper(formsPrismaErrorMapping);
-  const outboxHttpMapper = new PrismaErrorMapper(outboxHttpPrismaErrorMapping);
-  const outboxInfraMapper = new PrismaErrorMapper(outboxInfraPrismaErrorMapping);
+  const outboxDomainErrorMapper = new PrismaErrorMapper(outboxDomainPrismaErrorMapping);
+  const outboxInfraErrorMapper = new PrismaErrorMapper(outboxInfraPrismaErrorMapping);
   const formsRepository = new PrismaFormsRepository(dbContext, formsErrorMapper);
-  const outboxRepository = new PrismaOutboxRepository(dbContext, outboxHttpMapper, outboxInfraMapper);
+  const outboxRepository = new PrismaOutboxRepository(dbContext, outboxDomainErrorMapper, outboxInfraErrorMapper);
   const notificationPublisher = new OutboxEventUseCase(outboxRepository);
   const useCase = new FormsSubmissionUseCase(formsRepository, notificationPublisher);
   return new TransactionalUseCaseDecorator(useCase, dbContext);
 }
 
-// src/http/controllers/forms/form.controller.ts
+// src/modules/forms/controllers/form.controller.ts
 async function formSubmission(request, reply) {
   const data = request.body;
   const formSubmissionUseCase = makeFormSubmissionUseCase();
@@ -2903,17 +3051,46 @@ async function formSubmission(request, reply) {
   });
 }
 
-// src/http/schemas/forms/forms-schema.ts
-var import_zod14 = require("zod");
-var formsSchema = import_zod14.z.object({
-  name: import_zod14.z.string().trim().min(VALIDATION_LIMITS.NAME_MIN).max(VALIDATION_LIMITS.NAME_MAX),
-  lastName: import_zod14.z.string().trim().min(VALIDATION_LIMITS.NAME_MIN).max(VALIDATION_LIMITS.NAME_MAX),
+// src/modules/forms/dto/forms.dto.ts
+var import_zod16 = require("zod");
+
+// src/common/utils/phone.ts
+var import_zod15 = __toESM(require("zod"));
+var BRAZIL_AREA_CODES = new Set(
+  [
+    "11 12 13 14 15 16 17 18 19",
+    "21 22 24 27 28",
+    "31 32 33 34 35 37 38",
+    "41 42 43 44 45 46 47 48 49",
+    "51 53 54 55",
+    "61 62 63 64 65 66 67 68 69",
+    "71 73 74 75 77 79",
+    "81 82 83 84 85 86 87 88 89",
+    "91 92 93 94 95 96 97 98 99"
+  ].join(" ").split(" ")
+);
+var MOBILE = /^\d{2}9\d{8}$/;
+var LANDLINE = /^\d{2}[2-5]\d{7}$/;
+var INVALID_PHONE_MESSAGE = "Telefone inv\xE1lido. Informe um n\xFAmero brasileiro com DDD.";
+function normalizePhone(phone) {
+  return phone.replace(/\D/g, "");
+}
+function isValidBrazilPhone(digits) {
+  return BRAZIL_AREA_CODES.has(digits.slice(0, 2)) && (MOBILE.test(digits) || LANDLINE.test(digits));
+}
+var optionalPhoneSchema = import_zod15.default.string().transform(normalizePhone).refine((digits) => digits === "" || isValidBrazilPhone(digits), { message: INVALID_PHONE_MESSAGE }).transform((digits) => digits || void 0).optional();
+
+// src/modules/forms/dto/forms.dto.ts
+var formsSchema = import_zod16.z.object({
+  name: import_zod16.z.string().trim().min(VALIDATION_LIMITS.NAME_MIN).max(VALIDATION_LIMITS.NAME_MAX),
+  lastName: import_zod16.z.string().trim().min(VALIDATION_LIMITS.NAME_MIN).max(VALIDATION_LIMITS.NAME_MAX),
   email: emailSchema,
-  decisaoPorCristo: import_zod14.z.boolean(),
-  location: import_zod14.z.string().optional()
+  phone: optionalPhoneSchema,
+  decisaoPorCristo: import_zod16.z.boolean(),
+  location: import_zod16.z.string().optional()
 });
 
-// src/http/controllers/forms/forms.routes.ts
+// src/modules/forms/forms.module.ts
 async function formsRoutes(appInst) {
   const app2 = appInst.withTypeProvider();
   app2.post(
@@ -2930,7 +3107,7 @@ async function formsRoutes(appInst) {
   );
 }
 
-// src/messages/errors/churches.ts
+// src/common/messages/errors/churches.ts
 var CHURCH_ERRORS = {
   NOT_FOUND: {
     code: "CHURCH_NOT_FOUND",
@@ -2982,22 +3159,22 @@ var INVALID_CEP_ERROR_FN = (cep) => ({
   message: cep ? `O CEP fornecido ${cep} n\xE3o existe.` : "O CEP fornecido n\xE3o existe."
 });
 
-// src/use-cases/errors/coordinates-not-found-error.ts
+// src/modules/churches/errors/coordinates-not-found-error.ts
 var CoordinatesNotFoundError = class extends DomainError {
   constructor() {
     super(CHURCH_ERRORS.COORDINATES_NOT_FOUND, "NOT_FOUND" /* NOT_FOUND */, "NOT_FOUND" /* NOT_FOUND */, "not_found" /* NOT_FOUND */);
   }
 };
 
-// src/use-cases/errors/invalid-cep-error.ts
+// src/modules/churches/errors/invalid-cep-error.ts
 var InvalidCepError = class extends DomainError {
   constructor(cep) {
     super(INVALID_CEP_ERROR_FN(cep), "NOT_FOUND" /* NOT_FOUND */, "NOT_FOUND" /* NOT_FOUND */, "not_found" /* NOT_FOUND */);
   }
 };
 
-// src/use-cases/errors/cep-to-lat-lon-error.ts
-var CepToLatLonError = class extends SystemError {
+// src/modules/churches/errors/cep-translation-to-coordinates-error.ts
+var CepTranslationToCoordinatesError = class extends SystemError {
   constructor(cep) {
     super(
       {
@@ -3009,18 +3186,17 @@ var CepToLatLonError = class extends SystemError {
   }
 };
 
-// src/messages/constants/churches/churches.ts
+// src/common/types/routing-profile/routing-profile-enum.ts
+var RoutingProfile = /* @__PURE__ */ ((RoutingProfile2) => {
+  RoutingProfile2["PEDESTRIAN"] = "pedestrian";
+  RoutingProfile2["TRANSPORT"] = "transport";
+  return RoutingProfile2;
+})(RoutingProfile || {});
+
+// src/common/messages/constants/churches/churches.ts
 var ROUTING_MAX_DISTANCE_KM = {
   ["pedestrian" /* PEDESTRIAN */]: 10,
-  ["bikeshare" /* BIKESHARE */]: 30,
-  ["bicycle" /* BICYCLE */]: 50,
-  ["low_speed_vehicle" /* LOW_SPEED_VEHICLE */]: 50,
-  ["motor_scooter" /* MOTOR_SCOOTER */]: 100,
-  ["auto" /* AUTO */]: 150,
-  ["taxi" /* TAXI */]: 150,
-  ["motorcycle" /* MOTORCYCLE */]: 150,
-  ["bus" /* BUS */]: 150,
-  ["truck" /* TRUCK */]: 150
+  ["transport" /* TRANSPORT */]: 150
 };
 var CHURCH_CONSTANTS = {
   KNN_LIMIT: 5,
@@ -3037,7 +3213,7 @@ var CHURCH_CONSTANTS = {
   UNKNOWN_PROVIDER: "Unknown"
 };
 
-// src/use-cases/churches/cep-to-lat-lon-use-case.ts
+// src/modules/churches/services/cep-to-lat-lon.service.ts
 var CepToLatLonUseCase = class {
   constructor(geocodingProvider, addressProvider) {
     this.geocodingProvider = geocodingProvider;
@@ -3091,7 +3267,7 @@ var CepToLatLonUseCase = class {
       }
     }
     logger.error({ cep: cleanCep, city: address.localidade }, "Cr\xEDtico: Geocoding Provider n\xE3o encontrou a cidade.");
-    return err(new CepToLatLonError(cleanCep));
+    return err(new CepTranslationToCoordinatesError(cleanCep));
   }
   /** Strategy A: Exact Match (Street) */
   async searchByStreet(address, deadline) {
@@ -3160,21 +3336,21 @@ var CepToLatLonUseCase = class {
   }
 };
 
-// src/use-cases/errors/empty-church-list-error.ts
+// src/modules/churches/errors/empty-church-list-error.ts
 var EmptyChurchListError = class extends DomainError {
   constructor() {
     super(CHURCH_ERRORS.EMPTY_LIST, "NOT_FOUND" /* NOT_FOUND */, "PERMANENT" /* PERMANENT */);
   }
 };
 
-// src/use-cases/errors/no-nearby-churches-found-error.ts
+// src/modules/churches/errors/no-nearby-churches-found-error.ts
 var NoNearbyChurchesFoundError = class extends DomainError {
   constructor() {
     super(CHURCH_ERRORS.NO_NEARBY_FOUND, "NOT_FOUND" /* NOT_FOUND */, "PERMANENT" /* PERMANENT */);
   }
 };
 
-// src/use-cases/churches/calculate-church-route-distances-use-case.ts
+// src/modules/churches/services/calculate-church-route-distances.service.ts
 function maxDistanceFor(profile) {
   return ROUTING_MAX_DISTANCE_KM[profile ?? "pedestrian" /* PEDESTRIAN */];
 }
@@ -3200,16 +3376,21 @@ var CalculateChurchRouteDistancesUseCase = class {
     if (!churches.length) {
       return err(new EmptyChurchListError());
     }
+    const maxDistanceKm = maxDistanceFor(profile);
+    const withinReach = churches.filter((church) => church.distanceKm <= maxDistanceKm);
+    if (!withinReach.length) {
+      return err(new NoNearbyChurchesFoundError());
+    }
     const routeResult = await this.routingProvider.getDistances({
       origin: { lat: user.userLat, lon: user.userLon },
-      destinations: churches.map((church) => ({ lat: church.lat, lon: church.lon })),
+      destinations: withinReach.map((church) => ({ lat: church.lat, lon: church.lon })),
       profile,
       deadline
     });
     if (isErr(routeResult)) {
       return routeResult;
     }
-    const rankedChurches = rankByDistance(churches, routeResult.value, maxDistanceFor(profile));
+    const rankedChurches = rankByDistance(withinReach, routeResult.value, maxDistanceKm);
     if (!rankedChurches.length) {
       return err(new NoNearbyChurchesFoundError());
     }
@@ -3217,10 +3398,10 @@ var CalculateChurchRouteDistancesUseCase = class {
   }
 };
 
-// src/lib/infra/cache/resilient-cache.ts
+// src/infra/cache/resilient-cache.ts
 var import_node_crypto3 = __toESM(require("crypto"));
 
-// src/messages/constants/logs/cache.ts
+// src/common/messages/constants/logs/cache.ts
 var CACHE_LOGS = {
   READ_ERROR: "Erro de leitura ou falha do Redis. Continuando sem cache.",
   WRITE_ERROR: "Falha ao escrever no Redis (n\xE3o fatal, continuando)",
@@ -3228,7 +3409,7 @@ var CACHE_LOGS = {
   TTL_SKIP: "TTL <= 0, pulando escrita no cache"
 };
 
-// src/core/constants/time.ts
+// src/common/constants/time.ts
 var SECONDS_PER_MINUTE = 60;
 var DAYS_PER_WEEK = 7;
 var DAYS_PER_YEAR = 365;
@@ -3236,7 +3417,7 @@ var MINUTES_PER_HOUR = 60;
 var HOURS_PER_DAY = 24;
 var SECONDS_PER_DAY = SECONDS_PER_MINUTE * MINUTES_PER_HOUR * HOURS_PER_DAY;
 
-// src/messages/constants/cache/cache.ts
+// src/common/messages/constants/cache/cache.ts
 var PERMANENT_TTL_MINUTES = 30;
 var NEGATIVE_TTL_MINUTES = 30;
 var CACHE_CONFIG = {
@@ -3250,12 +3431,20 @@ var CACHE_CONFIG = {
   REDIS_OP_BUDGET_MS: 300,
   /**
    * The single cache layer for the "find the nearest church" flow. Keyed by
-   * CEP + routing profile and holding the finished church list — never
-   * intermediate coordinates. FETCH_TIMEOUT_MS is the budget for the entire
+   * CEP + routing profile and holding the finished answer (church list and its
+   * origin) — never intermediate values. FETCH_TIMEOUT_MS is the budget for the entire
    * chain (address -> geocode -> KNN -> routing matrix).
    */
   NEAREST_CHURCHES: {
-    PREFIX: "cache:nearest-churches:",
+    /**
+     * Versioned: bump it whenever the cached response changes meaning, so
+     * entries written by the previous release are never read back — they would
+     * otherwise be served for up to DEFAULT_TTL_SECONDS. v2: `totalFound` counts
+     * the churches returned, walking routes avoid ferries, and the church
+     * addresses were normalised (2026-10-25). v3: the response carries `origin`,
+     * the point the routes start from (2026-10-25). Old keys simply expire.
+     */
+    PREFIX: "cache:nearest-churches:v3:",
     DEFAULT_TTL_SECONDS: SECONDS_PER_DAY * DAYS_PER_WEEK,
     /**
      * The CEP could not be resolved to coordinates (NOT_FOUND). This is the
@@ -3290,7 +3479,7 @@ var CACHE_CONFIG = {
   }
 };
 
-// src/errors/infrastructure/deadline-exceeded-error.ts
+// src/common/errors/infrastructure/deadline-exceeded-error.ts
 var DeadlineExceededError = class extends InfrastructureError {
   constructor(reason) {
     super(
@@ -3304,7 +3493,7 @@ var DeadlineExceededError = class extends InfrastructureError {
   }
 };
 
-// src/core/shared/deadline.ts
+// src/common/utils/deadline.ts
 var DEADLINE_EXPIRED_REASON = "DEADLINE_EXPIRED";
 var NEVER_ABORTS = new AbortController().signal;
 var NOOP = () => {
@@ -3396,7 +3585,7 @@ var Deadline = class _Deadline {
   }
 };
 
-// src/core/shared/abort-race.ts
+// src/common/utils/abort-race.ts
 var import_node_events = require("events");
 var toError = (reason) => {
   if (reason instanceof Error) return reason;
@@ -3448,15 +3637,15 @@ function abortRace(promise, signal, onAbort) {
   });
 }
 
-// src/errors/infrastructure/service-overload-error.ts
-var ServiceOverloadError = class extends InfrastructureError {
+// src/common/errors/infrastructure/concurrency-limit-error.ts
+var ConcurrencyLimitError = class extends InfrastructureError {
   constructor() {
     super(INFRA_ERRORS.SERVICE_OVERLOAD, void 0, "TOO_MANY_REQUESTS" /* TOO_MANY_REQUESTS */);
-    this.name = "ServiceOverloadError";
+    this.name = "ConcurrencyLimitError";
   }
 };
 
-// src/errors/infrastructure/provider-failure-error.ts
+// src/common/errors/infrastructure/provider-failure-error.ts
 var ProviderFailureError = class extends InfrastructureError {
   constructor(originalError) {
     super(
@@ -3473,7 +3662,7 @@ var ProviderFailureError = class extends InfrastructureError {
   }
 };
 
-// src/errors/infrastructure/circuit-open-error.ts
+// src/common/errors/infrastructure/circuit-open-error.ts
 var CircuitOpenError = class extends InfrastructureError {
   provider;
   constructor(provider, reason) {
@@ -3489,10 +3678,10 @@ var CircuitOpenError = class extends InfrastructureError {
   }
 };
 
-// src/lib/infra/cache/resilient-cache.ts
+// src/infra/cache/resilient-cache.ts
 var import_cockatiel = require("cockatiel");
 
-// src/lib/metrics/cache-metrics.ts
+// src/infra/metrics/cache-metrics.ts
 var import_prom_client3 = require("prom-client");
 var registry3 = getRegistry();
 var collectMetricsCacheHits = registry3 ? new import_prom_client3.Counter({
@@ -3533,14 +3722,14 @@ var collectMetricsCacheCircuitBreakerTrips = registry3 ? new import_prom_client3
   registers: [registry3]
 }) : null;
 
-// src/core/shared/stable-order.ts
+// src/common/utils/stable-order.ts
 function byCodeUnit(a, b) {
   if (a < b) return -1;
   if (a > b) return 1;
   return 0;
 }
 
-// src/lib/infra/cache/cache-failure-policy.ts
+// src/infra/cache/cache-failure-policy.ts
 var CacheFailurePolicy = class {
   constructor(options) {
     this.options = options;
@@ -3590,7 +3779,7 @@ var CacheFailurePolicy = class {
   }
 };
 
-// src/lib/infra/cache/resilient-cache.ts
+// src/infra/cache/resilient-cache.ts
 var DEFAULT_MAX_PENDING_FETCHES = 1e3;
 var DEFAULT_TTL_JITTER_PERCENTAGE = 0.05;
 async function withinBudget(work, deadline) {
@@ -3749,7 +3938,7 @@ var ResilientCache = class {
   mapPolicyRejection(error, fetchDeadline) {
     if (error instanceof import_cockatiel.BulkheadRejectedError) {
       collectMetricsCacheCircuitBreakerTrips?.inc({ prefix: this.options.prefix });
-      return err(new ServiceOverloadError());
+      return err(new ConcurrencyLimitError());
     }
     if (error instanceof import_cockatiel.BrokenCircuitError) {
       collectMetricsCacheCircuitBreakerTrips?.inc({ prefix: this.options.prefix });
@@ -3886,7 +4075,7 @@ var ResilientCache = class {
   }
 };
 
-// src/core/projections/public-church.ts
+// src/modules/churches/presenters/projections/public-church.ts
 function toPublicNearbyChurch(church) {
   return {
     publicId: church.publicId,
@@ -3902,7 +4091,7 @@ function toPublicNearbyChurches(churches) {
   return churches.map(toPublicNearbyChurch);
 }
 
-// src/use-cases/churches/find-nearest-churches-use-case.ts
+// src/modules/churches/services/find-nearest-churches.service.ts
 var FindNearestChurchesUseCase = class {
   constructor(cepToLatLonUseCase, findNearbyChurchesKnnUseCase, calculateChurchRouteDistancesUseCase, cache) {
     this.cepToLatLonUseCase = cepToLatLonUseCase;
@@ -3918,13 +4107,14 @@ var FindNearestChurchesUseCase = class {
   defaultProfile;
   async execute({
     cep,
+    profile = this.defaultProfile,
     deadline = Deadline.none()
   }) {
     const cleanCep = cep.replace(/\D/g, "");
-    const cacheKey = this.cacheManager.generateKey({ cep: cleanCep, profile: this.defaultProfile });
+    const cacheKey = this.cacheManager.generateKey({ cep: cleanCep, profile });
     return await this.cacheManager.getOrFetch(
       cacheKey,
-      (fetchDeadline) => this.computeNearestChurches(cleanCep, fetchDeadline),
+      (fetchDeadline) => this.computeNearestChurches(cleanCep, profile, fetchDeadline),
       deadline
     );
   }
@@ -3933,7 +4123,7 @@ var FindNearestChurchesUseCase = class {
    * the whole chain shares one clock and each leg derives its own timeout from
    * whatever is left of it.
    */
-  async computeNearestChurches(cleanCep, deadline) {
+  async computeNearestChurches(cleanCep, profile, deadline) {
     const cepResult = await this.cepToLatLonUseCase.execute({ cep: cleanCep, deadline });
     if (isErr(cepResult)) {
       return err(cepResult.error);
@@ -3943,41 +4133,40 @@ var FindNearestChurchesUseCase = class {
     if (isErr(knnResult)) {
       return err(knnResult.error);
     }
-    const { churches, totalFound } = knnResult.value;
-    const nearestChurchesResult = await this.rankByRouteDistance(churches, { userLat, userLon }, deadline);
+    const { churches } = knnResult.value;
+    const nearestChurchesResult = await this.rankByRouteDistance(churches, { userLat, userLon }, profile, deadline);
     if (isErr(nearestChurchesResult)) {
       return err(nearestChurchesResult.error);
     }
     return ok({
       nearestChurchesInfo: toPublicNearbyChurches(nearestChurchesResult.value),
-      totalFound,
+      origin: { lat: userLat, lon: userLon },
+      mode: profile,
+      totalFound: nearestChurchesResult.value.length,
       precision,
       coordinatesProviderName
     });
   }
-  async rankByRouteDistance(churches, user, deadline) {
-    return await this.calculateChurchRouteDistancesUseCase.findNearest(
-      { churches, user, deadline },
-      this.defaultProfile
-    );
+  async rankByRouteDistance(churches, user, profile, deadline) {
+    return await this.calculateChurchRouteDistancesUseCase.findNearest({ churches, user, deadline }, profile);
   }
 };
 
-// src/use-cases/errors/latitude-range-error.ts
+// src/modules/churches/errors/latitude-range-error.ts
 var LatitudeRangeError = class extends DomainError {
   constructor() {
     super(CHURCH_ERRORS.LATITUDE_OUT_OF_RANGE, "BAD_REQUEST" /* BAD_REQUEST */);
   }
 };
 
-// src/use-cases/errors/longitude-range-error.ts
+// src/modules/churches/errors/longitude-range-error.ts
 var LongitudeRangeError = class extends DomainError {
   constructor() {
     super(CHURCH_ERRORS.LONGITUDE_OUT_OF_RANGE, "BAD_REQUEST" /* BAD_REQUEST */);
   }
 };
 
-// src/core/constants/geo.ts
+// src/common/constants/geo.ts
 var MIN_LATITUDE = -90;
 var MAX_LATITUDE = 90;
 var MIN_LONGITUDE = -180;
@@ -3987,7 +4176,7 @@ var DEGREES_TO_RADIANS = Math.PI / DEGREES_IN_HALF_TURN;
 var METERS_PER_KILOMETER = 1e3;
 var DISTANCE_DECIMAL_PLACES = 15;
 
-// src/use-cases/churches/find-nearby-churches-knn-use-case.ts
+// src/modules/churches/services/find-nearby-churches-knn.service.ts
 function validateCoordinates(userLat, userLon) {
   if (userLat < MIN_LATITUDE || userLat > MAX_LATITUDE) {
     return err(new LatitudeRangeError());
@@ -4035,21 +4224,21 @@ var FindNearbyChurchesKnnUseCase = class {
   }
 };
 
-// src/use-cases/errors/church-not-found-error.ts
+// src/modules/churches/errors/church-not-found-error.ts
 var ChurchNotFoundError = class extends DomainError {
   constructor() {
     super(CHURCH_ERRORS.NOT_FOUND, "NOT_FOUND" /* NOT_FOUND */);
   }
 };
 
-// src/use-cases/errors/create-church-error.ts
-var CreateChurchError = class extends DomainError {
+// src/modules/churches/errors/create-church-error.ts
+var CreateChurchError = class extends SystemError {
   constructor() {
     super(CHURCH_ERRORS.CREATE_FAILED, "INTERNAL_SERVER_ERROR" /* INTERNAL_SERVER_ERROR */);
   }
 };
 
-// src/repositories/prisma/prisma-churches-repository.ts
+// src/modules/churches/repositories/prisma-churches.repository.ts
 var KNN_MIN_CANDIDATES = 100;
 var KNN_CANDIDATE_MULTIPLIER = 5;
 var KNN_SQL = `
@@ -4130,7 +4319,7 @@ var PrismaChurchesRepository = class {
       const churches = await this.runKnnQuery(userLat, userLon, limit, timeoutMs);
       return ok(churches.map(toNearbyChurch));
     } catch (error) {
-      return err(this.errorMapper.mapToKnownError(error));
+      return err(this.errorMapper.map(error));
     }
   }
   /**
@@ -4178,7 +4367,7 @@ var PrismaChurchesRepository = class {
       `;
       return ok(results[0] ?? null);
     } catch (error) {
-      return err(this.errorMapper.mapToKnownError(error));
+      return err(this.errorMapper.map(error));
     }
   }
   async findByName(name) {
@@ -4200,7 +4389,7 @@ var PrismaChurchesRepository = class {
       `;
       return ok(results[0] ?? null);
     } catch (error) {
-      return err(this.errorMapper.mapToKnownError(error));
+      return err(this.errorMapper.map(error));
     }
   }
   async createChurch(data) {
@@ -4212,7 +4401,7 @@ var PrismaChurchesRepository = class {
       }
       return ok(church);
     } catch (error) {
-      return err(this.errorMapper.mapToKnownError(error));
+      return err(this.errorMapper.map(error));
     }
   }
   async deleteChurchByPublicId(publicId) {
@@ -4237,27 +4426,27 @@ var PrismaChurchesRepository = class {
       }
       return ok(church);
     } catch (error) {
-      return err(this.errorMapper.mapToKnownError(error));
+      return err(this.errorMapper.map(error));
     }
   }
 };
 
-// src/use-cases/errors/church-already-exists-error.ts
+// src/modules/churches/errors/church-already-exists-error.ts
 var ChurchAlreadyExistsError = class extends DomainError {
   constructor() {
     super(CHURCH_ERRORS.ALREADY_EXISTS, "CONFLICT" /* CONFLICT */);
   }
 };
 
-// src/repositories/prisma/errors/churches-error-mapping.ts
-var churchPrismaErrorMapping = {
+// src/modules/churches/repositories/errors/churches-prisma-error-mapping.ts
+var churchesPrismaErrorMapping = {
   P2002: () => new ChurchAlreadyExistsError(),
   // Unique constraint violation (create)
   P2025: () => new ChurchNotFoundError()
   // Record not found (delete/update)
 };
 
-// src/messages/errors/geolocation.ts
+// src/common/messages/errors/geolocation.ts
 var GEO_ERRORS = {
   NO_PROVIDER: {
     code: "NO_GEO_PROVIDER",
@@ -4266,6 +4455,10 @@ var GEO_ERRORS = {
   NO_ADDRESS_PROVIDER: {
     code: "NO_ADDRESS_PROVIDER",
     message: "Provedor resiliente de endere\xE7o requer pelo menos um provedor de endere\xE7o configurado."
+  },
+  NO_ROUTING_PROVIDER: {
+    code: "NO_ROUTING_PROVIDER",
+    message: "Provedor resiliente de rotas requer pelo menos um provedor de rotas configurado."
   },
   ADDRESS_PROVIDER_FAILURE: {
     code: "ADDRESS_PROVIDER_FAILURE",
@@ -4277,14 +4470,14 @@ var GEO_ERRORS = {
   }
 };
 
-// src/providers/address-provider/error/no-address-provider-error.ts
+// src/infra/providers/address-provider/errors/no-address-provider-error.ts
 var NoAddressProviderError = class extends InfrastructureError {
   constructor() {
     super(GEO_ERRORS.NO_ADDRESS_PROVIDER);
   }
 };
 
-// src/lib/metrics/provider-metrics.ts
+// src/infra/metrics/provider-metrics.ts
 var import_prom_client4 = require("prom-client");
 var registry4 = getRegistry();
 var collectMetricsProviderRequest = registry4 ? new import_prom_client4.Counter({
@@ -4322,7 +4515,7 @@ function recordProviderRequest(layer, provider, outcome) {
   collectMetricsProviderRequest?.inc({ provider, layer, result });
 }
 
-// src/providers/helpers/provider-chain.ts
+// src/infra/providers/helpers/provider-chain.ts
 function providerNameOf(provider) {
   return provider.providerName ?? provider.constructor.name;
 }
@@ -4400,7 +4593,7 @@ function decideExhausted(run, tally) {
   return err(new ProviderFailureError("TODOS os provedores falharam"));
 }
 
-// src/providers/address-provider/resilient-address-provider.ts
+// src/infra/providers/address-provider/resilient-address-provider.ts
 function perProviderEvents(cleanCep) {
   return {
     success(providerName) {
@@ -4466,10 +4659,10 @@ var ResilientAddressProvider = class {
   }
 };
 
-// src/lib/http/axios.ts
+// src/infra/http/axios.ts
 var import_axios = __toESM(require("axios"));
 
-// src/lib/http/https-agent.ts
+// src/infra/http/https-agent.ts
 var import_node_https = __toESM(require("https"));
 var agents = /* @__PURE__ */ new Map();
 var DEFAULT_CONFIG = {
@@ -4490,7 +4683,7 @@ var getHttpsAgent = (options = {}) => {
 };
 var sharedHttpsAgent = getHttpsAgent();
 
-// src/lib/http/axios.ts
+// src/infra/http/axios.ts
 var AXIOS_DEFAULT_TIMEOUT_MS = 6e4;
 var createHttpClient = (config = {}) => {
   const { agentOptions, ...axiosConfig } = config;
@@ -4503,7 +4696,7 @@ var createHttpClient = (config = {}) => {
   });
 };
 
-// src/messages/constants/providers/shared.ts
+// src/common/messages/constants/providers/shared.ts
 var SHARED_PROVIDER_DEFAULTS = {
   HTTPS_AGENT: {
     KEEP_ALIVE_MSECS: 1e3,
@@ -4515,7 +4708,7 @@ var SHARED_PROVIDER_DEFAULTS = {
   USER_AGENT_WITH_CONTACT: "EvangelismoDigitalBackend/1.0 (contact@findhope.digital)"
 };
 
-// src/providers/helpers/provider-http-client.ts
+// src/infra/providers/helpers/provider-http-client.ts
 function createProviderHttpClient(params) {
   const { baseURL, timeoutMs, userAgent, extra } = params;
   return createHttpClient({
@@ -4534,10 +4727,10 @@ function createProviderHttpClient(params) {
   });
 }
 
-// src/lib/infra/rate-limiter/redis-rate-limiter.ts
+// src/infra/rate-limiter/redis-rate-limiter.ts
 var import_rate_limiter_flexible = require("rate-limiter-flexible");
 
-// src/messages/constants/redis/redis.ts
+// src/common/messages/constants/redis/redis.ts
 var REDIS_CONSTANTS = {
   CHANNELS: {
     OUTBOX_SIGNAL: "outbox-signal"
@@ -4548,7 +4741,7 @@ var REDIS_CONSTANTS = {
   }
 };
 
-// src/messages/constants/logs/rate-limiter.ts
+// src/common/messages/constants/logs/rate-limiter.ts
 var RATE_LIMITER_LOGS = {
   INFRA_DEGRADED: "RedisRateLimiter com erro: Redis n\xE3o dispon\xEDvel, permitindo requisi\xE7\xF5es (fail-open).",
   INFRA_STILL_DEGRADED: "RedisRateLimiter continua degradado: Redis indispon\xEDvel, permitindo requisi\xE7\xF5es (fail-open).",
@@ -4560,7 +4753,7 @@ var RATE_LIMITER_LOGS = {
   HTTP_INFRA_RECOVERED: "Rate limit HTTP restabelecido: Redis dispon\xEDvel, o limite de entrada voltou a ser aplicado."
 };
 
-// src/lib/infra/rate-limiter/outage-reporter.ts
+// src/infra/rate-limiter/outage-reporter.ts
 var DEFAULT_OUTAGE_WARN_INTERVAL_MS = 3e4;
 var OutageReporter = class {
   constructor(options) {
@@ -4638,7 +4831,7 @@ function asLoggableError(error) {
   return typeof error === "object" && error !== null ? error : { error };
 }
 
-// src/lib/metrics/rate-limiter-metrics.ts
+// src/infra/metrics/rate-limiter-metrics.ts
 var import_prom_client5 = require("prom-client");
 var registry5 = getRegistry();
 var collectMetricsRateLimiterConsumed = registry5 ? new import_prom_client5.Counter({
@@ -4684,7 +4877,7 @@ var collectMetricsHttpRateLimitRecovered = registry5 ? new import_prom_client5.C
   registers: [registry5]
 }) : null;
 
-// src/lib/infra/rate-limiter/redis-rate-limiter.ts
+// src/infra/rate-limiter/redis-rate-limiter.ts
 var LIMITER_COUNT_WARN_THRESHOLD = 50;
 var DEFAULT_PROVIDER_LIMIT = { points: 10, windowSeconds: 1 };
 var RATE_LIMITER_OUTAGE_WARN_INTERVAL_MS = Number(
@@ -4736,8 +4929,16 @@ var RedisRateLimiter = class _RedisRateLimiter {
       points: 2,
       windowSeconds: 1
     },
-    ["stadiaRoutingProvider" /* STADIA_ROUTING */]: {
-      points: 50,
+    // Free (Standard) plan: 40 matrix requests per minute. The 500/day quota is
+    // not mirrored here — ORS answers 429 once it is spent, which is RETRYABLE.
+    ["openRouteServiceRoutingProvider" /* OPENROUTESERVICE_ROUTING */]: {
+      points: 40,
+      windowSeconds: 60
+    },
+    // Free plan: 5 requests per second. The 3000 credits/day quota is not
+    // mirrored here — Geoapify answers 429 once it is spent, which is RETRYABLE.
+    ["geoapifyRoutingProvider" /* GEOAPIFY_ROUTING */]: {
+      points: 5,
       windowSeconds: 1
     }
   };
@@ -4813,7 +5014,7 @@ var RedisRateLimiter = class _RedisRateLimiter {
   }
 };
 
-// src/providers/helpers/precision-helper.ts
+// src/infra/providers/helpers/precision-helper.ts
 var PrecisionHelper = class {
   /**
    * Estratégia para provedores baseados em OpenStreetMap (Nominatim, LocationIQ)
@@ -4854,7 +5055,7 @@ function isNeighborhoodPlace(data) {
   return NEIGHBORHOOD_TYPES.has(data.type || "") || data.addresstype === "suburb";
 }
 
-// src/messages/constants/providers/awesome-api.ts
+// src/common/messages/constants/providers/awesome-api.ts
 var AWESOME_API_CONFIG = {
   TIMEOUT_MS: 2e3,
   MAX_RETRIES: 2,
@@ -4862,7 +5063,7 @@ var AWESOME_API_CONFIG = {
   HTTPS_AGENT: SHARED_PROVIDER_DEFAULTS.HTTPS_AGENT
 };
 
-// src/providers/address-provider/awesome-api-provider.ts
+// src/infra/providers/address-provider/awesome-api-provider.ts
 var AwesomeApiProvider = class {
   constructor(config) {
     this.config = config;
@@ -4906,7 +5107,7 @@ var AwesomeApiProvider = class {
   }
 };
 
-// src/messages/constants/providers/brasil-api.ts
+// src/common/messages/constants/providers/brasil-api.ts
 var BRASIL_API_CONFIG = {
   TIMEOUT_MS: 2e3,
   MAX_RETRIES: 2,
@@ -4914,7 +5115,7 @@ var BRASIL_API_CONFIG = {
   HTTPS_AGENT: SHARED_PROVIDER_DEFAULTS.HTTPS_AGENT
 };
 
-// src/providers/address-provider/brasil-api-provider.ts
+// src/infra/providers/address-provider/brasil-api-provider.ts
 var BrasilApiProvider = class {
   constructor(config) {
     this.config = config;
@@ -4953,7 +5154,7 @@ var BrasilApiProvider = class {
   }
 };
 
-// src/messages/constants/providers/viacep.ts
+// src/common/messages/constants/providers/viacep.ts
 var VIACEP_CONFIG = {
   TIMEOUT_MS: 2500,
   MAX_RETRIES: 2,
@@ -4961,7 +5162,7 @@ var VIACEP_CONFIG = {
   HTTPS_AGENT: SHARED_PROVIDER_DEFAULTS.HTTPS_AGENT
 };
 
-// src/providers/address-provider/viaCep-provider.ts
+// src/infra/providers/address-provider/viaCep-provider.ts
 var ViaCepProvider = class {
   constructor(config) {
     this.config = config;
@@ -4997,7 +5198,7 @@ var ViaCepProvider = class {
   }
 };
 
-// src/messages/constants/providers/nominatim.ts
+// src/common/messages/constants/providers/nominatim.ts
 var NOMINATIM_CONFIG = {
   TIMEOUT_MS: 3e3,
   MAX_RETRIES: 2,
@@ -5009,7 +5210,7 @@ var NOMINATIM_CONFIG = {
   }
 };
 
-// src/providers/geo-provider/nominatim-provider.ts
+// src/infra/providers/geo-provider/nominatim-provider.ts
 var NominatimGeoProvider = class {
   constructor(config) {
     this.config = config;
@@ -5073,7 +5274,7 @@ var NominatimGeoProvider = class {
   }
 };
 
-// src/messages/constants/providers/location-iq.ts
+// src/common/messages/constants/providers/location-iq.ts
 var LOCATION_IQ_CONFIG = {
   TIMEOUT_MS: 2500,
   MAX_RETRIES: 2,
@@ -5086,7 +5287,7 @@ var LOCATION_IQ_CONFIG = {
   }
 };
 
-// src/providers/geo-provider/location-iq-provider.ts
+// src/infra/providers/geo-provider/location-iq-provider.ts
 var LocationIqProvider = class {
   constructor(config) {
     this.config = config;
@@ -5149,14 +5350,14 @@ var LocationIqProvider = class {
   }
 };
 
-// src/providers/geo-provider/error/no-geo-provider-error.ts
+// src/infra/providers/geo-provider/errors/no-geo-provider-error.ts
 var NoGeoProviderError = class extends InfrastructureError {
   constructor() {
     super(GEO_ERRORS.NO_PROVIDER);
   }
 };
 
-// src/providers/geo-provider/resilient-geo-provider.ts
+// src/infra/providers/geo-provider/resilient-geo-provider.ts
 var perProviderEvents2 = {
   success(providerName) {
     logger.info({ provider: providerName }, "Geocodifica\xE7\xE3o obtida com sucesso por um provedor de geocodifica\xE7\xE3o");
@@ -5215,20 +5416,18 @@ var ResilientGeoProvider = class {
   }
 };
 
-// src/messages/constants/providers/stadia.ts
-var STADIA_CONFIG = {
+// src/common/messages/constants/providers/openrouteservice.ts
+var OPENROUTESERVICE_CONFIG = {
   DEFAULT_TIMEOUT_MS: 3e3,
-  // Two attempts, matching the address and geocoding providers. Recovers a
-  // transient blip without softening the recorded "routing fails hard" decision:
-  // there is still no second routing provider to fall back to.
+  // Two attempts, matching Geoapify and the address/geocoding providers.
   MAX_RETRIES: 2,
   BACKOFF_MS: 200,
-  AUTH_PREFIX: "Stadia-Auth",
-  UNITS: "kilometers",
+  UNITS: "km",
+  METRICS: ["distance"],
   CONTENT_TYPE: "application/json"
 };
 
-// src/core/constants/upstream-http-status.ts
+// src/common/constants/upstream-http-status.ts
 var UPSTREAM_STATUS = {
   /** The provider is throttling us — retryable, and a reason to fall through. */
   TOO_MANY_REQUESTS: 429,
@@ -5238,23 +5437,29 @@ var UPSTREAM_STATUS = {
 var UPSTREAM_SUCCESS_MIN = 200;
 var UPSTREAM_SUCCESS_MAX_EXCLUSIVE = 300;
 
-// src/providers/church-routing-provider/stadia-church-routing-provider.ts
-function isEmptyMatrix(status, data) {
-  return status === UPSTREAM_STATUS.NOT_FOUND || !data?.sources_to_targets.length;
+// src/infra/providers/church-routing-provider/routing-matrix.ts
+function acceptsMatrixStatus(status) {
+  return status >= UPSTREAM_SUCCESS_MIN && status < UPSTREAM_SUCCESS_MAX_EXCLUSIVE || status === UPSTREAM_STATUS.NOT_FOUND;
 }
-function readMatrixRow(row, destinationCount) {
-  return Array.from({ length: destinationCount }, (_, index) => {
-    const entry = row?.[index];
-    if (entry?.distance == null) {
-      return { distance: null, status: 0 };
-    }
-    return { distance: entry.distance, status: 0 };
-  });
+function allUnreachable(destinationCount) {
+  return Array.from({ length: destinationCount }, () => ({ distance: null, status: UPSTREAM_STATUS.NOT_FOUND }));
 }
-var StadiaChurchRoutingProvider = class {
+function readDistanceRow(distances, destinationCount) {
+  return Array.from({ length: destinationCount }, (_, index) => ({ distance: distances?.[index] ?? null, status: 0 }));
+}
+
+// src/infra/providers/church-routing-provider/openrouteservice-church-routing-provider.ts
+var ORS_PROFILE_BY_COSTING = {
+  ["pedestrian" /* PEDESTRIAN */]: "foot-walking",
+  ["transport" /* TRANSPORT */]: "driving-car"
+};
+function toLonLat(point) {
+  return [point.lon, point.lat];
+}
+var OpenRouteServiceChurchRoutingProvider = class {
   constructor(config) {
     this.config = config;
-    this.timeoutMs = config.timeoutMs ?? STADIA_CONFIG.DEFAULT_TIMEOUT_MS;
+    this.timeoutMs = config.timeoutMs ?? OPENROUTESERVICE_CONFIG.DEFAULT_TIMEOUT_MS;
     this.defaultCosting = config.defaultCosting;
     this.api = createHttpClient({
       timeout: this.timeoutMs
@@ -5262,17 +5467,111 @@ var StadiaChurchRoutingProvider = class {
   }
   config;
   api;
-  providerName = "Stadia Maps";
-  rateLimitConfig = "stadiaRoutingProvider" /* STADIA_ROUTING */;
+  providerName = "OpenRouteService";
+  rateLimitConfig = "openRouteServiceRoutingProvider" /* OPENROUTESERVICE_ROUTING */;
   timeoutMs;
-  maxRetries = STADIA_CONFIG.MAX_RETRIES;
-  backoffMs = STADIA_CONFIG.BACKOFF_MS;
+  maxRetries = OPENROUTESERVICE_CONFIG.MAX_RETRIES;
+  backoffMs = OPENROUTESERVICE_CONFIG.BACKOFF_MS;
   defaultCosting;
-  resolveCosting(profile) {
-    return profile ?? this.config.defaultCosting ?? "auto" /* AUTO */;
+  matrixUrl(profile) {
+    const costing = profile ?? this.config.defaultCosting ?? "pedestrian" /* PEDESTRIAN */;
+    return `${this.config.matrixApiUrl.replace(/\/$/, "")}/${ORS_PROFILE_BY_COSTING[costing]}`;
   }
   /**
-   * The HTTP call itself, kept apart from the interpretation of its answer.
+   * Origin at index 0, churches after it. `| undefined` on the generic for the
+   * same reason as Geoapify's: axios types an empty body as a valid payload.
+   */
+  async postMatrix(origin, destinations, profile, signal) {
+    return await this.api.post(
+      this.matrixUrl(profile),
+      {
+        locations: [toLonLat(origin), ...destinations.map(toLonLat)],
+        sources: [0],
+        destinations: destinations.map((_, index) => index + 1),
+        metrics: OPENROUTESERVICE_CONFIG.METRICS,
+        units: OPENROUTESERVICE_CONFIG.UNITS
+      },
+      {
+        headers: {
+          Authorization: this.config.apiToken,
+          "Content-Type": OPENROUTESERVICE_CONFIG.CONTENT_TYPE
+        },
+        validateStatus: acceptsMatrixStatus,
+        signal
+      }
+    );
+  }
+  async fetchRawDistances(origin, destinations, profile, signal) {
+    const response = await this.postMatrix(origin, destinations, profile, signal);
+    const row = response.data?.distances?.at(0);
+    if (response.status === UPSTREAM_STATUS.NOT_FOUND || !row) {
+      return allUnreachable(destinations.length);
+    }
+    return readDistanceRow(row, destinations.length);
+  }
+};
+
+// src/common/messages/constants/providers/geoapify.ts
+var GEOAPIFY_CONFIG = {
+  DEFAULT_TIMEOUT_MS: 3e3,
+  // Two attempts, matching OpenRouteService and the address/geocoding providers.
+  MAX_RETRIES: 2,
+  BACKOFF_MS: 200,
+  // Geoapify answers in meters under `metric`; the provider converts to km.
+  UNITS: "metric",
+  METERS_PER_KM: 1e3,
+  CONTENT_TYPE: "application/json"
+};
+
+// src/infra/providers/church-routing-provider/geoapify-church-routing-provider.ts
+var GEOAPIFY_MODE_BY_PROFILE = {
+  ["pedestrian" /* PEDESTRIAN */]: "walk",
+  ["transport" /* TRANSPORT */]: "drive"
+};
+var GEOAPIFY_AVOID_BY_PROFILE = {
+  ["pedestrian" /* PEDESTRIAN */]: [{ type: "ferries" }],
+  ["transport" /* TRANSPORT */]: void 0
+};
+function toWaypoint(point) {
+  return { location: [point.lon, point.lat] };
+}
+function toKm(meters) {
+  return meters == null ? meters : meters / GEOAPIFY_CONFIG.METERS_PER_KM;
+}
+var GeoapifyChurchRoutingProvider = class {
+  constructor(config) {
+    this.config = config;
+    this.timeoutMs = config.timeoutMs ?? GEOAPIFY_CONFIG.DEFAULT_TIMEOUT_MS;
+    this.defaultCosting = config.defaultCosting;
+    this.api = createHttpClient({
+      timeout: this.timeoutMs
+    });
+  }
+  config;
+  api;
+  providerName = "Geoapify";
+  rateLimitConfig = "geoapifyRoutingProvider" /* GEOAPIFY_ROUTING */;
+  timeoutMs;
+  maxRetries = GEOAPIFY_CONFIG.MAX_RETRIES;
+  backoffMs = GEOAPIFY_CONFIG.BACKOFF_MS;
+  defaultCosting;
+  resolveProfile(profile) {
+    return profile ?? this.config.defaultCosting ?? "pedestrian" /* PEDESTRIAN */;
+  }
+  /** The request body; `avoid` is sent only when the mode has something to avoid. */
+  matrixBody(origin, destinations, profile) {
+    const resolved = this.resolveProfile(profile);
+    const avoid = GEOAPIFY_AVOID_BY_PROFILE[resolved];
+    return {
+      mode: GEOAPIFY_MODE_BY_PROFILE[resolved],
+      sources: [toWaypoint(origin)],
+      targets: destinations.map(toWaypoint),
+      units: GEOAPIFY_CONFIG.UNITS,
+      ...avoid && { avoid }
+    };
+  }
+  /**
+   * One source (the user), the churches as targets.
    *
    * The generic carries `| undefined` because that is the truth: axios types
    * `response.data` as the generic regardless of what the server sent, so a
@@ -5283,40 +5582,88 @@ var StadiaChurchRoutingProvider = class {
   async postMatrix(origin, destinations, profile, signal) {
     return await this.api.post(
       this.config.matrixApiUrl.replace(/\/$/, ""),
+      this.matrixBody(origin, destinations, profile),
       {
-        sources: [{ lat: origin.lat, lon: origin.lon }],
-        targets: destinations.map((d) => ({ lat: d.lat, lon: d.lon })),
-        costing: this.resolveCosting(profile),
-        units: STADIA_CONFIG.UNITS
-      },
-      {
-        headers: {
-          Authorization: `${STADIA_CONFIG.AUTH_PREFIX} ${this.config.apiToken}`,
-          "Content-Type": STADIA_CONFIG.CONTENT_TYPE
-        },
-        // A 404 is a real answer here ("nothing reachable"), not a transport
-        // failure, so axios must not throw on it.
-        validateStatus: (status) => status >= UPSTREAM_SUCCESS_MIN && status < UPSTREAM_SUCCESS_MAX_EXCLUSIVE || status === UPSTREAM_STATUS.NOT_FOUND,
+        params: { apiKey: this.config.apiToken },
+        headers: { "Content-Type": GEOAPIFY_CONFIG.CONTENT_TYPE },
+        validateStatus: acceptsMatrixStatus,
         signal
       }
     );
   }
   async fetchRawDistances(origin, destinations, profile, signal) {
     const response = await this.postMatrix(origin, destinations, profile, signal);
-    const matrix = response.data;
-    if (!matrix || isEmptyMatrix(response.status, matrix)) {
-      return destinations.map(() => ({ distance: null, status: UPSTREAM_STATUS.NOT_FOUND }));
+    const row = response.data?.sources_to_targets?.at(0);
+    if (response.status === UPSTREAM_STATUS.NOT_FOUND || !row) {
+      return allUnreachable(destinations.length);
     }
-    return readMatrixRow(matrix.sources_to_targets[0], destinations.length);
+    return readDistanceRow(
+      row.map((entry) => toKm(entry?.distance)),
+      destinations.length
+    );
   }
 };
 
-// src/errors/mappings/find-nearest-churches-error-mapper.ts
-var import_axios4 = require("axios");
+// src/infra/providers/church-routing-provider/errors/no-routing-provider-error.ts
+var NoRoutingProviderError = class extends InfrastructureError {
+  constructor() {
+    super(GEO_ERRORS.NO_ROUTING_PROVIDER);
+  }
+};
+
+// src/infra/providers/church-routing-provider/resilient-church-routing-provider.ts
+var routingNarrator = {
+  success(providerName) {
+    logger.info({ provider: providerName }, "Dist\xE2ncias obtidas com sucesso por um provedor de rotas");
+  },
+  emptyResult(providerName) {
+    logger.info({ provider: providerName }, "Provedor de rotas retornou null - tentando pr\xF3ximo");
+  },
+  notFound(providerName) {
+    logger.info({ provider: providerName }, "Rotas n\xE3o encontradas - tentando pr\xF3ximo");
+  },
+  retryable(providerName, attempt, error) {
+    logger.warn(
+      { provider: providerName, attempt, error },
+      "Provedor de rotas retornou erro recuper\xE1vel. Alternando para o pr\xF3ximo provedor..."
+    );
+  },
+  fatal(providerName, error) {
+    logger.error({ provider: providerName, error }, "Provedor de rotas retornou erro fatal. Abortando cadeia.");
+  },
+  allNotFound(notFoundCount, totalProviders) {
+    logger.warn({ notFoundCount, totalProviders }, "Nenhum provedor de rotas retornou resultados");
+  },
+  systemFailure(providerName, _notFoundCount, error) {
+    logger.error({ provider: providerName, error }, "C\xE1lculo de rotas falhou com erros de sistema");
+  }
+};
+var ResilientChurchRoutingProvider = class {
+  constructor(providers) {
+    this.providers = providers;
+    if (this.providers.length === 0) {
+      throw new NoRoutingProviderError();
+    }
+  }
+  providers;
+  async getDistances(params) {
+    return await runProviderChain({
+      providers: this.providers,
+      layer: "routing",
+      narrator: routingNarrator,
+      allNotFoundError: () => new NoNearbyChurchesFoundError(),
+      deadline: params.deadline ?? Deadline.none(),
+      attempt: async (provider, deadline) => await provider.getDistances({ ...params, deadline })
+    });
+  }
+};
+
+// src/infra/providers/helpers/provider-error-mapper.ts
+var import_axios5 = require("axios");
 var import_client6 = require("@prisma/client");
 
-// src/errors/infrastructure/service-busy-error.ts
-var ServiceBusyError = class extends InfrastructureError {
+// src/common/errors/infrastructure/provider-rate-limit-error.ts
+var ProviderRateLimitError = class extends InfrastructureError {
   provider;
   constructor(provider) {
     super(
@@ -5326,12 +5673,12 @@ var ServiceBusyError = class extends InfrastructureError {
       "RETRYABLE" /* RETRYABLE */,
       "rate_limited" /* RATE_LIMITED */
     );
-    this.name = "ServiceBusyError";
+    this.name = "ProviderRateLimitError";
     this.provider = provider;
   }
 };
 
-// src/errors/infrastructure/timeout-exceeded-error.ts
+// src/common/errors/infrastructure/timeout-exceeded-error.ts
 var TimeoutExceededError = class extends InfrastructureError {
   constructor(reason) {
     super(
@@ -5345,7 +5692,7 @@ var TimeoutExceededError = class extends InfrastructureError {
   }
 };
 
-// src/errors/mappings/find-nearest-churches-error-mapper.ts
+// src/infra/providers/helpers/provider-error-mapper.ts
 var import_cockatiel2 = require("cockatiel");
 var PROVIDER_BY_URL_FRAGMENT = [
   ["viacep", "ViaCEP"],
@@ -5353,30 +5700,24 @@ var PROVIDER_BY_URL_FRAGMENT = [
   ["brasilapi", "BrasilAPI"],
   ["nominatim", "Nominatim"],
   ["locationiq", "LocationIQ"],
-  ["stadia", "Stadia Maps"]
+  ["geoapify", "Geoapify"],
+  ["openrouteservice", "OpenRouteService"]
 ];
 var ADDRESS_URL_FRAGMENTS = ["viacep", "awesomeapi", "brasilapi"];
 var TIMEOUT_CODES = /* @__PURE__ */ new Set(["ERR_CANCELED", "ECONNABORTED"]);
-var FindNearestChurchesErrorMapper = class _FindNearestChurchesErrorMapper {
+var ProviderErrorMapper = class _ProviderErrorMapper {
   static PROVIDER_UNKNOWN = "Unknown Provider";
-  static async runCatching(fn) {
-    try {
-      return await fn();
-    } catch (error) {
-      return err(_FindNearestChurchesErrorMapper.map(error));
-    }
-  }
   static map(error) {
     if (error instanceof AppError) {
       return error;
     }
-    if (_FindNearestChurchesErrorMapper.isAxiosError(error)) {
-      return _FindNearestChurchesErrorMapper.mapAxiosError(error);
+    if (_ProviderErrorMapper.isAxiosError(error)) {
+      return _ProviderErrorMapper.mapAxiosError(error);
     }
     if (error instanceof import_client6.Prisma.PrismaClientKnownRequestError || error instanceof import_client6.Prisma.PrismaClientUnknownRequestError) {
       return new DatabaseQueryError(error);
     }
-    return _FindNearestChurchesErrorMapper.mapUnrecognized(error);
+    return _ProviderErrorMapper.mapUnrecognized(error);
   }
   /**
    * Failures raised by a resilience policy itself rather than by the provider.
@@ -5388,23 +5729,23 @@ var FindNearestChurchesErrorMapper = class _FindNearestChurchesErrorMapper {
    */
   static mapUnrecognized(error) {
     if (error instanceof import_cockatiel2.BrokenCircuitError) {
-      return new CircuitOpenError(_FindNearestChurchesErrorMapper.PROVIDER_UNKNOWN, error);
+      return new CircuitOpenError(_ProviderErrorMapper.PROVIDER_UNKNOWN, error);
     }
     if (error instanceof import_cockatiel2.BulkheadRejectedError) {
-      return new ServiceOverloadError();
+      return new ConcurrencyLimitError();
     }
     return new ProviderFailureError(error);
   }
   static mapAxiosError(error) {
     const status = error.response?.status;
     if (status === UPSTREAM_STATUS.TOO_MANY_REQUESTS) {
-      return new ServiceBusyError(_FindNearestChurchesErrorMapper.detectProvider(error));
+      return new ProviderRateLimitError(_ProviderErrorMapper.detectProvider(error));
     }
-    if (_FindNearestChurchesErrorMapper.isTimeout(error)) {
+    if (_ProviderErrorMapper.isTimeout(error)) {
       return new TimeoutExceededError(error.message);
     }
     if (status === UPSTREAM_STATUS.NOT_FOUND) {
-      return _FindNearestChurchesErrorMapper.mapNotFound(error);
+      return _ProviderErrorMapper.mapNotFound(error);
     }
     return new ProviderFailureError(error);
   }
@@ -5413,22 +5754,22 @@ var FindNearestChurchesErrorMapper = class _FindNearestChurchesErrorMapper {
    * geocoder it means the address could not be placed on the map.
    */
   static mapNotFound(error) {
-    const url = error.config?.url || "";
-    if (ADDRESS_URL_FRAGMENTS.some((fragment) => url.includes(fragment))) {
-      return new InvalidCepError(_FindNearestChurchesErrorMapper.extractCep(url));
+    const url = error.config?.url;
+    if (url && ADDRESS_URL_FRAGMENTS.some((fragment) => url.includes(fragment))) {
+      return new InvalidCepError(_ProviderErrorMapper.extractCep(url));
     }
     return new CoordinatesNotFoundError();
   }
   static isAxiosError(error) {
-    return (0, import_axios4.isAxiosError)(error);
+    return (0, import_axios5.isAxiosError)(error);
   }
   static isTimeout(error) {
-    return TIMEOUT_CODES.has(error.code ?? "") || error.message.toLowerCase().includes("timeout");
+    return TIMEOUT_CODES.has(error.code) || error.message.toLowerCase().includes("timeout");
   }
   static detectProvider(error) {
-    const url = error.config?.url || "";
-    const match = PROVIDER_BY_URL_FRAGMENT.find(([fragment]) => url.includes(fragment));
-    return match ? match[1] : _FindNearestChurchesErrorMapper.PROVIDER_UNKNOWN;
+    const url = error.config?.url;
+    const match = PROVIDER_BY_URL_FRAGMENT.find(([fragment]) => url?.includes(fragment));
+    return match ? match[1] : _ProviderErrorMapper.PROVIDER_UNKNOWN;
   }
   static extractCep(url) {
     const match = /\b\d{8}\b/.exec(url) || /\d{8}/.exec(url);
@@ -5436,18 +5777,18 @@ var FindNearestChurchesErrorMapper = class _FindNearestChurchesErrorMapper {
   }
 };
 
-// src/providers/helpers/deadline-retry.ts
+// src/infra/providers/helpers/deadline-retry.ts
 var import_cockatiel4 = require("cockatiel");
 
-// src/providers/helpers/provider-circuit-breaker.ts
+// src/infra/providers/helpers/provider-circuit-breaker.ts
 var import_cockatiel3 = require("cockatiel");
 
-// src/providers/helpers/retryable-failure.ts
+// src/infra/providers/helpers/retryable-failure.ts
 function isRetryableFailure(error) {
   return error instanceof AppError && error.failureMode === "RETRYABLE" /* RETRYABLE */;
 }
 
-// src/providers/helpers/provider-circuit-breaker.ts
+// src/infra/providers/helpers/provider-circuit-breaker.ts
 var breakers = /* @__PURE__ */ new Map();
 function getProviderCircuitBreaker(providerName) {
   if (!env.CIRCUIT_BREAKER_ENABLED) {
@@ -5472,7 +5813,7 @@ function createBreaker() {
   });
 }
 
-// src/providers/helpers/deadline-retry.ts
+// src/infra/providers/helpers/deadline-retry.ts
 var MIN_ATTEMPT_BUDGET_MS = 50;
 async function runWithRetries(params) {
   const maxAttempts = Math.max(1, params.maxAttempts);
@@ -5527,7 +5868,7 @@ function classifyFailure(error, deadline) {
   if (deadline.expired) {
     return deadline.asError();
   }
-  return FindNearestChurchesErrorMapper.map(error);
+  return ProviderErrorMapper.map(error);
 }
 function hasBudgetForAttempt(deadline) {
   return !deadline.expired && deadline.remainingMs() >= MIN_ATTEMPT_BUDGET_MS;
@@ -5543,7 +5884,7 @@ function toAppError(error, providerName) {
   if (error instanceof import_cockatiel4.BrokenCircuitError) {
     return new CircuitOpenError(providerName, error);
   }
-  return error instanceof AppError ? error : FindNearestChurchesErrorMapper.map(error);
+  return error instanceof AppError ? error : ProviderErrorMapper.map(error);
 }
 function logRetry(params, attempt, delay) {
   logger.warn({ ...params.logContext, attempt, delay }, `Repetindo solicita\xE7\xE3o para ${params.providerName}`);
@@ -5552,7 +5893,7 @@ function logExhausted(params, attempt, error) {
   logger.error({ ...params.logContext, attempt, error }, `Falha ao consultar ${params.providerName} ap\xF3s tentativas`);
 }
 
-// src/providers/helpers/provider-admission.ts
+// src/infra/providers/helpers/provider-admission.ts
 async function checkAdmission(params) {
   const { deadline, providerName, rateLimitConfig, redis } = params;
   if (deadline.expired) {
@@ -5560,14 +5901,14 @@ async function checkAdmission(params) {
   }
   const allowed = await RedisRateLimiter.getInstance(redis).tryConsume(rateLimitConfig);
   if (!allowed) {
-    return err(new ServiceBusyError(providerName));
+    return err(new ProviderRateLimitError(providerName));
   }
   return ok(void 0);
 }
 
-// src/providers/helpers/guarded-attempt.ts
+// src/infra/providers/helpers/guarded-attempt.ts
 async function runGuardedAttempt(params) {
-  const { rawProvider, redis, deadline, metricsLayer } = params;
+  const { rawProvider, redis, deadline, action, logContext } = params;
   const admission = await checkAdmission({
     providerName: rawProvider.providerName,
     rateLimitConfig: rawProvider.rateLimitConfig,
@@ -5575,17 +5916,9 @@ async function runGuardedAttempt(params) {
     redis
   });
   if (isErr(admission)) {
-    if (metricsLayer) {
-      recordProviderRequest(metricsLayer, rawProvider.providerName, admission);
-    }
     return admission;
   }
-  return await attemptWithRetries(params);
-}
-async function attemptWithRetries(params) {
-  const { rawProvider, deadline, action, logContext, metricsLayer } = params;
-  const endTimer = metricsLayer ? collectMetricsProviderLatency?.startTimer({ provider: rawProvider.providerName, layer: metricsLayer }) : void 0;
-  const outcome = await runWithRetries({
+  return await runWithRetries({
     providerName: rawProvider.providerName,
     maxAttempts: rawProvider.maxRetries,
     backoffMs: rawProvider.backoffMs,
@@ -5594,14 +5927,14 @@ async function attemptWithRetries(params) {
     logContext,
     action
   });
-  endTimer?.();
-  if (metricsLayer) {
-    recordProviderRequest(metricsLayer, rawProvider.providerName, outcome);
-  }
-  return outcome;
 }
 
-// src/providers/address-provider/decorators/resilient-address-provider.decorator.ts
+// src/infra/providers/address-provider/decorators/resilient-address-provider.decorator.ts
+var import_brazilian_utils = require("@brazilian-utils/brazilian-utils");
+function contradictsCepRange(cep, address) {
+  const owner = (0, import_brazilian_utils.getStateByCep)(cep)?.code;
+  return owner !== void 0 && Boolean(address.uf) && address.uf.trim().toUpperCase() !== owner;
+}
 var ResilientAddressProviderDecorator = class {
   constructor(rawProvider, redisRateLimiterConnection) {
     this.rawProvider = rawProvider;
@@ -5613,17 +5946,25 @@ var ResilientAddressProviderDecorator = class {
   providerName;
   async fetchAddress(cep, deadline = Deadline.none()) {
     const cleanCep = cep.replace(/\D/g, "");
-    return await runGuardedAttempt({
+    const result = await runGuardedAttempt({
       rawProvider: this.rawProvider,
       redis: this.redisRateLimiterConnection,
       logContext: { cep: cleanCep },
       action: async (attempt) => await this.rawProvider.fetchRawAddress(cleanCep, attempt.signal),
       deadline
     });
+    if (isOk(result) && result.value && contradictsCepRange(cleanCep, result.value)) {
+      logger.warn(
+        { cep: cleanCep, provider: this.providerName, uf: result.value.uf },
+        "Endere\xE7o descartado: a UF n\xE3o corresponde \xE0 faixa de CEP dos Correios"
+      );
+      return ok(null);
+    }
+    return result;
   }
 };
 
-// src/providers/geo-provider/decorators/resilient-geocoding-provider.decorator.ts
+// src/infra/providers/geo-provider/decorators/resilient-geocoding-provider.decorator.ts
 var ResilientGeocodingProviderDecorator = class {
   constructor(rawProvider, redisRateLimiterConnection) {
     this.rawProvider = rawProvider;
@@ -5647,7 +5988,7 @@ var ResilientGeocodingProviderDecorator = class {
       deadline
     );
   }
-  // No `metricsLayer`: ResilientGeoProvider records them while walking the chain.
+  // Metrics are recorded by ResilientGeoProvider while walking the chain.
   async executeResiliently(action, logContext, deadline) {
     return await runGuardedAttempt({
       rawProvider: this.rawProvider,
@@ -5659,7 +6000,7 @@ var ResilientGeocodingProviderDecorator = class {
   }
 };
 
-// src/providers/church-routing-provider/decorators/resilient-church-routing-provider.decorator.ts
+// src/infra/providers/church-routing-provider/decorators/resilient-church-routing-provider.decorator.ts
 var ResilientChurchRoutingProviderDecorator = class {
   constructor(rawProvider, redisRateLimiterConnection) {
     this.rawProvider = rawProvider;
@@ -5669,25 +6010,20 @@ var ResilientChurchRoutingProviderDecorator = class {
   rawProvider;
   redisRateLimiterConnection;
   providerName;
-  /**
-   * Unlike the address and geocoding layers there is no chain above this one —
-   * routing has a single provider by design — so this decorator asks
-   * {@link runGuardedAttempt} to record its own provider metrics.
-   */
+  // Metrics are recorded by ResilientChurchRoutingProvider while walking the chain.
   async getDistances(params) {
     const deadline = params.deadline ?? Deadline.none();
-    const costing = params.profile ?? this.rawProvider.defaultCosting ?? "auto" /* AUTO */;
+    const costing = params.profile ?? this.rawProvider.defaultCosting ?? "pedestrian" /* PEDESTRIAN */;
     return await runGuardedAttempt({
       rawProvider: this.rawProvider,
       redis: this.redisRateLimiterConnection,
-      metricsLayer: "routing",
       action: async (attempt) => await this.rawProvider.fetchRawDistances(params.origin, params.destinations, costing, attempt.signal),
       deadline
     });
   }
 };
 
-// src/errors/app-error-registry.ts
+// src/common/errors/app-error-registry.ts
 var UNKNOWN_PROVIDER = "Unknown Provider";
 function readProvider(data) {
   return data?.provider || data?.body?.provider;
@@ -5700,15 +6036,15 @@ var AppErrorRegistry = {
   CoordinatesNotFoundError: () => new CoordinatesNotFoundError(),
   NoNearbyChurchesFoundError: () => new NoNearbyChurchesFoundError(),
   EmptyChurchListError: () => new EmptyChurchListError(),
-  CepToLatLonError: (msg) => {
+  CepTranslationToCoordinatesError: (msg) => {
     const cep = /\d+/.exec(msg)?.[0] || "";
-    return new CepToLatLonError(cep);
+    return new CepTranslationToCoordinatesError(cep);
   },
-  ServiceBusyError: (msg, data) => {
+  ProviderRateLimitError: (msg, data) => {
     const provider = readProvider(data) || msg.replace("Servi\xE7o temporariamente indispon\xEDvel: ", "");
-    return new ServiceBusyError(provider);
+    return new ProviderRateLimitError(provider);
   },
-  ServiceOverloadError: () => new ServiceOverloadError(),
+  ConcurrencyLimitError: () => new ConcurrencyLimitError(),
   TimeoutExceededError: (msg) => new TimeoutExceededError(msg),
   DeadlineExceededError: (msg) => new DeadlineExceededError(msg),
   CircuitOpenError: (_msg, data) => {
@@ -5742,7 +6078,7 @@ function deserializeAppError(type, message, data) {
   return new UnknownDeserializationError(message);
 }
 
-// src/use-cases/churches/church-lookup-cache-policy.ts
+// src/modules/churches/services/church-lookup-cache-policy.ts
 function isRetryableChurchLookupError(error) {
   return error.failureMode !== "NOT_FOUND" /* NOT_FOUND */ && error.failureMode !== "PERMANENT" /* PERMANENT */;
 }
@@ -5766,7 +6102,7 @@ function makeNearestChurchesCacheOptions(circuitBreaker3) {
   };
 }
 
-// src/use-cases/factories/make-find-nearest-churches-use-case.ts
+// src/modules/churches/factories/make-find-nearest-churches.service.ts
 var cachedUseCase = null;
 function makeResilientGeoProvider(redisRateLimitConnection) {
   const rawNominatimProvider = new NominatimGeoProvider({
@@ -5796,15 +6132,23 @@ function makeResilientAddressProvider(redisRateLimitConnection) {
   const viaCepProvider = new ResilientAddressProviderDecorator(rawViaCepProvider, redisRateLimitConnection);
   return new ResilientAddressProvider([awesomeApiProvider, brasilApiProvider, viaCepProvider]);
 }
-function makeCalculateChurchRouteDistancesUseCase(redisRateLimitConnection) {
-  const rawRoutingProvider = new StadiaChurchRoutingProvider({
-    matrixApiUrl: env.STADIA_MAPS_MATRIX_API_URL,
-    apiToken: env.STADIA_API_TOKEN,
+function makeChurchRoutingProvider(redisRateLimitConnection) {
+  const rawOpenRouteServiceProvider = new OpenRouteServiceChurchRoutingProvider({
+    matrixApiUrl: env.OPENROUTESERVICE_MATRIX_API_URL,
+    apiToken: env.OPENROUTESERVICE_API_TOKEN,
     defaultCosting: "pedestrian" /* PEDESTRIAN */,
-    timeoutMs: STADIA_CONFIG.DEFAULT_TIMEOUT_MS
+    timeoutMs: OPENROUTESERVICE_CONFIG.DEFAULT_TIMEOUT_MS
   });
-  const routingProvider = new ResilientChurchRoutingProviderDecorator(rawRoutingProvider, redisRateLimitConnection);
-  return new CalculateChurchRouteDistancesUseCase(routingProvider);
+  const rawGeoapifyProvider = new GeoapifyChurchRoutingProvider({
+    matrixApiUrl: env.GEOAPIFY_ROUTE_MATRIX_API_URL,
+    apiToken: env.GEOAPIFY_API_TOKEN,
+    defaultCosting: "pedestrian" /* PEDESTRIAN */,
+    timeoutMs: GEOAPIFY_CONFIG.DEFAULT_TIMEOUT_MS
+  });
+  return new ResilientChurchRoutingProvider([
+    new ResilientChurchRoutingProviderDecorator(rawGeoapifyProvider, redisRateLimitConnection),
+    new ResilientChurchRoutingProviderDecorator(rawOpenRouteServiceProvider, redisRateLimitConnection)
+  ]);
 }
 function cacheCircuitBreakerSettings() {
   if (!env.CIRCUIT_BREAKER_ENABLED) {
@@ -5825,13 +6169,13 @@ function makeFindNearestChurchesUseCase(redisCacheConnection = getRedisCache(), 
     makeResilientGeoProvider(redisRateLimitConnection),
     makeResilientAddressProvider(redisRateLimitConnection)
   );
-  const errorMapper = new PrismaErrorMapper(churchPrismaErrorMapping);
-  const churchesRepository = new PrismaChurchesRepository(errorMapper);
+  const churchesErrorMapper = new PrismaErrorMapper(churchesPrismaErrorMapping);
+  const churchesRepository = new PrismaChurchesRepository(churchesErrorMapper);
   const findNearbyChurchesKnnUseCase = new FindNearbyChurchesKnnUseCase(churchesRepository);
   cachedUseCase = new FindNearestChurchesUseCase(
     cepToLatLonUseCase,
     findNearbyChurchesKnnUseCase,
-    makeCalculateChurchRouteDistancesUseCase(redisRateLimitConnection),
+    new CalculateChurchRouteDistancesUseCase(makeChurchRoutingProvider(redisRateLimitConnection)),
     {
       redis: redisCacheConnection,
       options: makeNearestChurchesCacheOptions(cacheCircuitBreakerSettings()),
@@ -5841,27 +6185,7 @@ function makeFindNearestChurchesUseCase(redisCacheConnection = getRedisCache(), 
   return cachedUseCase;
 }
 
-// src/http/controllers/churches/find-nearest-churches.controller.ts
-async function findNearestChurches(request, reply) {
-  const { cep } = request.query;
-  logger.info({
-    msg: "Cep do usu\xE1rio recebido para encontrar igrejas pr\xF3ximas",
-    ip: request.ip
-  });
-  const findNearestChurchesUseCase = makeFindNearestChurchesUseCase();
-  const result = await findNearestChurchesUseCase.execute({ cep, deadline: request.deadline });
-  if (isErr(result)) {
-    return HttpErrorMapper.map(result.error, reply);
-  }
-  const response = result.value;
-  logger.info({
-    msg: "Igrejas mais pr\xF3ximas encontradas com sucesso",
-    nearestChurchesInfo: response.nearestChurchesInfo
-  });
-  return reply.code(HTTP_STATUS.OK).send(response);
-}
-
-// src/http/presenters/church-presenter.ts
+// src/modules/churches/presenters/church.presenter.ts
 var ChurchPresenter = class {
   static toHTTP(input) {
     if (Array.isArray(input)) {
@@ -5887,14 +6211,39 @@ function toHTTPChurch(input) {
   };
 }
 
-// src/use-cases/errors/no-address-error.ts
+// src/modules/churches/controllers/find-nearest-churches.controller.ts
+async function findNearestChurches(request, reply) {
+  const { cep, mode } = request.query;
+  logger.info({
+    msg: "Cep do usu\xE1rio recebido para encontrar igrejas pr\xF3ximas",
+    ip: request.ip,
+    mode
+  });
+  const findNearestChurchesUseCase = makeFindNearestChurchesUseCase();
+  const result = await findNearestChurchesUseCase.execute({ cep, profile: mode, deadline: request.deadline });
+  if (isErr(result)) {
+    return HttpErrorMapper.map(result.error, reply);
+  }
+  const response = result.value;
+  const nearestChurchesInfo = ChurchPresenter.toHTTP(response.nearestChurchesInfo);
+  logger.info({
+    msg: "Igrejas mais pr\xF3ximas encontradas com sucesso",
+    nearestChurchesInfo
+  });
+  return reply.code(HTTP_STATUS.OK).send({
+    ...response,
+    nearestChurchesInfo
+  });
+}
+
+// src/modules/churches/errors/no-address-error.ts
 var NoAddressError = class extends DomainError {
   constructor() {
     super(CHURCH_ERRORS.NO_ADDRESS_PROVIDED, "BAD_REQUEST" /* BAD_REQUEST */);
   }
 };
 
-// src/use-cases/churches/create-church-use-case.ts
+// src/modules/churches/services/create-church.service.ts
 var CreateChurchUseCase = class {
   constructor(churchesRepository) {
     this.churchesRepository = churchesRepository;
@@ -5945,14 +6294,14 @@ var CreateChurchUseCase = class {
   }
 };
 
-// src/use-cases/factories/make-create-church-use-case.ts
+// src/modules/churches/factories/make-create-church.service.ts
 function makeCreateChurchUseCase() {
-  const errorMapper = new PrismaErrorMapper(churchPrismaErrorMapping);
-  const churchesRepository = new PrismaChurchesRepository(errorMapper);
+  const churchesErrorMapper = new PrismaErrorMapper(churchesPrismaErrorMapping);
+  const churchesRepository = new PrismaChurchesRepository(churchesErrorMapper);
   return new CreateChurchUseCase(churchesRepository);
 }
 
-// src/http/controllers/churches/create-church.controller.ts
+// src/modules/churches/controllers/create-church.controller.ts
 async function createChurch(request, reply) {
   const { name, address, lat, lon } = request.body;
   logger.info({
@@ -5976,10 +6325,10 @@ async function createChurch(request, reply) {
   return reply.code(HTTP_STATUS.CREATED).send({ church: sanitizedChurch });
 }
 
-// src/http/controllers/churches/churches.routes.ts
+// src/modules/churches/churches.module.ts
 var import_client7 = require("@prisma/client");
 
-// src/use-cases/churches/delete-church-use-case.ts
+// src/modules/churches/services/delete-church.service.ts
 var DeleteChurchUseCase = class {
   constructor(churchesRepository) {
     this.churchesRepository = churchesRepository;
@@ -5994,14 +6343,14 @@ var DeleteChurchUseCase = class {
   }
 };
 
-// src/use-cases/factories/make-delete-church-use-case.ts
+// src/modules/churches/factories/make-delete-church.service.ts
 function makeDeleteChurchUseCase() {
-  const errorMapper = new PrismaErrorMapper(churchPrismaErrorMapping);
-  const churchesRepository = new PrismaChurchesRepository(errorMapper);
+  const churchesErrorMapper = new PrismaErrorMapper(churchesPrismaErrorMapping);
+  const churchesRepository = new PrismaChurchesRepository(churchesErrorMapper);
   return new DeleteChurchUseCase(churchesRepository);
 }
 
-// src/http/controllers/churches/delete-church.controller.ts
+// src/modules/churches/controllers/delete-church.controller.ts
 async function deleteChurch(request, reply) {
   const { publicId } = request.body;
   logger.info({
@@ -6022,7 +6371,7 @@ async function deleteChurch(request, reply) {
   return reply.code(HTTP_STATUS.OK).send({ church: sanitizedChurch });
 }
 
-// src/use-cases/churches/find-church-publicId-by-name-use-case.ts
+// src/modules/churches/services/find-church-publicId-by-name.service.ts
 var FindChurchPublicIdByNameUseCase = class {
   constructor(churchesRepository) {
     this.churchesRepository = churchesRepository;
@@ -6044,14 +6393,14 @@ var FindChurchPublicIdByNameUseCase = class {
   }
 };
 
-// src/use-cases/factories/make-find-church-publicId-by-name-use-case.ts
+// src/modules/churches/factories/make-find-church-publicId-by-name.service.ts
 function makeFindChurchPublicIdByNameUseCase() {
-  const errorMapper = new PrismaErrorMapper(churchPrismaErrorMapping);
-  const churchesRepository = new PrismaChurchesRepository(errorMapper);
+  const churchesErrorMapper = new PrismaErrorMapper(churchesPrismaErrorMapping);
+  const churchesRepository = new PrismaChurchesRepository(churchesErrorMapper);
   return new FindChurchPublicIdByNameUseCase(churchesRepository);
 }
 
-// src/http/controllers/churches/find-church-publicId-by-name.controller.ts
+// src/modules/churches/controllers/find-church-publicId-by-name.controller.ts
 async function findChurchPublicIdByName(request, reply) {
   const { name } = request.body;
   const findChurchPublicIdByNameUseCase = makeFindChurchPublicIdByNameUseCase();
@@ -6062,12 +6411,12 @@ async function findChurchPublicIdByName(request, reply) {
   return reply.code(HTTP_STATUS.OK).send({ publicId: result.value.publicId });
 }
 
-// src/http/policies/deadline.ts
+// src/common/plugins/policies/deadline.ts
 var HTTP_DEADLINE_POLICIES = {
   churches: {
     /**
      * The cold happy path is two sequential external calls (an address provider
-     * at ~2s, then the Stadia matrix at ~3s) plus a PostGIS KNN, so 8s clears it
+     * at ~2s, then the routing matrix at ~3s) plus a PostGIS KNN, so 8s clears it
      * with margin. It replaces an effective ceiling of ~17s — the old 15s cache
      * budget plus an unbounded Redis read and write at either end — which is far
      * past any sane client timeout for a synchronous GET.
@@ -6079,42 +6428,59 @@ var HTTP_DEADLINE_POLICIES = {
   }
 };
 
-// src/http/schemas/utils/cep.ts
-var import_zod15 = require("zod");
-var cepSchema = import_zod15.z.string().regex(/^\d{5}-?\d{3}$/, {
-  message: VALIDATION_CONSTANTS.CEP.INVALID_FORMAT
-});
-
-// src/http/schemas/churches/create-church-schema.ts
-var import_zod16 = __toESM(require("zod"));
-var createChurchBodySchema = import_zod16.default.object({
-  name: import_zod16.default.string().min(VALIDATION_LIMITS.CHURCH_NAME_MIN, `O nome deve ter no m\xEDnimo ${VALIDATION_LIMITS.CHURCH_NAME_MIN} caracteres`).transform((val) => val.toLowerCase()),
-  address: import_zod16.default.string().min(
+// src/modules/churches/dto/create-church.dto.ts
+var import_zod17 = __toESM(require("zod"));
+var coordinate = import_zod17.default.union([
+  import_zod17.default.number(),
+  import_zod17.default.string().trim().min(1).refine((text) => Number.isFinite(Number(text)))
+]).pipe(import_zod17.default.coerce.number());
+var createChurchBodySchema = import_zod17.default.object({
+  name: import_zod17.default.string().min(VALIDATION_LIMITS.CHURCH_NAME_MIN, `O nome deve ter no m\xEDnimo ${VALIDATION_LIMITS.CHURCH_NAME_MIN} caracteres`).transform((val) => val.toLowerCase()),
+  address: import_zod17.default.string().min(
     VALIDATION_LIMITS.CHURCH_ADDRESS_MIN,
     `O endere\xE7o deve ter no m\xEDnimo ${VALIDATION_LIMITS.CHURCH_ADDRESS_MIN} caracteres`
   ).transform((val) => val.toLowerCase()),
-  lat: import_zod16.default.coerce.number().min(MIN_LATITUDE, `Latitude deve ser >= ${MIN_LATITUDE}`).max(MAX_LATITUDE, `Latitude deve ser <= ${MAX_LATITUDE}`),
-  lon: import_zod16.default.coerce.number().min(MIN_LONGITUDE, `Longitude deve ser >= ${MIN_LONGITUDE}`).max(MAX_LONGITUDE, `Longitude deve ser <= ${MAX_LONGITUDE}`)
+  lat: coordinate.pipe(
+    import_zod17.default.number().min(MIN_LATITUDE, `Latitude deve ser >= ${MIN_LATITUDE}`).max(MAX_LATITUDE, `Latitude deve ser <= ${MAX_LATITUDE}`)
+  ),
+  lon: coordinate.pipe(
+    import_zod17.default.number().min(MIN_LONGITUDE, `Longitude deve ser >= ${MIN_LONGITUDE}`).max(MAX_LONGITUDE, `Longitude deve ser <= ${MAX_LONGITUDE}`)
+  )
 });
 
-// src/http/schemas/churches/delete-church-schema.ts
-var import_zod17 = __toESM(require("zod"));
-var publicIdDeleteChurchSchema = import_zod17.default.uuid();
-var deleteChurchBodySchema = import_zod17.default.object({
+// src/modules/churches/dto/delete-church.dto.ts
+var import_zod18 = __toESM(require("zod"));
+var publicIdDeleteChurchSchema = import_zod18.default.uuid();
+var deleteChurchBodySchema = import_zod18.default.object({
   publicId: publicIdDeleteChurchSchema
 });
 
-// src/http/schemas/churches/find-church-by-name-schema.ts
-var import_zod18 = __toESM(require("zod"));
-var findChurchByNameSchema = import_zod18.default.object({
-  name: import_zod18.default.string().min(
+// src/modules/churches/dto/find-church-by-name.dto.ts
+var import_zod19 = __toESM(require("zod"));
+var findChurchByNameSchema = import_zod19.default.object({
+  name: import_zod19.default.string().min(
     VALIDATION_LIMITS.CHURCH_NAME_MIN,
     `O nome deve ter no m\xEDnimo ${VALIDATION_LIMITS.CHURCH_NAME_MIN} caracteres`
   )
 });
 
-// src/http/controllers/churches/churches.routes.ts
-var import_zod19 = __toESM(require("zod"));
+// src/modules/churches/dto/find-nearest-churches.dto.ts
+var import_zod21 = __toESM(require("zod"));
+
+// src/common/dto/utils/cep.dto.ts
+var import_zod20 = require("zod");
+var cepSchema = import_zod20.z.string().regex(/^\d{5}-?\d{3}$/, {
+  message: VALIDATION_CONSTANTS.CEP.INVALID_FORMAT
+});
+
+// src/modules/churches/dto/find-nearest-churches.dto.ts
+var routingModeSchema = import_zod21.default.enum(RoutingProfile).default("pedestrian" /* PEDESTRIAN */);
+var findNearestChurchesQuerySchema = import_zod21.default.object({
+  cep: cepSchema,
+  mode: routingModeSchema
+});
+
+// src/modules/churches/churches.module.ts
 async function churchesRoutes(appInst) {
   const app2 = appInst.withTypeProvider();
   app2.get(
@@ -6127,7 +6493,7 @@ async function churchesRoutes(appInst) {
       schema: {
         tags: ["Churches"],
         summary: "Encontra as igrejas mais pr\xF3ximas de um CEP",
-        querystring: import_zod19.default.object({ cep: cepSchema })
+        querystring: findNearestChurchesQuerySchema
       }
     },
     findNearestChurches
@@ -6137,6 +6503,7 @@ async function churchesRoutes(appInst) {
     {
       onRequest: [verifyJwt],
       schema: {
+        security: BEARER_AUTH,
         tags: ["Churches"],
         summary: "Encontra o ID p\xFAblico de uma igreja pelo nome",
         body: findChurchByNameSchema
@@ -6149,6 +6516,7 @@ async function churchesRoutes(appInst) {
     {
       onRequest: [verifyJwt, verifyUserRole([import_client7.UserRole.ADMIN])],
       schema: {
+        security: BEARER_AUTH,
         tags: ["Churches"],
         summary: "Cria uma nova igreja",
         body: createChurchBodySchema
@@ -6161,6 +6529,7 @@ async function churchesRoutes(appInst) {
     {
       onRequest: [verifyJwt, verifyUserRole([import_client7.UserRole.ADMIN])],
       schema: {
+        security: BEARER_AUTH,
         tags: ["Churches"],
         summary: "Deleta uma igreja pelo ID p\xFAblico",
         body: deleteChurchBodySchema
@@ -6170,14 +6539,14 @@ async function churchesRoutes(appInst) {
   );
 }
 
-// src/http/controllers/analytics/analytics.routes.ts
+// src/modules/analytics/analytics.module.ts
 var import_client8 = require("@prisma/client");
 
-// src/http/plugins/analytics-identity.plugin.ts
+// src/modules/analytics/plugins/analytics-identity.plugin.ts
 var import_fastify_plugin = __toESM(require("fastify-plugin"));
 var import_cookie = require("@fastify/cookie");
 
-// src/http/cookies/options.ts
+// src/common/plugins/cookies/options.ts
 function isPlainHttpEnv(nodeEnv) {
   return nodeEnv === "development" || nodeEnv === "test";
 }
@@ -6208,7 +6577,7 @@ var consentCookieOptions = {
   signed: false
 };
 
-// src/lib/metrics/analytics-metrics.ts
+// src/infra/metrics/analytics-metrics.ts
 var import_prom_client6 = require("prom-client");
 var registry6 = getRegistry();
 var collectMetricsAnalyticsRetentionDeleted = registry6 ? new import_prom_client6.Counter({
@@ -6229,7 +6598,7 @@ var collectMetricsAnalyticsCookieSupersededSecret = registry6 ? new import_prom_
   registers: [registry6]
 }) : null;
 
-// src/http/plugins/analytics-identity.plugin.ts
+// src/modules/analytics/plugins/analytics-identity.plugin.ts
 function readSigned(request, name) {
   const raw = request.cookies[name];
   if (!raw) {
@@ -6254,10 +6623,10 @@ var analyticsIdentityPlugin = async (app2) => {
 };
 var analyticsIdentity = (0, import_fastify_plugin.default)(analyticsIdentityPlugin, { name: "analytics-identity" });
 
-// src/http/middlewares/verify-analytics-proxy.middleware.ts
+// src/common/guards/verify-analytics-proxy.guard.ts
 var import_node_crypto4 = require("crypto");
 
-// src/messages/errors/analytics.ts
+// src/common/messages/errors/analytics.ts
 var ANALYTICS_ERRORS = {
   PROXY_REQUIRED: {
     code: "ANALYTICS_PROXY_REQUIRED",
@@ -6269,7 +6638,7 @@ var ANALYTICS_ERRORS = {
   }
 };
 
-// src/http/middlewares/verify-analytics-proxy.middleware.ts
+// src/common/guards/verify-analytics-proxy.guard.ts
 var ANALYTICS_PROXY_HEADER = "x-analytics-proxy";
 function secretsMatch(presented, expected) {
   const presentedDigest = (0, import_node_crypto4.createHash)("sha256").update(presented).digest();
@@ -6277,13 +6646,16 @@ function secretsMatch(presented, expected) {
   return (0, import_node_crypto4.timingSafeEqual)(presentedDigest, expectedDigest);
 }
 async function verifyAnalyticsProxy(request, reply) {
-  const presented = request.headers[ANALYTICS_PROXY_HEADER];
-  if (typeof presented !== "string" || !secretsMatch(presented, env.ANALYTICS_PROXY_SECRET)) {
+  if (!isFromAnalyticsProxy(request)) {
     return reply.code(HTTP_STATUS.UNAUTHORIZED).send({ message: ANALYTICS_ERRORS.PROXY_REQUIRED.message });
   }
 }
+function isFromAnalyticsProxy(request) {
+  const presented = request.headers[ANALYTICS_PROXY_HEADER];
+  return typeof presented === "string" && secretsMatch(presented, env.ANALYTICS_PROXY_SECRET);
+}
 
-// src/core/projections/analytics-session-attributes.ts
+// src/modules/analytics/presenters/projections/analytics-session-attributes.ts
 var OPTIONAL_SESSION_FIELDS = [
   "userId",
   "ipAddress",
@@ -6317,7 +6689,7 @@ function toEventAttributes(data) {
   };
 }
 
-// src/repositories/prisma/prisma-analytics-repository.ts
+// src/modules/analytics/repositories/prisma-analytics.repository.ts
 var PrismaAnalyticsRepository = class {
   async upsertVisitor(data) {
     try {
@@ -6515,7 +6887,7 @@ function sessionsToClaim(data) {
   return data.sessionId === null ? { sessionId: "" } : { sessionId: data.sessionId };
 }
 
-// src/use-cases/analytics/erase-analytics-data.ts
+// src/modules/analytics/services/erase-analytics-data.service.ts
 var EraseAnalyticsDataUseCase = class {
   constructor(analyticsRepository) {
     this.analyticsRepository = analyticsRepository;
@@ -6533,13 +6905,23 @@ var EraseAnalyticsDataUseCase = class {
   }
 };
 
-// src/use-cases/factories/make-erase-analytics-data-use-case.ts
+// src/modules/analytics/factories/make-erase-analytics-data.service.ts
 function makeEraseAnalyticsDataUseCase() {
   return new EraseAnalyticsDataUseCase(new PrismaAnalyticsRepository());
 }
 
-// src/lib/analytics/truncate-ip.ts
-var import_node_net = __toESM(require("net"));
+// src/common/guards/analytics-proxy-client.ts
+var import_node_net = require("net");
+function clientAddress(request) {
+  if (!isFromAnalyticsProxy(request)) return request.ip;
+  const forwarded = request.headers["x-forwarded-for"];
+  if (typeof forwarded !== "string") return request.ip;
+  const visitor = forwarded.split(",")[0].trim();
+  return (0, import_node_net.isIP)(visitor) ? visitor : request.ip;
+}
+
+// src/modules/analytics/helpers/truncate-ip.ts
+var import_node_net2 = __toESM(require("net"));
 var import_ipaddr = __toESM(require("ipaddr.js"));
 var IPV4_PREFIX_BITS = 24;
 var IPV6_PREFIX_BITS = 48;
@@ -6563,10 +6945,10 @@ function hasNonStandardDottedQuad(ip) {
   if (!dotted.includes(".")) {
     return false;
   }
-  return !import_node_net.default.isIPv4(dotted);
+  return !import_node_net2.default.isIPv4(dotted);
 }
 
-// src/lib/analytics/user-agent-parser.ts
+// src/modules/analytics/helpers/user-agent-parser.ts
 var BROWSER_PATTERNS = [
   [/edg(?:e|a|ios)?\//i, "Edge"],
   [/(?:opr|opera)\//i, "Opera"],
@@ -6611,7 +6993,7 @@ function parseUserAgent(userAgent) {
   };
 }
 
-// src/http/controllers/analytics/session-context.ts
+// src/modules/analytics/controllers/session-context.ts
 var UTM_PARAMS = {
   utmSource: "utm_source",
   utmMedium: "utm_medium",
@@ -6626,13 +7008,9 @@ function utmParams(query) {
 }
 function sessionContext(request) {
   return {
-    // `request.ip`, not a hand-parsed X-Forwarded-For. Fastify computes it with
-    // @fastify/proxy-addr under the `trustProxy` setting in app.ts, so the trust
-    // policy lives in one place: narrowing `trustProxy` to a known proxy subnet
-    // later is a config change, and this keeps honouring it for free. The helper
-    // this replaces read the left-most header entry unconditionally, which
-    // bypassed that policy entirely.
-    ipAddress: truncateIp(request.ip),
+    // The visitor behind the authenticated analytics proxy, else `request.ip`
+    // under the TRUST_PROXY policy — never a header the client chose itself.
+    ipAddress: truncateIp(clientAddress(request)),
     ...parseUserAgent(request.headers["user-agent"]),
     language: preferredLanguage(request),
     ...utmParams(request.query)
@@ -6651,7 +7029,7 @@ function analyticsResponseHeaders(reply) {
   reply.header("X-Content-Type-Options", "nosniff");
 }
 
-// src/http/controllers/analytics/erase-my-data.controller.ts
+// src/modules/analytics/controllers/erase-my-data.controller.ts
 async function eraseMyData(_request, reply) {
   analyticsResponseHeaders(reply);
   const userId = getUserId();
@@ -6668,7 +7046,7 @@ async function eraseMyData(_request, reply) {
   return reply.code(HTTP_STATUS.NO_CONTENT).send();
 }
 
-// src/http/presenters/analytics-presenter.ts
+// src/modules/analytics/presenters/analytics.presenter.ts
 var AnalyticsPresenter = class {
   static visitorToHTTP(visitor) {
     return {
@@ -6719,14 +7097,14 @@ var AnalyticsPresenter = class {
   }
 };
 
-// src/use-cases/errors/visitor-not-found-error.ts
+// src/modules/analytics/errors/visitor-not-found-error.ts
 var VisitorNotFoundError = class extends DomainError {
   constructor() {
     super(ANALYTICS_ERRORS.VISITOR_NOT_FOUND, "NOT_FOUND" /* NOT_FOUND */);
   }
 };
 
-// src/use-cases/analytics/get-visitor-analytics.ts
+// src/modules/analytics/services/get-visitor-analytics.service.ts
 var GetVisitorAnalyticsUseCase = class {
   constructor(analyticsRepository) {
     this.analyticsRepository = analyticsRepository;
@@ -6759,12 +7137,12 @@ var GetVisitorAnalyticsUseCase = class {
   }
 };
 
-// src/use-cases/factories/make-get-visitor-analytics-use-case.ts
+// src/modules/analytics/factories/make-get-visitor-analytics.service.ts
 function makeGetVisitorAnalyticsUseCase() {
   return new GetVisitorAnalyticsUseCase(new PrismaAnalyticsRepository());
 }
 
-// src/http/controllers/analytics/get-visitor-analytics.controller.ts
+// src/modules/analytics/controllers/get-visitor-analytics.controller.ts
 async function getVisitorAnalytics(request, reply) {
   const { visitorId } = request.params;
   const { limit, cursor } = request.query;
@@ -6788,7 +7166,7 @@ async function getVisitorAnalytics(request, reply) {
   });
 }
 
-// src/http/cookies/consent.ts
+// src/common/plugins/cookies/consent.ts
 var CONSENT_VERSION = "v1";
 var NO_CONSENT = { analytics: false, marketing: false };
 function parseConsent(raw) {
@@ -6814,7 +7192,7 @@ function hasAnalyticsConsent(request) {
   return consentOf(request).analytics;
 }
 
-// src/use-cases/analytics/identify-visitor.ts
+// src/modules/analytics/services/identify-visitor.service.ts
 var IdentifyVisitorUseCase = class {
   constructor(analyticsRepository) {
     this.analyticsRepository = analyticsRepository;
@@ -6841,12 +7219,12 @@ var IdentifyVisitorUseCase = class {
   }
 };
 
-// src/use-cases/factories/make-identify-visitor-use-case.ts
+// src/modules/analytics/factories/make-identify-visitor.service.ts
 function makeIdentifyVisitorUseCase() {
   return new IdentifyVisitorUseCase(new PrismaAnalyticsRepository());
 }
 
-// src/http/controllers/analytics/identify-visitor.controller.ts
+// src/modules/analytics/controllers/identify-visitor.controller.ts
 async function identifyVisitor(request, reply) {
   analyticsResponseHeaders(reply);
   const userId = getUserId();
@@ -6868,7 +7246,7 @@ async function identifyVisitor(request, reply) {
   return reply.code(HTTP_STATUS.NO_CONTENT).send();
 }
 
-// src/http/controllers/analytics/list-visitors-by-user.controller.ts
+// src/modules/analytics/controllers/list-visitors-by-user.controller.ts
 async function listVisitorsByUser(request, reply) {
   const { userId, limit } = request.query;
   const result = await makeGetVisitorAnalyticsUseCase().byUser(userId, limit);
@@ -6880,7 +7258,7 @@ async function listVisitorsByUser(request, reply) {
   });
 }
 
-// src/http/controllers/analytics/revoke-consent.controller.ts
+// src/modules/analytics/controllers/revoke-consent.controller.ts
 async function revokeConsent(request, reply) {
   analyticsResponseHeaders(reply);
   reply.clearCookie(VISITOR_COOKIE, trackingCookieOptions);
@@ -6896,11 +7274,11 @@ async function revokeConsent(request, reply) {
   return reply.code(HTTP_STATUS.NO_CONTENT).send();
 }
 
-// src/http/controllers/analytics/start-session.controller.ts
+// src/modules/analytics/controllers/start-session.controller.ts
 var import_node_crypto5 = require("crypto");
-var import_zod20 = require("zod");
+var import_zod22 = require("zod");
 
-// src/use-cases/analytics/start-analytics-session.ts
+// src/modules/analytics/services/start-analytics-session.service.ts
 function toVisitorInput(request) {
   return {
     visitorId: request.visitorId,
@@ -6953,26 +7331,26 @@ var StartAnalyticsSessionUseCase = class {
   }
 };
 
-// src/use-cases/factories/make-start-analytics-session-use-case.ts
+// src/modules/analytics/factories/make-start-analytics-session.service.ts
 function makeStartAnalyticsSessionUseCase() {
   return new StartAnalyticsSessionUseCase(new PrismaAnalyticsRepository());
 }
 
-// src/http/controllers/analytics/start-session.controller.ts
-var startSessionSchema = import_zod20.z.object({
+// src/modules/analytics/controllers/start-session.controller.ts
+var startSessionSchema = import_zod22.z.object({
   /**
    * Forces a new session id even when the current one is still valid.
    *
    * The logout hook: without it, the next person to use this browser would keep
    * browsing inside the previous user's session.
    */
-  rotate: import_zod20.z.boolean().default(false),
+  rotate: import_zod22.z.boolean().default(false),
   // `.nullable().default(null)` rather than `.optional()` so the schema, not the
   // controller, is where "absent means null" is decided. The `?? null` chain it
   // replaces put four branches in a function whose only real decisions are
   // "consented?" and "did the write fail?".
-  landingPath: import_zod20.z.string().min(1).max(VALIDATION_LIMITS.ANALYTICS_PATH_MAX).nullable().default(null),
-  referrer: import_zod20.z.string().max(VALIDATION_LIMITS.ANALYTICS_REFERRER_MAX).nullable().default(null)
+  landingPath: import_zod22.z.string().min(1).max(VALIDATION_LIMITS.ANALYTICS_PATH_MAX).nullable().default(null),
+  referrer: import_zod22.z.string().max(VALIDATION_LIMITS.ANALYTICS_REFERRER_MAX).nullable().default(null)
 });
 function resolveIdentity(request, rotate) {
   const reusableSession = rotate ? null : request.sessionId;
@@ -7008,7 +7386,7 @@ async function startSession(request, reply) {
   return reply.code(HTTP_STATUS.NO_CONTENT).send();
 }
 
-// src/use-cases/analytics/track-analytics.ts
+// src/modules/analytics/services/track-analytics.service.ts
 function toVisitorInput2(request) {
   return {
     visitorId: request.visitorId,
@@ -7072,13 +7450,13 @@ var TrackAnalyticsUseCase = class {
   }
 };
 
-// src/use-cases/factories/make-track-analytics-use-case.ts
+// src/modules/analytics/factories/make-track-analytics.service.ts
 function makeTrackAnalyticsUseCase() {
   const analyticsRepository = new PrismaAnalyticsRepository();
   return new TrackAnalyticsUseCase(analyticsRepository);
 }
 
-// src/http/controllers/analytics/track-event.controller.ts
+// src/modules/analytics/controllers/track-event.controller.ts
 function ingestibleIdentity(request) {
   const { visitorId, sessionId } = request;
   if (visitorId === null || sessionId === null || !hasAnalyticsConsent(request)) {
@@ -7111,8 +7489,8 @@ async function trackEvent(request, reply) {
   return reply.code(HTTP_STATUS.NO_CONTENT).send();
 }
 
-// src/http/schemas/analytics/track-event-schema.ts
-var import_zod21 = require("zod");
+// src/modules/analytics/dto/track-event.dto.ts
+var import_zod23 = require("zod");
 var EVENT_TYPES = [
   "page_view",
   "page_exit",
@@ -7123,47 +7501,47 @@ var EVENT_TYPES = [
   "search",
   "outbound_click"
 ];
-var payloadSchema = import_zod21.z.record(
-  import_zod21.z.string().max(VALIDATION_LIMITS.ANALYTICS_PAYLOAD_VALUE_MAX),
-  import_zod21.z.union([import_zod21.z.string().max(VALIDATION_LIMITS.ANALYTICS_PAYLOAD_VALUE_MAX), import_zod21.z.number(), import_zod21.z.boolean(), import_zod21.z.null()])
+var payloadSchema = import_zod23.z.record(
+  import_zod23.z.string().max(VALIDATION_LIMITS.ANALYTICS_PAYLOAD_VALUE_MAX),
+  import_zod23.z.union([import_zod23.z.string().max(VALIDATION_LIMITS.ANALYTICS_PAYLOAD_VALUE_MAX), import_zod23.z.number(), import_zod23.z.boolean(), import_zod23.z.null()])
 ).refine(
   (payload) => Object.keys(payload).length <= VALIDATION_LIMITS.ANALYTICS_PAYLOAD_KEYS_MAX,
   `payload: m\xE1ximo de ${VALIDATION_LIMITS.ANALYTICS_PAYLOAD_KEYS_MAX} chaves`
 );
-var trackEventSchema = import_zod21.z.object({
-  eventType: import_zod21.z.enum(EVENT_TYPES),
-  path: import_zod21.z.string().min(1).max(VALIDATION_LIMITS.ANALYTICS_PATH_MAX),
-  title: import_zod21.z.string().max(VALIDATION_LIMITS.ANALYTICS_TITLE_MAX).optional(),
+var trackEventSchema = import_zod23.z.object({
+  eventType: import_zod23.z.enum(EVENT_TYPES),
+  path: import_zod23.z.string().min(1).max(VALIDATION_LIMITS.ANALYTICS_PATH_MAX),
+  title: import_zod23.z.string().max(VALIDATION_LIMITS.ANALYTICS_TITLE_MAX).optional(),
   /**
    * Any string, not `z.url()`: this carries the INTERNAL referrer — the path of
    * the previous page — as often as an absolute URL, and `z.url()` would reject
    * `/post/anterior` and silently drop the navigation graph.
    */
-  referrer: import_zod21.z.string().max(VALIDATION_LIMITS.ANALYTICS_REFERRER_MAX).optional(),
-  durationMs: import_zod21.z.number().int().min(0).max(VALIDATION_LIMITS.ANALYTICS_DURATION_MS_MAX).optional(),
-  scrollDepth: import_zod21.z.number().int().min(0).max(VALIDATION_LIMITS.ANALYTICS_SCROLL_DEPTH_MAX).optional(),
+  referrer: import_zod23.z.string().max(VALIDATION_LIMITS.ANALYTICS_REFERRER_MAX).optional(),
+  durationMs: import_zod23.z.number().int().min(0).max(VALIDATION_LIMITS.ANALYTICS_DURATION_MS_MAX).optional(),
+  scrollDepth: import_zod23.z.number().int().min(0).max(VALIDATION_LIMITS.ANALYTICS_SCROLL_DEPTH_MAX).optional(),
   payload: payloadSchema.optional()
 });
-var trackEventsBatchSchema = import_zod21.z.object({
-  events: import_zod21.z.array(trackEventSchema).min(1).max(VALIDATION_LIMITS.ANALYTICS_EVENTS_PER_BATCH_MAX)
+var trackEventsBatchSchema = import_zod23.z.object({
+  events: import_zod23.z.array(trackEventSchema).min(1).max(VALIDATION_LIMITS.ANALYTICS_EVENTS_PER_BATCH_MAX)
 });
 
-// src/http/schemas/analytics/visitor-analytics-schema.ts
-var import_zod22 = require("zod");
-var visitorAnalyticsParamsSchema = import_zod22.z.object({
-  visitorId: import_zod22.z.string().min(1).max(VALIDATION_LIMITS.ANALYTICS_VISITOR_ID_MAX)
+// src/modules/analytics/dto/visitor-analytics.dto.ts
+var import_zod24 = require("zod");
+var visitorAnalyticsParamsSchema = import_zod24.z.object({
+  visitorId: import_zod24.z.string().min(1).max(VALIDATION_LIMITS.ANALYTICS_VISITOR_ID_MAX)
 });
-var visitorAnalyticsQuerySchema = import_zod22.z.object({
-  limit: import_zod22.z.coerce.number().int().min(1).max(VALIDATION_LIMITS.ANALYTICS_READ_PAGE_MAX).default(VALIDATION_LIMITS.ANALYTICS_READ_PAGE_DEFAULT),
+var visitorAnalyticsQuerySchema = import_zod24.z.object({
+  limit: import_zod24.z.coerce.number().int().min(1).max(VALIDATION_LIMITS.ANALYTICS_READ_PAGE_MAX).default(VALIDATION_LIMITS.ANALYTICS_READ_PAGE_DEFAULT),
   /** `occurredAt` of the previous page's last row. */
-  cursor: import_zod22.z.coerce.date().nullable().default(null)
+  cursor: import_zod24.z.coerce.date().nullable().default(null)
 });
-var visitorsByUserQuerySchema = import_zod22.z.object({
-  userId: import_zod22.z.uuid(),
-  limit: import_zod22.z.coerce.number().int().min(1).max(VALIDATION_LIMITS.ANALYTICS_READ_PAGE_MAX).default(VALIDATION_LIMITS.ANALYTICS_READ_PAGE_DEFAULT)
+var visitorsByUserQuerySchema = import_zod24.z.object({
+  userId: import_zod24.z.uuid(),
+  limit: import_zod24.z.coerce.number().int().min(1).max(VALIDATION_LIMITS.ANALYTICS_READ_PAGE_MAX).default(VALIDATION_LIMITS.ANALYTICS_READ_PAGE_DEFAULT)
 });
 
-// src/http/controllers/analytics/analytics.routes.ts
+// src/modules/analytics/analytics.module.ts
 var EVENTS_BODY_LIMIT = 16 * 1024;
 async function analyticsRoutes(appInst) {
   const app2 = appInst.withTypeProvider();
@@ -7196,7 +7574,11 @@ async function ingestionRoutes(appInst) {
     {
       onRequest: [verifyJwt],
       config: { rateLimit: HTTP_RATE_LIMIT_POLICIES.analytics.identify },
-      schema: { tags: ["Analytics"], summary: "Identify visitor" }
+      schema: {
+        security: BEARER_AUTH,
+        tags: ["Analytics"],
+        summary: "Identify visitor"
+      }
     },
     identifyVisitor
   );
@@ -7213,7 +7595,11 @@ async function ingestionRoutes(appInst) {
     {
       onRequest: [verifyJwt],
       config: { rateLimit: HTTP_RATE_LIMIT_POLICIES.analytics.identify },
-      schema: { tags: ["Analytics"], summary: "Erase my data" }
+      schema: {
+        security: BEARER_AUTH,
+        tags: ["Analytics"],
+        summary: "Erase my data"
+      }
     },
     eraseMyData
   );
@@ -7226,7 +7612,12 @@ async function adminReadRoutes(appInst) {
     {
       onRequest: adminOnly,
       config: { rateLimit: HTTP_RATE_LIMIT_POLICIES.analytics.read },
-      schema: { tags: ["Analytics"], summary: "List visitors by user", querystring: visitorsByUserQuerySchema }
+      schema: {
+        security: BEARER_AUTH,
+        tags: ["Analytics"],
+        summary: "List visitors by user",
+        querystring: visitorsByUserQuerySchema
+      }
     },
     listVisitorsByUser
   );
@@ -7236,6 +7627,7 @@ async function adminReadRoutes(appInst) {
       onRequest: adminOnly,
       config: { rateLimit: HTTP_RATE_LIMIT_POLICIES.analytics.read },
       schema: {
+        security: BEARER_AUTH,
         tags: ["Analytics"],
         summary: "Get visitor analytics",
         params: visitorAnalyticsParamsSchema,
@@ -7246,25 +7638,26 @@ async function adminReadRoutes(appInst) {
   );
 }
 
-// src/http/routes.ts
+// src/app.module.ts
 var import_fastify_type_provider_zod = require("fastify-type-provider-zod");
-async function appRoutes(app2) {
+async function appModule(app2) {
   app2.setValidatorCompiler(import_fastify_type_provider_zod.validatorCompiler);
   app2.setSerializerCompiler(import_fastify_type_provider_zod.serializerCompiler);
-  app2.register(usersRoutes, { prefix: "/users" });
-  app2.register(formsRoutes, { prefix: "/forms" });
-  app2.register(churchesRoutes, { prefix: "/churches" });
-  app2.register(analyticsRoutes, { prefix: "/analytics" });
+  await app2.register(authRoutes, { prefix: "/auth" });
+  await app2.register(usersRoutes, { prefix: "/users" });
+  await app2.register(formsRoutes, { prefix: "/forms" });
+  await app2.register(churchesRoutes, { prefix: "/churches" });
+  await app2.register(analyticsRoutes, { prefix: "/analytics" });
 }
 
 // src/app.ts
 var import_uuid = require("uuid");
-var import_zod24 = __toESM(require("zod"));
+var import_zod26 = __toESM(require("zod"));
 var import_jwt = __toESM(require("@fastify/jwt"));
 var import_cors = __toESM(require("@fastify/cors"));
 var import_cookie2 = __toESM(require("@fastify/cookie"));
 
-// src/http/plugins/async-context.plugin.ts
+// src/common/plugins/async-context.plugin.ts
 var import_fastify_plugin2 = __toESM(require("fastify-plugin"));
 var asyncContextPlugin = async (app2) => {
   app2.addHook("onRequest", (request, _reply, done) => {
@@ -7287,10 +7680,10 @@ var asyncContext = (0, import_fastify_plugin2.default)(asyncContextPlugin, {
   name: "async-context"
 });
 
-// src/http/plugins/rate-limit.plugin.ts
-var import_rate_limit5 = __toESM(require("@fastify/rate-limit"));
+// src/common/plugins/rate-limit.plugin.ts
+var import_rate_limit6 = __toESM(require("@fastify/rate-limit"));
 
-// src/lib/infra/rate-limiter/rate-limit-health-probe.ts
+// src/infra/rate-limiter/rate-limit-health-probe.ts
 var SUBSYSTEM = { subsystem: "http-rate-limit" };
 function createProbeReporter() {
   return new OutageReporter({
@@ -7351,7 +7744,7 @@ function rateLimitHealthProbeFor(redis) {
   return new RateLimitHealthProbe({ redis });
 }
 
-// src/http/plugins/rate-limit.plugin.ts
+// src/common/plugins/rate-limit.plugin.ts
 var import_fastify_plugin3 = __toESM(require("fastify-plugin"));
 var httpRateLimitPlugin = async (app2) => {
   app2.addHook("onRoute", (routeOptions) => {
@@ -7364,12 +7757,12 @@ var httpRateLimitPlugin = async (app2) => {
     } catch {
     }
   });
-  await app2.register(import_rate_limit5.default, {
+  await app2.register(import_rate_limit6.default, {
     global: true,
     max: HTTP_RATE_LIMIT_POLICIES.global.max,
     timeWindow: HTTP_RATE_LIMIT_POLICIES.global.timeWindow,
     hook: "onRequest",
-    keyGenerator: (request) => request.ip,
+    keyGenerator: clientAddress,
     // Redis is the single source of truth for the limit. No local fallback and no
     // second counting algorithm: one limiter, one store.
     redis: getRedisRateLimit(),
@@ -7391,12 +7784,12 @@ var httpRateLimit = (0, import_fastify_plugin3.default)(httpRateLimitPlugin, {
   name: "http-rate-limit"
 });
 
-// src/http/plugins/error-handler.plugin.ts
+// src/common/filters/error-handler.filter.ts
 var import_fastify_plugin4 = __toESM(require("fastify-plugin"));
-var import_zod23 = __toESM(require("zod"));
+var import_zod25 = __toESM(require("zod"));
 var import_node3 = require("@sentry/node");
 
-// src/messages/errors/http.ts
+// src/common/messages/errors/http.ts
 var HTTP_ERRORS = {
   INTERNAL_SERVER: {
     code: "INTERNAL_SERVER_ERROR",
@@ -7416,15 +7809,19 @@ var HTTP_ERRORS = {
   }
 };
 
-// src/messages/errors/validation.ts
+// src/common/messages/errors/validation.ts
 var VALIDATION_ERRORS = {
   ZOD_VALIDATION: {
     code: "VALIDATION_ERROR",
     message: "Dados de registro inv\xE1lidos!"
+  },
+  NUL_CHARACTER: {
+    code: "VALIDATION_ERROR",
+    message: "Os dados enviados cont\xEAm caracteres inv\xE1lidos."
   }
 };
 
-// src/errors/http-errors/zod-validation-error.ts
+// src/common/filters/zod-validation-error.ts
 var ZodValidationError = class extends AppError {
   constructor(issues) {
     super(
@@ -7438,7 +7835,7 @@ var ZodValidationError = class extends AppError {
   }
 };
 
-// src/http/plugins/error-handler.plugin.ts
+// src/common/filters/error-handler.filter.ts
 function captureWithRequestContext(error, request) {
   if (!env.SENTRY_DSN) {
     return;
@@ -7463,8 +7860,8 @@ function captureWithRequestContext(error, request) {
   });
 }
 function respondZodError(error, _request, reply) {
-  const zodValidationError = new ZodValidationError(import_zod23.default.treeifyError(error));
-  logger.debug(import_zod23.default.treeifyError(error), "Ocorreu um erro de valida\xE7\xE3o");
+  const zodValidationError = new ZodValidationError(import_zod25.default.treeifyError(error));
+  logger.debug(import_zod25.default.treeifyError(error), "Ocorreu um erro de valida\xE7\xE3o");
   return reply.code(toHttpStatus(zodValidationError.type)).send({
     message: zodValidationError.body.message,
     code: zodValidationError.body.code,
@@ -7506,8 +7903,14 @@ function respondAppError(error, request, reply) {
 function isFastifyError(error) {
   return error instanceof Error && "statusCode" in error && typeof error.statusCode === "number";
 }
+function isRequestValidationError(error) {
+  return "validation" in error && Array.isArray(error.validation);
+}
 function respondFastifyError(error, _request, reply) {
   const fastifyError = error;
+  if (isRequestValidationError(fastifyError)) {
+    return reply.code(fastifyError.statusCode).send({ message: fastifyError.message, code: VALIDATION_ERRORS.ZOD_VALIDATION.code });
+  }
   return reply.code(fastifyError.statusCode).send({ message: fastifyError.message });
 }
 function respondUnknownError(error, request, reply) {
@@ -7524,7 +7927,7 @@ function respondUnknownError(error, request, reply) {
   });
 }
 var ERROR_RULES = [
-  { matches: (error) => error instanceof import_zod23.ZodError, respond: respondZodError },
+  { matches: (error) => error instanceof import_zod25.ZodError, respond: respondZodError },
   { matches: (error) => error instanceof SyntaxError, respond: respondSyntaxError },
   { matches: (error) => error instanceof DomainError, respond: respondDomainError },
   { matches: (error) => error instanceof AppError, respond: respondAppError },
@@ -7555,7 +7958,7 @@ var errorHandler = (0, import_fastify_plugin4.default)(errorHandlerPlugin, {
   name: "error-handler"
 });
 
-// src/http/plugins/request-lifecycle.plugin.ts
+// src/common/plugins/request-lifecycle.plugin.ts
 var import_fastify_plugin5 = __toESM(require("fastify-plugin"));
 async function populateUserId(request) {
   try {
@@ -7596,7 +7999,7 @@ var requestLifecycle = (0, import_fastify_plugin5.default)(requestLifecyclePlugi
   dependencies: ["async-context"]
 });
 
-// src/http/plugins/deadline.plugin.ts
+// src/common/plugins/deadline.plugin.ts
 var import_fastify_plugin6 = __toESM(require("fastify-plugin"));
 var CLIENT_DISCONNECTED_REASON = "CLIENT_DISCONNECTED";
 function startRequestDeadline(budgetMs, request, reply) {
@@ -7624,7 +8027,33 @@ var requestDeadline = (0, import_fastify_plugin6.default)(deadlinePlugin, {
   name: "request-deadline"
 });
 
-// src/http/cookies/cookie-secrets.ts
+// src/common/plugins/reject-nul-characters.plugin.ts
+var import_fastify_plugin7 = __toESM(require("fastify-plugin"));
+
+// src/common/utils/contains-nul-character.ts
+var NUL = "\0";
+function containsNulCharacter(value) {
+  if (typeof value === "string") return value.includes(NUL);
+  if (value !== null && typeof value === "object") {
+    return Object.entries(value).some(([key, entry]) => key.includes(NUL) || containsNulCharacter(entry));
+  }
+  return false;
+}
+
+// src/common/plugins/reject-nul-characters.plugin.ts
+var rejectNulCharactersPlugin = async (app2) => {
+  app2.addHook("preValidation", async (request, reply) => {
+    if ([request.body, request.query, request.params].some(containsNulCharacter)) {
+      return reply.code(HTTP_STATUS.BAD_REQUEST).send({
+        message: VALIDATION_ERRORS.NUL_CHARACTER.message,
+        code: VALIDATION_ERRORS.NUL_CHARACTER.code
+      });
+    }
+  });
+};
+var rejectNulCharacters = (0, import_fastify_plugin7.default)(rejectNulCharactersPlugin, { name: "reject-nul-characters" });
+
+// src/common/plugins/cookies/cookie-secrets.ts
 function cookieSigningSecrets(current, previous) {
   if (!previous || previous === current) {
     return [current];
@@ -7639,38 +8068,107 @@ var import_fastify_type_provider_zod2 = require("fastify-type-provider-zod");
 var import_swagger = __toESM(require("@fastify/swagger"));
 var import_fastify_api_reference = __toESM(require("@scalar/fastify-api-reference"));
 var import_helmet = __toESM(require("@fastify/helmet"));
+
+// src/modules/health/health.module.ts
+var import_fastify_plugin8 = __toESM(require("fastify-plugin"));
 var import_under_pressure = __toESM(require("@fastify/under-pressure"));
-import_zod24.default.config(import_zod24.default.locales.pt());
+var BYTES_PER_KILOBYTE = 1024;
+var BYTES_PER_MEGABYTE = BYTES_PER_KILOBYTE * BYTES_PER_KILOBYTE;
+var MAX_HEAP_USED_BYTES = 1e9;
+var MAX_RSS_BYTES = 1e9;
+var HEALTH_CHECK_INTERVAL_MS = 5e3;
+var MAX_EVENT_LOOP_DELAY_TEST_MS = 50;
+var MAX_EVENT_LOOP_DELAY_DEFAULT_MS = 1e3;
+function formatMegabytes(bytes) {
+  return `${Math.round(bytes / BYTES_PER_MEGABYTE)}MB`;
+}
+async function runHealthProbe() {
+  const memoryUsage = process.memoryUsage();
+  await prisma.$queryRaw`SELECT 1`;
+  return {
+    status: "ok",
+    memory: {
+      rss: formatMegabytes(memoryUsage.rss),
+      heapUsed: formatMegabytes(memoryUsage.heapUsed),
+      heapTotal: formatMegabytes(memoryUsage.heapTotal),
+      external: formatMegabytes(memoryUsage.external)
+    },
+    uptime: process.uptime(),
+    timestamp: (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+var healthStatusRouteConfig = {
+  routeOpts: {
+    config: { rateLimit: HTTP_RATE_LIMIT_POLICIES.health.check },
+    schema: {
+      tags: ["Health"],
+      summary: "Verifica o status da aplica\xE7\xE3o",
+      description: "Retorna informa\xE7\xF5es sobre uso de mem\xF3ria e tempo de atividade se o banco de dados estiver acess\xEDvel."
+    }
+  },
+  routeResponseSchemaOpts: {
+    status: { type: "string" },
+    uptime: { type: "number" },
+    timestamp: { type: "string" },
+    memory: {
+      type: "object",
+      properties: {
+        rss: { type: "string" },
+        heapUsed: { type: "string" },
+        heapTotal: { type: "string" },
+        external: { type: "string" }
+      }
+    }
+  },
+  url: "/health"
+};
+var healthModule = (0, import_fastify_plugin8.default)(
+  async (app2) => {
+    await app2.register(import_under_pressure.default, {
+      maxEventLoopDelay: env.NODE_ENV === "test" ? MAX_EVENT_LOOP_DELAY_TEST_MS : MAX_EVENT_LOOP_DELAY_DEFAULT_MS,
+      maxHeapUsedBytes: MAX_HEAP_USED_BYTES,
+      maxRssBytes: MAX_RSS_BYTES,
+      healthCheckInterval: HEALTH_CHECK_INTERVAL_MS,
+      exposeStatusRoute: healthStatusRouteConfig,
+      healthCheck: runHealthProbe
+    });
+  },
+  { name: "health-module" }
+);
+
+// src/app.ts
+import_zod26.default.config(import_zod26.default.locales.pt());
 var app = (0, import_fastify.default)({
   logger: false,
-  trustProxy: true,
+  trustProxy: parseTrustProxy(env.TRUST_PROXY),
   routerOptions: {
     ignoreTrailingSlash: true
   },
   genReqId: () => (0, import_uuid.v7)()
 }).withTypeProvider();
-app.register(import_swagger.default, {
-  openapi: {
-    openapi: "3.0.0",
-    info: {
-      title: "Evangelismo Digital API",
-      version: "1.0.0"
-    },
-    components: {
-      securitySchemes: {
-        bearerAuth: {
-          type: "http",
-          scheme: "bearer",
-          bearerFormat: "JWT"
+var openApiTransform = (document) => document.url === "/health" ? { schema: document.schema, url: document.url } : (0, import_fastify_type_provider_zod2.jsonSchemaTransform)(document);
+var serveApiDocs = shouldServeApiDocs({ nodeEnv: env.NODE_ENV, flag: env.API_DOCS_ENABLED });
+if (serveApiDocs) {
+  app.register(import_swagger.default, {
+    openapi: {
+      openapi: "3.0.0",
+      info: {
+        title: "Evangelismo Digital API",
+        version: "1.0.0"
+      },
+      components: {
+        securitySchemes: {
+          bearerAuth: {
+            type: "http",
+            scheme: "bearer",
+            bearerFormat: "JWT"
+          }
         }
       }
-    }
-  },
-  transform: import_fastify_type_provider_zod2.jsonSchemaTransform
-});
-app.register(import_fastify_api_reference.default, {
-  routePrefix: "/docs"
-});
+    },
+    transform: openApiTransform
+  });
+}
 app.register(asyncContext);
 var metricsRegistry = getRegistry();
 if (metricsRegistry) {
@@ -7703,56 +8201,7 @@ app.register(import_helmet.default, {
     }
   }
 });
-var MAX_EVENT_LOOP_DELAY_TEST = 50;
-var MAX_EVENT_LOOP_DELAY_DEFAULT = 1e3;
-app.register(import_under_pressure.default, {
-  maxEventLoopDelay: env.NODE_ENV === "test" ? MAX_EVENT_LOOP_DELAY_TEST : MAX_EVENT_LOOP_DELAY_DEFAULT,
-  maxHeapUsedBytes: 1e9,
-  // 1GB
-  maxRssBytes: 1e9,
-  // 1GB
-  healthCheckInterval: 5e3,
-  exposeStatusRoute: {
-    routeOpts: {
-      config: { rateLimit: HTTP_RATE_LIMIT_POLICIES.health.check },
-      schema: {
-        tags: ["Health"],
-        summary: "Verifica o status da aplica\xE7\xE3o",
-        description: "Retorna informa\xE7\xF5es sobre uso de mem\xF3ria e tempo de atividade se o banco de dados estiver acess\xEDvel."
-      }
-    },
-    routeResponseSchemaOpts: {
-      status: { type: "string" },
-      uptime: { type: "number" },
-      timestamp: { type: "string" },
-      memory: {
-        type: "object",
-        properties: {
-          rss: { type: "string" },
-          heapUsed: { type: "string" },
-          heapTotal: { type: "string" },
-          external: { type: "string" }
-        }
-      }
-    },
-    url: "/health"
-  },
-  healthCheck: async () => {
-    const memoryUsage = process.memoryUsage();
-    await prisma.$queryRaw`SELECT 1`;
-    return {
-      status: "ok",
-      memory: {
-        rss: `${Math.round(memoryUsage.rss / 1024 / 1024)}MB`,
-        heapUsed: `${Math.round(memoryUsage.heapUsed / 1024 / 1024)}MB`,
-        heapTotal: `${Math.round(memoryUsage.heapTotal / 1024 / 1024)}MB`,
-        external: `${Math.round(memoryUsage.external / 1024 / 1024)}MB`
-      },
-      uptime: process.uptime(),
-      timestamp: (/* @__PURE__ */ new Date()).toISOString()
-    };
-  }
-});
+app.register(healthModule);
 app.register(import_cookie2.default, {
   secret: cookieSigningSecrets(env.COOKIE_SECRET, env.COOKIE_SECRET_PREVIOUS)
 });
@@ -7761,8 +8210,14 @@ app.register(import_jwt.default, {
 });
 app.register(requestLifecycle);
 app.register(requestDeadline);
+app.register(rejectNulCharacters);
 app.register(errorHandler);
-app.register(appRoutes);
+if (serveApiDocs) {
+  app.register(import_fastify_api_reference.default, {
+    routePrefix: "/docs"
+  });
+}
+app.register(appModule);
 app.addHook("onClose", async () => {
   logger.info("Finalizando as conex\xF5es do RateLimiter e Redis...");
   try {
@@ -7782,7 +8237,7 @@ app.addHook("onClose", async () => {
 // src/server.ts
 var import_close_with_grace = __toESM(require("close-with-grace"));
 
-// src/lib/shutdown/crash-shutdown.ts
+// src/infra/shutdown/crash-shutdown.ts
 var import_node4 = require("@sentry/node");
 var SENTRY_FLUSH_TIMEOUT_MS = 2e3;
 async function crashShutdown(error) {
@@ -7803,7 +8258,7 @@ async function reportToSentry(error) {
 var import_fastify2 = __toESM(require("fastify"));
 var import_prom_client9 = require("prom-client");
 
-// src/lib/metrics/bullmq-metrics.ts
+// src/infra/metrics/bullmq-metrics.ts
 var import_prom_client8 = require("prom-client");
 var registry7 = getRegistry();
 var collectMetricsBullmqJobs = registry7 ? new import_prom_client8.Gauge({

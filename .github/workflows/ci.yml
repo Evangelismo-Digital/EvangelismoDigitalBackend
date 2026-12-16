@@ -1,9 +1,16 @@
 name: CI
 
 # Fast-feedback, fail-fast pipeline for the Fastify + TypeScript + Prisma backend.
-# Only free / OSS tooling that runs entirely inside GitHub Actions (no paid tier,
-# no SaaS account). Third-party actions are pinned to commit SHAs; a version
-# comment records the human-readable tag they resolve to.
+# Free / OSS tooling that runs inside GitHub Actions, plus Snyk (fails open when
+# its token or quota is unavailable). Third-party actions are pinned to commit
+# SHAs; a version comment records the human-readable tag they resolve to.
+# Renovate keeps both, and every pinned container image, up to date.
+#
+# Stages: static → tests (unit, integration, e2e, acceptance, security
+# regression, coverage floor) → mutation on the PR diff → SonarQube "Sonar way"
+# → black-box pentest (Schemathesis + OWASP ZAP) → image build, Trivy + Snyk
+# Container scan → on main only, the image is published to GHCR, signed.
+# scripts/ci-local.sh mirrors every gate.
 
 on:
   pull_request:
@@ -38,6 +45,8 @@ jobs:
 
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -72,6 +81,15 @@ jobs:
       - name: Dead code / unused exports (Knip)
         run: npm run knip
 
+      - name: Type coverage (no new `any`)
+        run: npm run check:type-coverage
+
+      - name: Lockfile integrity (registry, HTTPS, integrity hashes)
+        run: npm run check:lockfile
+
+      - name: Workflows and Dockerfile (actionlint, zizmor, hadolint)
+        run: npm run lint:infra
+
   # ---------------------------------------------------------------------------
   # Stage 2 — security & supply chain. Independent jobs, run in parallel.
   # ---------------------------------------------------------------------------
@@ -87,6 +105,7 @@ jobs:
       - name: Checkout (full history)
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Run gitleaks
@@ -121,6 +140,8 @@ jobs:
 
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Run Semgrep
         # Community rulesets, telemetry off, no account required. Blocking gate:
@@ -151,6 +172,8 @@ jobs:
 
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -170,11 +193,8 @@ jobs:
       # why SonarQube itself is a pre-push gate rather than a CI job — so this
       # consolidates njsscan, Semgrep's security rulesets and ESLint only.
       - name: Run security scan
-        env:
-          # Optional: Snyk Code is skipped (loudly, and reported as not-run) when
-          # the secret is absent, so a fork's PR does not fail on a credential
-          # it cannot have.
-          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        # Snyk runs in its own job (below); without SNYK_TOKEN this script
+        # reports it as not run here, which is the intended split.
         run: bash scripts/security-scan.sh
 
       - name: Upload security report
@@ -196,6 +216,8 @@ jobs:
 
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Run OSV-Scanner
         # Dependency tree triaged: ~30 advisories fixed via version bumps (see
@@ -219,6 +241,8 @@ jobs:
 
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Scan licenses
         # Verified clean: 283 licenses across the dependency tree, all
@@ -230,6 +254,63 @@ jobs:
           severity: HIGH,CRITICAL
           exit-code: '1'
           scan-ref: .
+
+  snyk:
+    name: Snyk (open source + code; monitor on main)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write # SARIF to GitHub code scanning
+    env:
+      SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@cb605e52c26070c328afc4562f0b4ada7618a84e # v2.10.4
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Fails on high/critical findings; warns (does not fail) when Snyk itself
+      # cannot run — no token on a fork PR, exhausted quota or credits, outage.
+      # See scripts/ci/snyk.sh.
+      - name: Snyk Open Source (dependencies)
+        run: bash scripts/ci/snyk.sh open-source test --severity-threshold=high --sarif-file-output=reports/snyk/open-source.sarif
+
+      - name: Snyk Code (SAST)
+        run: bash scripts/ci/snyk.sh code code test --severity-threshold=high --sarif-file-output=reports/snyk/code.sarif
+
+      - name: Snyk monitor (dependency snapshot for continuous alerts)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: bash scripts/ci/snyk.sh monitor monitor --project-name=evangelismo-digital-backend
+
+      - name: Upload Snyk results to code scanning
+        if: always() && hashFiles('reports/snyk/*.sarif') != ''
+        continue-on-error: true # a fork PR's token cannot write security events
+        uses: github/codeql-action/upload-sarif@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
+        with:
+          sarif_file: reports/snyk
+          category: snyk
+
+      - name: Upload Snyk logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: snyk-report
+          path: reports/snyk/
+          if-no-files-found: ignore
 
   # ---------------------------------------------------------------------------
   # Stage 3 — correctness & artifacts (gated behind Stage 1).
@@ -272,6 +353,8 @@ jobs:
 
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -318,6 +401,11 @@ jobs:
         # project in local verification, so every project except the
         # real-external-API one (flaky) and the redundant e2e-users subset
         # (superset `e2e` already covers those controllers) is listed by name.
+        # `acceptance` (Gherkin over HTTP) and `security` (the pentest
+        # regression suite) run here too. The thresholds are the coverage floor:
+        # what the suite measured when it was set, rounded down, so it can only
+        # go up (raise them when it does; keep ci-local.sh in step). Coverage is
+        # raised with tests, never by lowering a floor.
         run: |
           npx vitest run --coverage \
             --project=unit-core --project=unit-providers-helpers \
@@ -328,10 +416,22 @@ jobs:
             --project=unit-resilient-cache --project=unit-rate-limiter --project=unit-repositories \
             --project=integration-cache --project=integration-jobs \
             --project=integration-repositories --project=e2e \
+            --project=acceptance --project=security \
             --coverage.reporter=json-summary \
             --coverage.reporter=json \
             --coverage.reporter=text \
-            --coverage.reportOnFailure=true
+            --coverage.reporter=lcov \
+            --coverage.reportOnFailure=true \
+            --coverage.thresholds.statements=92 \
+            --coverage.thresholds.branches=92 \
+            --coverage.thresholds.functions=95 \
+            --coverage.thresholds.lines=92 \
+            --reporter=default --reporter=json \
+            --outputFile.json=reports/sonar/vitest-results.json
+
+      - name: Test execution report for SonarQube
+        if: always()
+        run: node scripts/vitest-to-sonar.mjs reports/sonar/vitest-results.json coverage/test-execution.xml
 
       - name: Coverage report comment
         if: github.event_name == 'pull_request'
@@ -357,6 +457,8 @@ jobs:
 
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -410,6 +512,8 @@ jobs:
 
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
@@ -466,6 +570,23 @@ jobs:
           echo "App did not become healthy in time"
           exit 1
 
+      - name: Scan the image for CVEs (Trivy)
+        # OS packages and node_modules inside the image that ships, fixed or not:
+        # a vulnerability with no fix yet is answered by moving to a version or
+        # base image without it (as Debian slim -> Alpine was), never by
+        # relaxing this gate.
+        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: evangelismo-digital-backend:ci
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+
+      - name: Snyk Container (image + Dockerfile)
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        run: bash scripts/ci/snyk.sh container container test evangelismo-digital-backend:ci --file=Dockerfile --severity-threshold=high
+
       - name: Dump container logs on failure
         if: failure()
         run: docker logs app-smoke || true
@@ -473,3 +594,195 @@ jobs:
       - name: Stop smoke-test containers
         if: always()
         run: docker rm -f app-smoke redis || true
+
+  # ---------------------------------------------------------------------------
+  # Stage 4 — depth: mutation, SonarQube, black-box pentest.
+  # ---------------------------------------------------------------------------
+  mutation:
+    name: Mutation testing (Stryker, PR diff, >= 85 %)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    needs: static
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@cb605e52c26070c328afc4562f0b4ada7618a84e # v2.10.4
+        with:
+          egress-policy: audit
+
+      - name: Checkout (full history, for the diff)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate Prisma client
+        run: npx prisma generate
+
+      - name: Stryker on the files this PR adds or changes
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: bash scripts/ci/mutation-diff.sh "$BASE_SHA"
+
+      - name: Upload mutation report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mutation-report
+          path: reports/mutation/
+          if-no-files-found: ignore
+
+  sonar:
+    name: SonarQube (Sonar way, new code of this change)
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@cb605e52c26070c328afc4562f0b4ada7618a84e # v2.10.4
+        with:
+          egress-policy: audit
+
+      - name: Checkout (full history, for git blame)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download coverage from the test job
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: coverage
+          path: coverage
+
+      - name: Analyse and enforce the quality gate
+        env:
+          # The change's base: the PR's base commit, or the previous tip of main.
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: bash scripts/ci/sonar-pr.sh "$BASE_SHA"
+
+      - name: Upload SonarQube report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sonar-report
+          path: reports/sonar/
+          if-no-files-found: ignore
+
+  pentest:
+    name: Black-box pentest (Schemathesis + OWASP ZAP)
+    runs-on: ubuntu-latest
+    needs: static
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@cb605e52c26070c328afc4562f0b4ada7618a84e # v2.10.4
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      # A throwaway stack (production image, PostGIS, Redis, third-party stub),
+      # Schemathesis as anonymous / admin / member, then a full ZAP active scan.
+      # Fails on any Schemathesis check or ZAP High alert. See docs/pentest.md.
+      - name: Run the pentest
+        run: npm run test:pentest
+
+      - name: Upload pentest reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pentest-reports
+          path: reports/pentest/
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------
+  # Stage 5 — delivery (main only): the image every gate above passed on,
+  # published to GHCR with an SBOM and provenance, signed keylessly (cosign).
+  # Deploying stays manual (deploy.sh).
+  # ---------------------------------------------------------------------------
+  publish-image:
+    name: Publish signed image (GHCR)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    needs: [static, secret-scan, sast, security-code, deps, license, snyk, test, build, docker, sonar, pentest]
+    permissions:
+      contents: read
+      packages: write # push to ghcr.io
+      id-token: write # keyless signing (Sigstore OIDC)
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@cb605e52c26070c328afc4562f0b4ada7618a84e # v2.10.4
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Image name (GHCR needs it in lower case)
+        id: image
+        env:
+          OWNER: ${{ github.repository_owner }}
+        run: echo "name=ghcr.io/${OWNER,,}/evangelismo-digital-backend" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push (SBOM + provenance)
+        id: push
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          target: runner
+          push: true
+          sbom: true
+          provenance: mode=max
+          tags: |
+            ${{ steps.image.outputs.name }}:${{ github.sha }}
+            ${{ steps.image.outputs.name }}:latest
+          cache-from: type=gha
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign the image (keyless)
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: cosign sign --yes "$IMAGE@$DIGEST"

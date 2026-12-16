@@ -27,6 +27,9 @@ export default defineConfig(({ mode }) => ({
       // dry run fail intermittently; mutation testing is a unit-level gate.
       '**/*.integration.spec.ts',
       '**/*.redis-integration.spec.ts',
+      // The security regression suite attacks the real app over HTTP with Docker
+      // Postgres + Redis (its own `security` project) — not a unit-level gate.
+      'src/security/**',
     ],
   },
 }))

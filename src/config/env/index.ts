@@ -47,6 +47,10 @@ const envSchema = z.object({
   APP_PORT: z.coerce.number().default(3000),
   JWT_SECRET: z.string().min(60, 'JWT secret must be at least 60 characters long'),
   FRONTEND_URL: z.url().default('http://localhost:5173'),
+  // Which peers may set X-Forwarded-For (see trust-proxy.ts). Default: nobody.
+  TRUST_PROXY: z.string().optional(),
+  // Serve /docs and the OpenAPI document (see api-docs.ts). Default: everywhere but production.
+  API_DOCS_ENABLED: z.enum(['true', 'false']).optional(),
   HASH_SALT_ROUNDS: z.coerce.number().default(12),
 
   // HTTP rate limits (test overrides supported via env)

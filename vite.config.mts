@@ -49,7 +49,7 @@ export default defineConfig(({ mode }) => {
           test: {
             name: 'unit-core',
             dir: 'src/common',
-            include: ['utils/**/*.spec.ts', 'decorators/**/*.spec.ts', 'dto/**/*.spec.ts'],
+            include: ['utils/**/*.spec.ts', 'decorators/**/*.spec.ts', 'dto/**/*.spec.ts', 'docs/**/*.spec.ts'],
           },
         },
         {
@@ -88,6 +88,8 @@ export default defineConfig(({ mode }) => {
             dir: 'src',
             include: [
               'modules/analytics/services/**/*.spec.ts',
+              // Request schemas (DTOs) of every module.
+              'modules/*/dto/**/*.spec.ts',
               'modules/churches/factories/**/*.spec.ts',
               'modules/churches/seed/**/*.spec.ts',
               'infra/outbox/services/**/*.spec.ts',
@@ -299,6 +301,20 @@ export default defineConfig(({ mode }) => {
             include: ['**/routing-providers-live.e2e.spec.ts'],
             // Uses Docker database with public schema (no isolation)
             environment: './prisma/vitest-environment-prisma/prisma-docker-environment.ts',
+          },
+        },
+        {
+          extends: true,
+          test: {
+            // Security regression suite (pentest seam 1): attacks over HTTP on the
+            // real app with Docker Postgres + Redis — OWASP API Top 10. Every
+            // request carries its own client address, so the Redis rate-limit
+            // counters never couple two tests. In CI on every push.
+            name: 'security',
+            dir: 'src/security',
+            include: ['**/*.security.spec.ts'],
+            environment: './prisma/vitest-environment-prisma/prisma-docker-environment.ts',
+            fileParallelism: false,
           },
         },
         {

@@ -22,7 +22,7 @@ vi.mock('@infra/rate-limiter/rate-limit-health-probe', () => ({
   rateLimitHealthProbeFor: mockProbeFor,
 }))
 
-import { httpRateLimitPlugin } from './rate-limit.plugin'
+import { httpRateLimit, httpRateLimitPlugin } from './rate-limit.plugin'
 import { HTTP_RATE_LIMIT_POLICIES } from '@common/plugins/policies/rate-limit'
 
 /**
@@ -70,8 +70,13 @@ describe('httpRateLimitPlugin', () => {
       }),
     )
 
-    const options = register.mock.calls[0][1] as { keyGenerator: (request: { ip: string }) => string }
-    expect(options.keyGenerator({ ip: '203.0.113.10' })).toBe('203.0.113.10')
+    const options = register.mock.calls[0][1] as {
+      keyGenerator: (request: { ip: string; headers: Record<string, string> }) => string
+    }
+    // Keyed by the client's address, never by an X-Forwarded-For the client wrote.
+    expect(options.keyGenerator({ ip: '203.0.113.10', headers: { 'x-forwarded-for': '198.51.100.99' } })).toBe(
+      '203.0.113.10',
+    )
   })
 
   it('does not install a custom store — Redis is the single source of truth', async () => {
@@ -135,5 +140,13 @@ describe('httpRateLimitPlugin', () => {
     const route4 = { config: { rateLimit: customPolicy } }
     onRouteHook(route4)
     expect(route4.config.rateLimit).toBe(customPolicy)
+  })
+})
+
+describe('httpRateLimit', () => {
+  it('registers under its own name, so the limiter applies once to the whole app', () => {
+    expect((httpRateLimit as unknown as Record<symbol, { name: string }>)[Symbol.for('plugin-meta')].name).toBe(
+      'http-rate-limit',
+    )
   })
 })

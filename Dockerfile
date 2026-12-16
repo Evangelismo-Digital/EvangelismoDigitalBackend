@@ -2,12 +2,14 @@
 
 # ---------- Stage 1: builder ----------
 # Compiles TypeScript (server + worker) and generates the Prisma client.
-FROM node:22-slim AS builder
+# Alpine, not Debian slim: Debian 12 ships zlib1g with HIGH/CRITICAL advisories
+# that have no Debian fix (and PAM ones); node:22-alpine scans with no OS
+# vulnerability at all (Snyk + Trivy). Prisma runs here as the WebAssembly query
+# compiler with the pg adapter, so no glibc engine is involved.
+FROM node:22-alpine AS builder
 
-# Prisma's engines/generator need OpenSSL present.
-RUN apt-get update \
-  && apt-get install -y --no-install-recommends openssl ca-certificates \
-  && rm -rf /var/lib/apt/lists/*
+# The Prisma CLI (generate, and migrate in the migrator) needs OpenSSL.
+RUN apk upgrade --no-cache && apk add --no-cache openssl ca-certificates
 
 WORKDIR /app
 
@@ -48,11 +50,10 @@ RUN npm run build
 
 # ---------- Stage 2: runner ----------
 # Minimal production image: prod deps + generated client + compiled bundles.
-FROM node:22-slim AS runner
+FROM node:22-alpine AS runner
 
-RUN apt-get update \
-  && apt-get install -y --no-install-recommends openssl ca-certificates \
-  && rm -rf /var/lib/apt/lists/*
+# `apk upgrade`: security fixes published after the base image was built.
+RUN apk upgrade --no-cache && apk add --no-cache openssl ca-certificates
 
 ENV NODE_ENV=production
 WORKDIR /app
@@ -66,6 +67,15 @@ USER node
 # Production dependencies only.
 COPY --chown=node:node package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
+
+# The runtime only runs `node dist/*.js`. npm, npx, corepack and yarn ship with
+# the base image and carry their own dependency tree (tar, cross-spawn,
+# sigstore...), CVEs the container never needs to expose; the migrator runs from
+# the builder stage, which keeps them.
+USER root
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
+    /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /opt/yarn-* /usr/local/bin/yarn /usr/local/bin/yarnpkg
+USER node
 
 # Bring over the generated Prisma client + engines and the compiled output.
 COPY --chown=node:node --from=builder /app/node_modules/.prisma ./node_modules/.prisma

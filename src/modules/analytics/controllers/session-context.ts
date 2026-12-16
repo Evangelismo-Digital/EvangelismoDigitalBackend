@@ -1,3 +1,4 @@
+import { clientAddress } from '@common/guards/analytics-proxy-client'
 import type { FastifyReply, FastifyRequest } from 'fastify'
 import { truncateIp } from '@modules/analytics/helpers/truncate-ip'
 import { parseUserAgent } from '@modules/analytics/helpers/user-agent-parser'
@@ -30,13 +31,9 @@ function utmParams(query: Record<string, string | undefined>): UtmParams {
  */
 export function sessionContext(request: FastifyRequest) {
   return {
-    // `request.ip`, not a hand-parsed X-Forwarded-For. Fastify computes it with
-    // @fastify/proxy-addr under the `trustProxy` setting in app.ts, so the trust
-    // policy lives in one place: narrowing `trustProxy` to a known proxy subnet
-    // later is a config change, and this keeps honouring it for free. The helper
-    // this replaces read the left-most header entry unconditionally, which
-    // bypassed that policy entirely.
-    ipAddress: truncateIp(request.ip),
+    // The visitor behind the authenticated analytics proxy, else `request.ip`
+    // under the TRUST_PROXY policy — never a header the client chose itself.
+    ipAddress: truncateIp(clientAddress(request)),
     ...parseUserAgent(request.headers['user-agent']),
     language: preferredLanguage(request),
     ...utmParams(request.query as Record<string, string | undefined>),

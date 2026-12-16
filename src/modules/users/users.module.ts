@@ -1,4 +1,5 @@
 /* eslint-disable max-lines-per-function */
+import { BEARER_AUTH } from '@common/docs/openapi-security'
 import { FastifyInstance } from 'fastify'
 import { register, registerAdmin } from './controllers/register-user.controller'
 import { verifyJwt } from '@modules/auth/guards/verify-jwt.guard'
@@ -32,7 +33,12 @@ function registerRegistrationRoutes(appInst: FastifyInstance) {
     {
       onRequest: [verifyJwt, verifyUserRole([UserRole.ADMIN])],
       config: { rateLimit: HTTP_RATE_LIMIT_POLICIES.auth.register },
-      schema: { tags: ['Users'], summary: 'Register admin', body: registerSchema },
+      schema: {
+        security: BEARER_AUTH,
+        tags: ['Users'],
+        summary: 'Register admin',
+        body: registerSchema,
+      },
     },
     registerAdmin,
   )
@@ -53,7 +59,12 @@ function registerProfileRoutes(appInst: FastifyInstance) {
     '/me',
     {
       onRequest: [verifyJwt],
-      schema: { tags: ['Users'], summary: 'Update profile', body: updateSchema },
+      schema: {
+        security: BEARER_AUTH,
+        tags: ['Users'],
+        summary: 'Update profile',
+        body: updateSchema,
+      },
     },
     updateUser,
   )
@@ -62,7 +73,11 @@ function registerProfileRoutes(appInst: FastifyInstance) {
     '/me',
     {
       onRequest: [verifyJwt],
-      schema: { tags: ['Users'], summary: 'Get profile' },
+      schema: {
+        security: BEARER_AUTH,
+        tags: ['Users'],
+        summary: 'Get profile',
+      },
     },
     getUserProfile,
   )
@@ -71,7 +86,11 @@ function registerProfileRoutes(appInst: FastifyInstance) {
     '/me',
     {
       onRequest: [verifyJwt],
-      schema: { tags: ['Users'], summary: 'Delete profile' },
+      schema: {
+        security: BEARER_AUTH,
+        tags: ['Users'],
+        summary: 'Delete profile',
+      },
     },
     deleteUser,
   )
@@ -88,7 +107,11 @@ function registerAdminRoutes(appInst: FastifyInstance) {
     {
       onRequest: adminOnly,
       config: { rateLimit: HTTP_RATE_LIMIT_POLICIES.users.list },
-      schema: { tags: ['Users'], summary: 'List users' },
+      schema: {
+        security: BEARER_AUTH,
+        tags: ['Users'],
+        summary: 'List users',
+      },
     },
     listUsers,
   )
@@ -97,7 +120,12 @@ function registerAdminRoutes(appInst: FastifyInstance) {
     '/search',
     {
       onRequest: adminOnly,
-      schema: { tags: ['Users'], summary: 'Search users', querystring: searchUsersSchema },
+      schema: {
+        security: BEARER_AUTH,
+        tags: ['Users'],
+        summary: 'Search users',
+        querystring: searchUsersSchema,
+      },
     },
     searchUsersController,
   )
@@ -106,7 +134,13 @@ function registerAdminRoutes(appInst: FastifyInstance) {
     byPublicId,
     {
       onRequest: adminOnly,
-      schema: { tags: ['Users'], summary: 'Update user', params: publicIdSchema, body: updateSchema },
+      schema: {
+        security: BEARER_AUTH,
+        tags: ['Users'],
+        summary: 'Update user',
+        params: publicIdSchema,
+        body: updateSchema,
+      },
     },
     updateUser,
   )
@@ -116,7 +150,12 @@ function registerAdminRoutes(appInst: FastifyInstance) {
     {
       onRequest: adminOnly,
       config: { rateLimit: HTTP_RATE_LIMIT_POLICIES.users.delete },
-      schema: { tags: ['Users'], summary: 'Delete user', params: publicIdSchema },
+      schema: {
+        security: BEARER_AUTH,
+        tags: ['Users'],
+        summary: 'Delete user',
+        params: publicIdSchema,
+      },
     },
     deleteUserByPublicId,
   )
@@ -125,7 +164,12 @@ function registerAdminRoutes(appInst: FastifyInstance) {
     byPublicId,
     {
       onRequest: adminOnly,
-      schema: { tags: ['Users'], summary: 'Get user by public ID', params: publicIdSchema },
+      schema: {
+        security: BEARER_AUTH,
+        tags: ['Users'],
+        summary: 'Get user by public ID',
+        params: publicIdSchema,
+      },
     },
     getUserByPublicId,
   )

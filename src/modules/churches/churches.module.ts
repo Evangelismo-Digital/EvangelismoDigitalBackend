@@ -1,4 +1,5 @@
 /* eslint-disable max-lines-per-function */
+import { BEARER_AUTH } from '@common/docs/openapi-security'
 import { FastifyInstance } from 'fastify'
 import { findNearestChurches } from './controllers/find-nearest-churches.controller'
 import { createChurch } from './controllers/create-church.controller'
@@ -40,6 +41,7 @@ export async function churchesRoutes(appInst: FastifyInstance) {
     {
       onRequest: [verifyJwt],
       schema: {
+        security: BEARER_AUTH,
         tags: ['Churches'],
         summary: 'Encontra o ID público de uma igreja pelo nome',
         body: findChurchByNameSchema,
@@ -53,6 +55,7 @@ export async function churchesRoutes(appInst: FastifyInstance) {
     {
       onRequest: [verifyJwt, verifyUserRole([UserRole.ADMIN])],
       schema: {
+        security: BEARER_AUTH,
         tags: ['Churches'],
         summary: 'Cria uma nova igreja',
         body: createChurchBodySchema,
@@ -66,6 +69,7 @@ export async function churchesRoutes(appInst: FastifyInstance) {
     {
       onRequest: [verifyJwt, verifyUserRole([UserRole.ADMIN])],
       schema: {
+        security: BEARER_AUTH,
         tags: ['Churches'],
         summary: 'Deleta uma igreja pelo ID público',
         body: deleteChurchBodySchema,

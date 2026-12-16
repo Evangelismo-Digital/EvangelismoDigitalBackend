@@ -1,4 +1,5 @@
 /* eslint-disable max-lines-per-function */
+import { BEARER_AUTH } from '@common/docs/openapi-security'
 import { FastifyInstance } from 'fastify'
 import { UserRole } from '@prisma/client'
 import { analyticsIdentity } from '@modules/analytics/plugins/analytics-identity.plugin'
@@ -59,7 +60,11 @@ async function ingestionRoutes(appInst: FastifyInstance) {
     {
       onRequest: [verifyJwt],
       config: { rateLimit: HTTP_RATE_LIMIT_POLICIES.analytics.identify },
-      schema: { tags: ['Analytics'], summary: 'Identify visitor' },
+      schema: {
+        security: BEARER_AUTH,
+        tags: ['Analytics'],
+        summary: 'Identify visitor',
+      },
     },
     identifyVisitor,
   )
@@ -78,7 +83,11 @@ async function ingestionRoutes(appInst: FastifyInstance) {
     {
       onRequest: [verifyJwt],
       config: { rateLimit: HTTP_RATE_LIMIT_POLICIES.analytics.identify },
-      schema: { tags: ['Analytics'], summary: 'Erase my data' },
+      schema: {
+        security: BEARER_AUTH,
+        tags: ['Analytics'],
+        summary: 'Erase my data',
+      },
     },
     eraseMyData,
   )
@@ -93,7 +102,12 @@ async function adminReadRoutes(appInst: FastifyInstance) {
     {
       onRequest: adminOnly,
       config: { rateLimit: HTTP_RATE_LIMIT_POLICIES.analytics.read },
-      schema: { tags: ['Analytics'], summary: 'List visitors by user', querystring: visitorsByUserQuerySchema },
+      schema: {
+        security: BEARER_AUTH,
+        tags: ['Analytics'],
+        summary: 'List visitors by user',
+        querystring: visitorsByUserQuerySchema,
+      },
     },
     listVisitorsByUser,
   )
@@ -104,6 +118,7 @@ async function adminReadRoutes(appInst: FastifyInstance) {
       onRequest: adminOnly,
       config: { rateLimit: HTTP_RATE_LIMIT_POLICIES.analytics.read },
       schema: {
+        security: BEARER_AUTH,
         tags: ['Analytics'],
         summary: 'Get visitor analytics',
         params: visitorAnalyticsParamsSchema,

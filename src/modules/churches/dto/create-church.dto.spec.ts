@@ -1,0 +1,59 @@
+import { describe, expect, it } from 'vitest'
+import { createChurchBodySchema } from './create-church.dto'
+
+const church = (coordinates: Record<string, unknown>) => ({
+  name: 'Igreja Batista Central',
+  address: 'Rua da Conceição, 100 - Centro, Niterói - RJ',
+  ...coordinates,
+})
+
+describe('createChurchBodySchema coordinates', () => {
+  it('accepts numbers and numeric text, as numbers', () => {
+    expect(createChurchBodySchema.parse(church({ lat: -22.9, lon: -43.1 }))).toMatchObject({ lat: -22.9, lon: -43.1 })
+    expect(createChurchBodySchema.parse(church({ lat: ' -22.9 ', lon: '-43.1' }))).toMatchObject({
+      lat: -22.9,
+      lon: -43.1,
+    })
+  })
+
+  it.each([
+    ['null', null],
+    ['an empty string', ''],
+    ['blank text', '   '],
+    ['a boolean', true],
+    ['an array', []],
+    ['words', 'norte'],
+    ['infinity as text', 'Infinity'],
+  ])('refuses %s', (_, value) => {
+    expect(createChurchBodySchema.safeParse(church({ lat: -22.9, lon: value })).success).toBe(false)
+  })
+
+  it('keeps the latitude and longitude ranges', () => {
+    expect(createChurchBodySchema.safeParse(church({ lat: -91, lon: 0 })).success).toBe(false)
+    expect(createChurchBodySchema.safeParse(church({ lat: 0, lon: 181 })).success).toBe(false)
+  })
+})
+
+describe('createChurchBodySchema name and address', () => {
+  it('stores them in lower case', () => {
+    expect(createChurchBodySchema.parse(church({ lat: -22.9, lon: -43.1 }))).toMatchObject({
+      name: 'igreja batista central',
+      address: 'rua da conceição, 100 - centro, niterói - rj',
+    })
+  })
+})
+
+describe('createChurchBodySchema messages', () => {
+  const messages = (input: Record<string, unknown>) =>
+    createChurchBodySchema.safeParse(input).error?.issues.map((issue) => issue.message)
+
+  it('explain each limit in Portuguese', () => {
+    expect(messages({ name: 'Ig', address: 'Rua', lat: -91, lon: 0 })).toEqual([
+      'O nome deve ter no mínimo 3 caracteres',
+      'O endereço deve ter no mínimo 5 caracteres',
+      'Latitude deve ser >= -90',
+    ])
+    expect(messages(church({ lat: 91, lon: -181 }))).toEqual(['Latitude deve ser <= 90', 'Longitude deve ser >= -180'])
+    expect(messages(church({ lat: 0, lon: 181 }))).toEqual(['Longitude deve ser <= 180'])
+  })
+})
