@@ -347,6 +347,10 @@ describe('Outbox metrics instrumentation', () => {
         processor: stubProcessor,
         maintenance: stubMaintenance,
         analyticsRetention: stubAnalyticsRetention,
+        loginData: {
+          eraseOldLoginRecords: vi.fn().mockResolvedValue(undefined),
+          clearExpiredResetLinks: vi.fn().mockResolvedValue(undefined),
+        },
       })
 
       const job = (name: string) =>
@@ -369,6 +373,8 @@ describe('Outbox metrics instrumentation', () => {
       expect(await metricValue(collectMetricsOutboxCronRuns, { phase: 'midnight_recovery' })).toBe(1)
       expect(await metricValue(collectMetricsOutboxCronRuns, { phase: 'midnight_pending' })).toBe(1)
       expect(await metricValue(collectMetricsOutboxCronRuns, { phase: 'retention_purge' })).toBe(1)
+      expect(await metricValue(collectMetricsOutboxCronRuns, { phase: 'login_records_purge' })).toBe(1)
+      expect(await metricValue(collectMetricsOutboxCronRuns, { phase: 'reset_links_cleanup' })).toBe(1)
       expect(await metricValue(collectMetricsOutboxCronRuns, { phase: 'analytics_retention' })).toBe(1)
       expect(await metricValue(collectMetricsOutboxCronRuns, { phase: 'failed_jobs_cleanup' })).toBe(1)
     })

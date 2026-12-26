@@ -125,7 +125,7 @@ describe('AnalyticsRetention — failure handling', () => {
     await seedExpired(2)
     repository.purgeEventsOlderThan = async () => err(new DatabaseQueryError(new Error('boom')))
 
-    await retention.purgeExpiredData()
+    await expect(retention.purgeExpiredData()).rejects.toBeInstanceOf(DatabaseQueryError)
 
     // Retention is not transactional and must not be all-or-nothing: aborting
     // the sweep because events failed would let sessions and visitors grow
@@ -133,10 +133,12 @@ describe('AnalyticsRetention — failure handling', () => {
     expect(repository.visitors).toHaveLength(0)
   })
 
-  it('does not throw when a purge fails', async () => {
-    repository.purgeSessionsOlderThan = async () => err(new DatabaseQueryError(new Error('boom')))
+  it('hands the first failure to the worker, which retries and alerts', async () => {
+    const first = new DatabaseQueryError(new Error('sessions'))
+    repository.purgeSessionsOlderThan = async () => err(first)
+    repository.purgeVisitorsInactiveSince = async () => err(new DatabaseQueryError(new Error('visitors')))
 
-    await expect(retention.purgeExpiredData()).resolves.toBeUndefined()
+    await expect(retention.purgeExpiredData()).rejects.toBe(first)
   })
 
   it('stops a table after its first failure rather than looping on it', async () => {
@@ -144,7 +146,7 @@ describe('AnalyticsRetention — failure handling', () => {
     const failing = vi.fn(async () => err(new DatabaseQueryError(new Error('boom'))))
     repository.purgeEventsOlderThan = failing
 
-    await retention.purgeExpiredData()
+    await expect(retention.purgeExpiredData()).rejects.toBeInstanceOf(DatabaseQueryError)
 
     expect(failing).toHaveBeenCalledTimes(1)
   })
@@ -251,7 +253,7 @@ describe('AnalyticsRetention — batching and reporting', () => {
   it('names the failing table in the error log', async () => {
     repository.purgeSessionsOlderThan = async () => err(new DatabaseQueryError(new Error('boom')))
 
-    await retention.purgeExpiredData()
+    await expect(retention.purgeExpiredData()).rejects.toBeInstanceOf(DatabaseQueryError)
 
     expect(logger.error).toHaveBeenCalledWith(
       expect.objectContaining({ table: 'analytics_sessions' }),

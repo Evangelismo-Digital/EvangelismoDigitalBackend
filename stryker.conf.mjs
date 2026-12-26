@@ -17,6 +17,7 @@ export default {
     'src/**/*.ts',
     '!src/**/*.spec.ts',
     '!src/**/*.contract.ts',
+    '!src/testing/**',
     '!src/**/*.acceptance.spec.mts',
     '!src/**/*.d.ts',
     '!src/server.ts',
@@ -24,6 +25,7 @@ export default {
     '!src/app.module.ts',
     '!src/modules/**/*.module.ts',
     '!src/worker.ts',
+    '!src/marketing-queue.ts',
     // Narrowed from `!src/env/**`: `index.ts` validates and THROWS at import, so
     // mutating it breaks every run before a test executes. That does not apply
     // to the pure helpers beside it, and excluding the whole directory left the

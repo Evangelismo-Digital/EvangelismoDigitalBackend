@@ -28,6 +28,8 @@ vi.mock('@infra/redis/connections/redis-bullMQ-connection', () => ({
   attachRedisLogger: (...args: unknown[]) => mockAttachRedisLogger(...args),
 }))
 
+import { logger } from '@infra/logger'
+import { WORKER_LOGS } from '@common/messages/constants/logs/worker'
 import { QUEUE } from '@common/messages/constants/queue/queue'
 import { WORKER_CONSTANTS } from '@common/messages/constants/workers/workers'
 
@@ -53,7 +55,7 @@ describe('getMailQueue', () => {
     expect(opts.connection).toBe(mockRedis)
   })
 
-  it('aplica política de tentativas, backoff exponencial com jitter e retenção forense', () => {
+  it('aplica política de tentativas, backoff exponencial com jitter, sem guardar jobs terminados', () => {
     getMailQueue()
 
     const [, opts] = mockQueueConstructor.mock.calls[0] as [string, { defaultJobOptions: Record<string, unknown> }]
@@ -65,8 +67,8 @@ describe('getMailQueue', () => {
         delay: WORKER_CONSTANTS.QUEUE.BACKOFF_DELAY_MS,
         jitter: WORKER_CONSTANTS.QUEUE.BACKOFF_JITTER,
       },
-      removeOnComplete: WORKER_CONSTANTS.MAIL.REMOVE_ON_COMPLETE,
-      removeOnFail: WORKER_CONSTANTS.MAIL.REMOVE_ON_FAIL,
+      removeOnComplete: true,
+      removeOnFail: true,
     })
   })
 
@@ -76,6 +78,17 @@ describe('getMailQueue', () => {
 
     expect(q1).toBe(q2)
     expect(mockQueueConstructor).toHaveBeenCalledOnce()
+  })
+
+  it('registra os erros da fila, que sem ouvinte derrubariam o processo', () => {
+    getMailQueue()
+    const err = new Error('redis caiu')
+
+    const [event, listener] = mockOn.mock.calls[0] as [string, (error: Error) => void]
+    listener(err)
+
+    expect(event).toBe('error')
+    expect(logger.error).toHaveBeenCalledExactlyOnceWith({ err }, WORKER_LOGS.MAIL_QUEUE_ERROR)
   })
 
   it('anexa o logger de Redis identificando a fila', () => {

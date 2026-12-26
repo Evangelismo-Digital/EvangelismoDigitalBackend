@@ -1,0 +1,20 @@
+/**
+ * Loaded before `src/worker.ts` by the outage suite (`node --import`): every wait of
+ * the queues runs 60 times faster, all by the same factor, so what expires before
+ * what is still the same as in production.
+ */
+import { WORKER_CONSTANTS } from '../common/messages/constants/workers/workers'
+
+const FASTER = 60
+
+function speedUp(waits: object, names: string[]): void {
+  for (const name of names) {
+    const value = Reflect.get(waits, name) as number
+    Reflect.set(waits, name, value / FASTER)
+  }
+}
+
+speedUp(WORKER_CONSTANTS.MAIL, ['LOCK_DURATION_MS', 'STALLED_INTERVAL_MS'])
+speedUp(WORKER_CONSTANTS.OUTBOX_DISPATCH, ['LOCK_DURATION_MS', 'STALLED_INTERVAL_MS'])
+speedUp(WORKER_CONSTANTS.QUEUE, ['BACKOFF_DELAY_MS'])
+speedUp(WORKER_CONSTANTS.IDEMPOTENCY_TTL, ['PROCESSING_SECONDS'])

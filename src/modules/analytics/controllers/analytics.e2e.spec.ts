@@ -59,9 +59,13 @@ afterAll(async () => {
 })
 
 beforeEach(async () => {
-  await prisma.$executeRawUnsafe(
-    'TRUNCATE TABLE analytics_visitors, analytics_sessions, analytics_events, users CASCADE',
-  )
+  await prisma.$transaction([
+    prisma.analyticsEvent.deleteMany(),
+    prisma.analyticsSession.deleteMany(),
+    prisma.analyticsVisitor.deleteMany(),
+    prisma.authenticationAudit.deleteMany(),
+    prisma.user.deleteMany(),
+  ])
 })
 
 /**

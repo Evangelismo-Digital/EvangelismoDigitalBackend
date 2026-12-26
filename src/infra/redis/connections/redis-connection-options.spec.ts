@@ -2,7 +2,7 @@
  * The options each Redis connection is built with.
  *
  * Every one of these was chosen for a reason the factory's comments record —
- * the rate limiter fails fast, the cache gives up after two reconnects, the
+ * the rate limiter fails fast, the cache reconnects for as long as it takes, the
  * outbox subscriber never queues offline — and none of it was asserted: the
  * existing specs only covered the error logging. The ioredis 5 → 6 upgrade
  * changed several DEFAULTS (reconnect backoff, keepAlive, protocol), which is
@@ -105,13 +105,14 @@ describe('cache connection', () => {
     expect(optionsOf(cache.createRedisCacheConnection).enableOfflineQueue).toBe(true)
   })
 
-  it('backs off linearly and gives up after two reconnect attempts', async () => {
+  it('backs off linearly, up to half a second, and never gives up', async () => {
     const { cache } = await load()
     const retry = optionsOf(cache.createRedisCacheConnection).retryStrategy!
 
     expect(retry(1)).toBe(50)
     expect(retry(2)).toBe(100)
-    expect(retry(3)).toBeNull()
+    expect(retry(10)).toBe(500)
+    expect(retry(1_000)).toBe(500)
   })
 })
 

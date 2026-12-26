@@ -1,7 +1,7 @@
 import {
   FormsRepository,
   IFormSubmission,
-  IFormSubmissionInputData,
+  NewFormSubmission,
 } from '@modules/forms/repositories/forms-repository.interface'
 import { Result, ok, err } from '@common/utils/result'
 import { AppError } from '@common/errors/app-error'
@@ -11,7 +11,7 @@ import { randomUUID } from 'node:crypto'
 export class InMemoryFormsSubmissionRepository implements FormsRepository {
   public items: IFormSubmission[] = []
 
-  async create(data: IFormSubmissionInputData): Promise<Result<IFormSubmission, AppError>> {
+  async create(data: NewFormSubmission): Promise<Result<IFormSubmission, AppError>> {
     const now = new Date()
     const formSubmission: IFormSubmission = {
       id: this.items.length + 1,
@@ -23,6 +23,8 @@ export class InMemoryFormsSubmissionRepository implements FormsRepository {
       decisaoPorCristo: data.decisaoPorCristo,
       location: data.location || null,
       ipAddress: data.ipAddress || null,
+      marketingOptIn: data.marketingOptIn,
+      marketingOptInAt: data.marketingOptIn ? now : null,
       createdAt: now,
       updatedAt: now,
     }
@@ -39,5 +41,14 @@ export class InMemoryFormsSubmissionRepository implements FormsRepository {
     }
 
     return ok(submission)
+  }
+
+  async recordMarketingOptIn(id: number): Promise<Result<void, AppError>> {
+    const submission = this.items.find((item) => item.id === id)
+    if (!submission) return err(new FormNotFoundError())
+
+    submission.marketingOptIn = true
+    submission.marketingOptInAt = new Date()
+    return ok(undefined)
   }
 }

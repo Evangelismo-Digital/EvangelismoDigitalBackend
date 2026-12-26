@@ -21,6 +21,13 @@ export class InMemoryUsersRepository implements UsersRepository {
     return ok(user ?? null)
   }
 
+  async clearExpiredResetTokens(now: Date): Promise<Result<number, AppError>> {
+    const expired = this.items.filter(({ token, tokenExpiresAt }) => token && tokenExpiresAt && tokenExpiresAt <= now)
+    for (const user of expired) Object.assign(user, { token: null, tokenExpiresAt: null })
+
+    return ok(expired.length)
+  }
+
   async findBy(where: UserWhereUniqueInput): Promise<Result<User | null, AppError>> {
     const user = this.items.find((item) => matchesAnyLookupField(item, where))
 
@@ -29,11 +36,7 @@ export class InMemoryUsersRepository implements UsersRepository {
 
   async search(query: string, page: number): Promise<Result<User[], AppError>> {
     const users = this.items
-      .filter(
-        (item) =>
-          item.name.toLowerCase().includes(query.toLowerCase()) ||
-          item.email.toLowerCase().includes(query.toLowerCase()),
-      )
+      .filter((item) => item.name.toLowerCase().includes(query.toLowerCase()))
       .slice((page - 1) * USERS_PAGE_SIZE, page * USERS_PAGE_SIZE)
 
     return ok(users)

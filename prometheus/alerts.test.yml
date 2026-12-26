@@ -1,0 +1,87 @@
+# Alert tests, run by `npm run lint:infra` (promtool).
+#
+# The worker reads the marketing queue state from Postgres every 5 minutes while
+# Prometheus collects every 30 s, so each value repeats ten times before it changes.
+rule_files:
+  - alerts.yml
+
+evaluation_interval: 15s
+
+tests:
+  - name: a forgotten signup alerts although its age only moves every 5 minutes
+    interval: 30s
+    input_series:
+      # Read as 3300 s, then 3600 s, then 3900 s, ten collections each; then it stays.
+      - series: 'marketing_signup_overdue_seconds{job="fastify-worker",instance="a"}'
+        values: '3300x9 3600x9 3900x30'
+    alert_rule_test:
+      # Exactly one hour is not late yet.
+      - eval_time: 9m
+        alertname: MarketingSignupOverdue
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: MarketingSignupOverdue
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: 'Inscrição de marketing vencida há 1h 5m 0s com a fila aberta'
+              description: 'A fila está aberta e ninguém entregou: verifique o worker e o Redis, ou se há mais inscrições do que o limite de velocidade permite.'
+
+  - name: a signup delivered right after two workers read it as late does not alert
+    interval: 30s
+    input_series:
+      # Each worker keeps showing what it read for 5 minutes: b read it just before the delivery.
+      - series: 'marketing_signup_overdue_seconds{job="fastify-worker",instance="a"}'
+        values: '3700x9 0x40'
+      - series: 'marketing_signup_overdue_seconds{job="fastify-worker",instance="b"}'
+        values: '0x7 3700x9 0x40'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: MarketingSignupOverdue
+        exp_alerts: []
+      - eval_time: 8m30s
+        alertname: MarketingSignupOverdue
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: MarketingSignupOverdue
+        exp_alerts: []
+
+  - name: two workers that read at different moments give one alert for refused credentials
+    interval: 30s
+    input_series:
+      - series: 'marketing_queue_blocked{job="fastify-worker",instance="a",reason="invalid_grant"}'
+        values: '1x40'
+      - series: 'marketing_queue_blocked{job="fastify-worker",instance="b",reason="invalid_grant"}'
+        values: '_x9 1x30'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: MarketingQueueBlocked
+        exp_alerts:
+          - exp_labels: { severity: critical, reason: invalid_grant }
+            exp_annotations:
+              summary: 'Inscrições no Constant Contact paradas: invalid_grant'
+              description: 'Credencial recusada, lista errada ou configuração inválida. Nada se perde: as inscrições esperam até alguém corrigir. Veja "Quando o alerta chega" em docs/constant-contact.md.'
+
+  - name: a daily cleanup that stopped finishing alerts, by name, while the others stay quiet
+    interval: 2m
+    input_series:
+      # Finished once at 03:00 of the first day and never again.
+      - series: 'maintenance_phase_last_success_timestamp_seconds{job="fastify-worker",instance="a",phase="login_records_purge"}'
+        values: '0x89 10800x1000'
+      # Finishes every day; whichever of the two workers got the job counts.
+      - series: 'maintenance_phase_last_success_timestamp_seconds{job="fastify-worker",instance="a",phase="retention_purge"}'
+        values: '0x89 10800x1000'
+      - series: 'maintenance_phase_last_success_timestamp_seconds{job="fastify-worker",instance="b",phase="retention_purge"}'
+        values: '0x809 97200x300'
+    alert_rule_test:
+      # 04:00 of the second day: an hour late is still normal.
+      - eval_time: 28h
+        alertname: MaintenanceCleanupOverdue
+        exp_alerts: []
+      - eval_time: 30h
+        alertname: MaintenanceCleanupOverdue
+        exp_alerts:
+          - exp_labels: { severity: critical, phase: login_records_purge }
+            exp_annotations:
+              summary: 'Limpeza "login_records_purge" sem concluir há 1d 3h 0m 0s'
+              description: 'As limpezas rodam todo dia. Sem elas, dados vencidos, inclusive pessoais, continuam no banco: verifique o worker, o Redis e os erros da fase nos logs.'

@@ -6,7 +6,7 @@
  * both, so `lower(trim(...))`, the `name OR (lat AND lon)` duplicate rule and
  * the six-decimal coordinate rounding are verified rather than transcribed.
  *
- * Opt-in: `npm run test:integration:full` with the compose stack up. Not in CI.
+ * In CI, through the `integration-repositories` project.
  */
 import { beforeAll, afterAll } from 'vitest'
 import { prisma } from '@infra/database/prisma'
@@ -20,13 +20,13 @@ beforeAll(async () => {
 })
 
 afterAll(async () => {
-  await prisma.$executeRawUnsafe('TRUNCATE TABLE churches RESTART IDENTITY CASCADE')
+  await prisma.church.deleteMany()
   await prisma.$disconnect()
 })
 
 describeChurchesRepositoryContract('Prisma + PostGIS', {
   create: async () => {
-    await prisma.$executeRawUnsafe('TRUNCATE TABLE churches RESTART IDENTITY CASCADE')
+    await prisma.church.deleteMany()
     return new PrismaChurchesRepository(new PrismaErrorMapper(churchesPrismaErrorMapping))
   },
 })

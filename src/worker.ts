@@ -7,14 +7,13 @@ import { startMaintenanceScheduler } from '@infra/outbox/jobs/maintenance-schedu
 import { startMaintenanceWorker } from '@infra/outbox/jobs/maintenance-worker'
 import { getMaintenanceQueue } from '@infra/outbox/queue/maintenance-queue'
 import { OutboxProcessor } from '@infra/outbox/jobs/outbox-processor'
-import { OutboxMaintenance } from '@infra/outbox/jobs/outbox-maintenance'
-import { AnalyticsRetention } from '@infra/outbox/jobs/analytics-retention'
-import { PrismaAnalyticsRepository } from '@modules/analytics/repositories/prisma-analytics.repository'
+import { makeMaintenanceDeps } from '@infra/outbox/factories/make-maintenance-deps'
 import { makeOutboxDispatchStrategyRegistry } from '@infra/outbox/jobs/make-outbox-dispatch-registry'
 import { logger } from '@infra/logger'
 import { captureError } from '@infra/sentry/capture'
 import { DatabaseContext } from '@infra/database/prisma/helpers/database-context'
-import { closeAllRedisConnections } from '@infra/redis/clients/clients'
+import { closeAllRedisConnections, getRedisForQueue } from '@infra/redis/clients/clients'
+import { restoreOnReconnect } from '@infra/redis/connections/restore-on-reconnect'
 import { startMailWorker } from '@infra/mail/workers/mail-worker'
 import { startOutboxDispatchWorker } from '@infra/outbox/workers/outbox-dispatch-worker'
 import { getOutboxDispatchQueue, closeOutboxDispatchQueue } from '@infra/outbox/queue/outbox-dispatch-queue'
@@ -32,10 +31,25 @@ import { getMailQueue } from '@infra/mail/queue/mail-queue'
 import { registerQueue, unregisterQueue } from '@infra/metrics/bullmq-metrics'
 import { QUEUE } from '@common/messages/constants/queue/queue'
 import { startMetricsServer, stopMetricsServer } from './metrics-server'
+import {
+  makeMarketingSignupRuntime,
+  type MarketingSignupRuntime,
+} from '@modules/marketing/factories/make-marketing-signup-runtime'
+import { startMarketingSignupWorker } from '@modules/marketing/jobs/marketing-signup-worker'
+import {
+  getMarketingSignupQueue,
+  closeMarketingSignupQueue,
+  applyMarketingQueueLimits,
+  holdMarketingQueue,
+} from '@modules/marketing/jobs/marketing-signup-queue'
+import { publishMarketingQueueState } from '@infra/metrics/marketing-metrics'
+import { reportConstantContactConfig } from '@infra/providers/constant-contact/constant-contact-config'
 
 let worker: Worker | null = null
 let outboxDispatchWorker: Worker | null = null
 let maintenanceWorker: Worker | null = null
+let marketingSignupWorker: Worker | null = null
+let marketing: MarketingSignupRuntime | null = null
 
 /**
  * [ESCALABILIDADE HORIZONTAL]
@@ -48,16 +62,38 @@ let maintenanceWorker: Worker | null = null
 async function startMaintenance(
   outboxRepository: PrismaOutboxRepository,
   outboxProcessor: OutboxProcessor,
+  runtime: MarketingSignupRuntime,
 ): Promise<void> {
-  maintenanceWorker = startMaintenanceWorker({
-    processor: outboxProcessor,
-    maintenance: new OutboxMaintenance(outboxRepository),
-    analyticsRetention: new AnalyticsRetention(new PrismaAnalyticsRepository()),
-  })
+  maintenanceWorker = startMaintenanceWorker(makeMaintenanceDeps(outboxRepository, outboxProcessor, runtime))
 
   registerQueue(QUEUE.NAMES.MAINTENANCE, getMaintenanceQueue())
 
   await startMaintenanceScheduler()
+  restoreOnReconnect(getRedisForQueue(), async () => {
+    await applyMarketingQueueLimits()
+    await startMaintenanceScheduler()
+  })
+}
+
+/**
+ * Constant Contact: the only process that talks to the provider. Started even when
+ * the integration is off, so its jobs are drained; the signups wait in Postgres.
+ */
+async function startMarketingSignup(): Promise<MarketingSignupRuntime> {
+  const runtime = makeMarketingSignupRuntime()
+  marketing = runtime
+  reportConstantContactConfig(runtime.resolution, logger)
+
+  // Before the first job: the limits shared by all workers live in Redis.
+  await applyMarketingQueueLimits()
+  marketingSignupWorker = startMarketingSignupWorker({
+    useCase: runtime.useCase,
+    hold: holdMarketingQueue,
+    refill: () => runtime.queue.ringDue(),
+  })
+  registerQueue(QUEUE.NAMES.MARKETING_SIGNUP, getMarketingSignupQueue())
+  publishMarketingQueueState(() => runtime.readState())
+  return runtime
 }
 
 async function bootstrap() {
@@ -79,7 +115,7 @@ async function bootstrap() {
     logger.info('Outbox dispatch worker iniciado')
     registerQueue(QUEUE.NAMES.OUTBOX_DISPATCH, getOutboxDispatchQueue())
 
-    await startMaintenance(outboxRepository, outboxProcessor)
+    await startMaintenance(outboxRepository, outboxProcessor, await startMarketingSignup())
 
     // Metrics server is auxiliary: a bind failure must not take down the worker.
     try {
@@ -98,6 +134,9 @@ async function bootstrap() {
 
 // eslint-disable-next-line max-lines-per-function
 async function cleanup() {
+  // First of all: a signup being tried is put back while the rest shuts down.
+  marketing?.stop()
+
   const tasks: (() => Promise<void> | void)[] = [
     async () => {
       if (outboxDispatchWorker) {
@@ -109,6 +148,17 @@ async function cleanup() {
       unregisterQueue(QUEUE.NAMES.OUTBOX_DISPATCH)
       await closeOutboxDispatchQueue()
       logger.info('OutboxDispatchQueue finalizada')
+    },
+    async () => {
+      if (marketingSignupWorker) {
+        await marketingSignupWorker.close()
+        logger.info('Marketing signup worker finalizado')
+      }
+    },
+    async () => {
+      unregisterQueue(QUEUE.NAMES.MARKETING_SIGNUP)
+      await closeMarketingSignupQueue()
+      logger.info('MarketingSignupQueue finalizada')
     },
     async () => {
       if (worker) {

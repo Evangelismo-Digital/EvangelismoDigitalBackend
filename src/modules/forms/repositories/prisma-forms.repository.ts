@@ -4,7 +4,7 @@ import { FormNotFoundError } from '@modules/forms/errors/form-not-found-error'
 import {
   FormsRepository,
   IFormSubmission,
-  IFormSubmissionInputData,
+  NewFormSubmission,
 } from '@modules/forms/repositories/forms-repository.interface'
 import { err, ok, Result } from '@common/utils/result'
 import { AppError } from '@common/errors/app-error'
@@ -15,10 +15,10 @@ export class PrismaFormsRepository implements FormsRepository {
     private readonly errorMapper: PrismaErrorMapper<AppError>,
   ) {}
 
-  async create(data: IFormSubmissionInputData): Promise<Result<IFormSubmission, AppError>> {
+  async create(data: NewFormSubmission): Promise<Result<IFormSubmission, AppError>> {
     try {
       const formSubmission = await this.dbContext.client.formSubmission.create({
-        data,
+        data: { ...data, marketingOptInAt: data.marketingOptIn ? new Date() : null },
       })
 
       return ok(formSubmission)
@@ -40,6 +40,19 @@ export class PrismaFormsRepository implements FormsRepository {
       }
 
       return ok(formSubmission)
+    } catch (error) {
+      return err(this.errorMapper.map(error))
+    }
+  }
+
+  async recordMarketingOptIn(id: number): Promise<Result<void, AppError>> {
+    try {
+      await this.dbContext.client.formSubmission.update({
+        where: { id },
+        data: { marketingOptIn: true, marketingOptInAt: new Date() },
+      })
+
+      return ok(undefined)
     } catch (error) {
       return err(this.errorMapper.map(error))
     }

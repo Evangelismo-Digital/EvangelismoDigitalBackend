@@ -2,7 +2,7 @@
  * Integration — createMailJobProcessor against a real Docker Postgres (outbox
  * row) + real Redis (idempotency key). SMTP is stubbed at the sender boundary.
  *
- * Opt-in: `npm run test:integration:full` with the compose stack up. Not in CI.
+ * Needs the compose stack up. Runs in CI and before every push (project `integration`).
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Job } from 'bullmq'

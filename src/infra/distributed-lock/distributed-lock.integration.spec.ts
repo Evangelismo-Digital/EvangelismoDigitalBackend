@@ -2,7 +2,7 @@
  * Integration — DistributedLock against a real Redis (docker-compose).
  * Exercises the SET NX PX acquire and the ownership-guarded Lua renew/release.
  *
- * Opt-in: `npm run test:integration:full` with the compose stack up. Not in CI.
+ * Needs the compose stack up. Runs in CI and before every push (project `integration`).
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import type { Redis } from 'ioredis'

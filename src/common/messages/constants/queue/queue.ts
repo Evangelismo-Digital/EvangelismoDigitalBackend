@@ -3,6 +3,7 @@ export const QUEUE = {
     MAIL: 'mail-queue',
     MAINTENANCE: 'maintenance-queue',
     OUTBOX_DISPATCH: 'outbox-dispatch-queue',
+    MARKETING_SIGNUP: 'marketing-signup-queue',
   },
   JOBS: {
     OUTBOX_DISPATCH: 'outbox-dispatch',
@@ -11,6 +12,7 @@ export const QUEUE = {
     RETENTION_PURGE: 'retention-purge',
     ANALYTICS_RETENTION: 'analytics-retention',
     FAILED_JOBS_CLEANUP: 'failed-jobs-cleanup',
+    MARKETING_SIGNUP: 'marketing-signup',
   },
   /**
    * Scheduler ids are the dedup key: every pod upserts the same id, so BullMQ

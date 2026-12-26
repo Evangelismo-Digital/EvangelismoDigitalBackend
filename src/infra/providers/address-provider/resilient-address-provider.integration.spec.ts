@@ -6,7 +6,7 @@
  * This is the deterministic counterpart of api-providers-fallback-strategy.e2e
  * (which hits the live APIs and is excluded from CI).
  *
- * Opt-in: `npm run test:integration:full` with the compose stack up. Not in CI.
+ * Needs the compose stack up. Runs in CI and before every push (project `integration`).
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi, type Mock } from 'vitest'
 import { AxiosError } from 'axios'

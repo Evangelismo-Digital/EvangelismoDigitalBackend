@@ -1,7 +1,7 @@
 /**
  * Integration — OutboxSignal Redis pub/sub against a real Redis (docker-compose).
  *
- * Opt-in: `npm run test:integration:full` with the compose stack up. Not in CI.
+ * Needs the compose stack up. Runs in CI and before every push (project `integration`).
  */
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
 import Redis from 'ioredis'

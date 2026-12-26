@@ -141,6 +141,7 @@ sonar_reports() {
     --project=unit-core --project=unit-providers-helpers \
     --project=unit-errors --project=unit-use-cases --project=unit-churches \
     --project=unit-users --project=unit-messaging --project=unit-forms \
+    --project=unit-marketing --project=unit-constant-contact-provider \
     --project=unit-geo-provider --project=unit-address-provider --project=unit-http \
     --project=unit-http-users --project=unit-church-routing-provider --project=unit-lib \
     --project=unit-resilient-cache --project=unit-rate-limiter --project=unit-repositories \

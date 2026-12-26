@@ -35,16 +35,11 @@ export class OutboxProcessor {
     await withDistributedLock({
       lockKey: this.LOCK_KEY,
       ttlMs: this.LOCK_TTL_MS,
-      errorMessage: OUTBOX_LOGS.CRITICAL_LOOP_ERROR,
       skippedMessage: OUTBOX_LOGS.SKIPPED_ANOTHER_RUNNING,
       work: async (renew) => {
         const pendingEventsResult = await this.outboxRepository.findPending(OUTBOX_CFG.THRESHOLDS.PENDING_FETCH_LIMIT)
 
-        if (isErr(pendingEventsResult)) {
-          logger.error({ error: pendingEventsResult.error }, OUTBOX_LOGS.PENDING_FETCH_ERROR)
-          captureError(pendingEventsResult.error)
-          return
-        }
+        if (isErr(pendingEventsResult)) throw pendingEventsResult.error
 
         const pendingEvents = pendingEventsResult.value
 
@@ -64,7 +59,6 @@ export class OutboxProcessor {
     await withDistributedLock({
       lockKey: OUTBOX_CONSTANTS.LOCK_KEYS.OUTBOX_RECOVERY,
       ttlMs: this.LOCK_TTL_MS,
-      errorMessage: OUTBOX_LOGS.CRITICAL_RECOVERY_ERROR,
       work: async (renew) => {
         const thresholdDate = new Date(Date.now() - OUTBOX_CFG.THRESHOLDS.STUCK_SENDING_MS)
         const stuckEventsResult = await this.outboxRepository.findStuck(
@@ -72,11 +66,7 @@ export class OutboxProcessor {
           OUTBOX_CFG.THRESHOLDS.STUCK_FETCH_LIMIT,
         )
 
-        if (isErr(stuckEventsResult)) {
-          logger.error({ error: stuckEventsResult.error }, OUTBOX_LOGS.STUCK_FETCH_ERROR)
-          captureError(stuckEventsResult.error)
-          return
-        }
+        if (isErr(stuckEventsResult)) throw stuckEventsResult.error
 
         const stuckEvents = stuckEventsResult.value
 

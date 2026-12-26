@@ -14,6 +14,13 @@ export const VALIDATION_LIMITS = {
   /** Matches the `varchar(255)` columns the values are stored in. */
   NAME_MIN: 4,
   NAME_MAX: 255,
+  /**
+   * The evangelism form only: the ApologetIA frontend accepts names from 2
+   * characters ("Ana", "Li"), and the route is called alongside it, so a stricter
+   * minimum silently dropped those people — and their marketing opt-in. Owner's
+   * decision (2026-12-21). User registration keeps NAME_MIN.
+   */
+  FORM_NAME_MIN: 2,
 
   CHURCH_NAME_MIN: 3,
   CHURCH_ADDRESS_MIN: 5,

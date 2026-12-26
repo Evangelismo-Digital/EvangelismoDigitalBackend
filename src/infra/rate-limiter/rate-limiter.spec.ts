@@ -1,4 +1,4 @@
-import { vi, describe, it, expect, beforeEach } from 'vitest'
+import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest'
 
 // 1. Mock Environment Variables
 vi.mock('@lib/env', () => ({
@@ -230,6 +230,8 @@ describe('RedisRateLimiter Unit Tests', () => {
       [EnumProviderConfig.NOMINATIM_GEOCODING, 'nominatimGeocodingProvider', 1],
       [EnumProviderConfig.LOCATION_IQ_GEOCODING, 'locationIqGeocodingProvider', 2],
       [EnumProviderConfig.GEOAPIFY_ROUTING, 'geoapifyRoutingProvider', 5],
+      // 4 req/s per API key, shared by every consumer of the key.
+      [EnumProviderConfig.CONSTANT_CONTACT_API, 'constantContactApi', 4],
     ])('builds %s with its published limit', async (provider, expectedKey, points) => {
       const limiter = RedisRateLimiter.getInstance(redisClient)
       mockConsume.mockResolvedValue({})
@@ -261,6 +263,17 @@ describe('RedisRateLimiter Unit Tests', () => {
           points: 40,
           duration: 60,
         }),
+      )
+    })
+
+    it('falls back to the restrictive default (10 per second) for a provider with no entry', async () => {
+      const limiter = RedisRateLimiter.getInstance(redisClient)
+      mockConsume.mockResolvedValue({})
+
+      await limiter.tryConsume('unconfiguredProvider' as EnumProviderConfig)
+
+      expect(RateLimiterRedis).toHaveBeenCalledWith(
+        expect.objectContaining({ keyPrefix: 'ratelimit:v1:unconfiguredProvider', points: 10, duration: 1 }),
       )
     })
 
@@ -388,6 +401,51 @@ describe('RedisRateLimiter Unit Tests', () => {
       expect(() => RedisRateLimiter.destroyInstance()).not.toThrow()
 
       expect(logger.debug).toHaveBeenCalledWith('Nenhuma instância de RedisRateLimiter para destruir.')
+    })
+  })
+
+  describe('outage re-warning interval (REDIS_LOG_OUTAGE_INTERVAL_MS)', () => {
+    const STILL_DEGRADED =
+      'RedisRateLimiter continua degradado: Redis indisponível, permitindo requisições (fail-open).'
+
+    afterEach(() => {
+      vi.unstubAllEnvs()
+      vi.useRealTimers()
+    })
+
+    /** Loads a fresh module so the interval is read from the stubbed environment. */
+    async function outageAfter(elapsedMs: number) {
+      vi.useFakeTimers()
+      vi.resetModules()
+      const { RedisRateLimiter: Fresh, EnumProviderConfig: Providers } = await import('./redis-rate-limiter.js')
+      const { logger: freshLogger } = await import('../logger/index.js')
+      mockConsume.mockRejectedValue(new Error('Connection Lost'))
+      const limiter = Fresh.getInstance(new Redis())
+
+      await limiter.tryConsume(Providers.VIACEP_ADDRESS)
+      vi.advanceTimersByTime(elapsedMs)
+      await limiter.tryConsume(Providers.VIACEP_ADDRESS)
+      Fresh.destroyInstance()
+
+      return vi.mocked(freshLogger.warn).mock.calls.filter(([, message]: unknown[]) => message === STILL_DEGRADED)
+    }
+
+    it('re-warns after the configured interval', async () => {
+      vi.stubEnv('REDIS_LOG_OUTAGE_INTERVAL_MS', '5000')
+
+      expect(await outageAfter(5_000)).toHaveLength(1)
+    })
+
+    it('stays quiet within the configured interval', async () => {
+      vi.stubEnv('REDIS_LOG_OUTAGE_INTERVAL_MS', '5000')
+
+      expect(await outageAfter(4_999)).toHaveLength(0)
+    })
+
+    it('re-warns every 30 s when the variable is unset', async () => {
+      vi.stubEnv('REDIS_LOG_OUTAGE_INTERVAL_MS', undefined)
+
+      expect(await outageAfter(30_000)).toHaveLength(1)
     })
   })
 })

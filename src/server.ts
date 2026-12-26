@@ -10,6 +10,10 @@ import { captureError } from '@infra/sentry/capture'
 import closeWithGrace from 'close-with-grace'
 import { crashShutdown } from '@infra/shutdown/crash-shutdown'
 import { startMetricsServer, stopMetricsServer } from './metrics-server'
+import {
+  reportConstantContactConfig,
+  resolveConstantContactConfig,
+} from '@infra/providers/constant-contact/constant-contact-config'
 
 // Close the main app first (drains in-flight requests, tears down Redis via
 // app's onClose hook), then the metrics server LAST so telemetry stays
@@ -50,6 +54,8 @@ async function start() {
   try {
     await app.listen({ host: '0.0.0.0', port: env.APP_PORT })
     logger.info(`Servidor iniciado com sucesso! Escutando na porta: ${env.APP_PORT}`)
+    // The API only records consents (against CTCT_LIST_ID); the worker syncs them.
+    reportConstantContactConfig(resolveConstantContactConfig(env), logger)
 
     // Metrics server is auxiliary: a bind failure must not take down the API.
     try {

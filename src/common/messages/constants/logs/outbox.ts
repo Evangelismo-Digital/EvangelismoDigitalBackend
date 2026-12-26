@@ -28,13 +28,9 @@ export const OUTBOX_LOGS = {
   MAINTENANCE_QUEUE_ERROR: 'Erro na fila de manutenção.',
   // outbox-processor
   SKIPPED_ANOTHER_RUNNING: 'processPendingEvents: Processamento ignorado. Outra instância já está rodando.',
-  PENDING_FETCH_ERROR: 'Erro de Infra ao buscar eventos pendentes.',
-  STUCK_FETCH_ERROR: 'Erro de Infra ao buscar eventos travados na Outbox.',
   STATUS_UPDATE_FAILED: 'Falha ao atualizar status para SENDING. Evento permanece em PENDING.',
   REVERT_FATAL: 'FATAL: Falha ao reverter status para PENDING. Inconsistência na DB.',
   DISPATCH_REVERTED: 'Falha no dispatch, revertido para PENDING',
-  CRITICAL_LOOP_ERROR: 'Erro crítico inesperado no loop principal de processPendingEvents',
-  CRITICAL_RECOVERY_ERROR: 'Erro crítico inesperado no processStuckSendingEvents',
   MARKED_FAILED: 'Evento excedeu o número máximo de tentativas de despacho e foi marcado como FAILED.',
   FAILED_MARK_ERROR: 'Falha ao marcar evento como FAILED no banco de dados.',
   EXPIRED_EVENT_DELETED: 'Evento expirado removido da Outbox sem despacho (link morto nunca é enviado).',
@@ -43,7 +39,6 @@ export const OUTBOX_LOGS = {
     'Destinatários pendentes não corresponderam a nenhum e-mail reconstruído; despachando o lote completo (at-least-once).',
   // outbox-maintenance
   EXPIRY_SWEEP_DELETED: 'Varredura de expiração: eventos expirados removidos da Outbox.',
-  EXPIRY_SWEEP_ERROR: 'Erro na varredura de expiração da Outbox.',
   RETENTION_PURGED: 'Retenção: eventos antigos removidos da Outbox.',
   RETENTION_PURGED_NON_TERMINAL:
     'Retenção: eventos PENDING/SENDING antigos removidos da Outbox — investigar por que não foram processados.',

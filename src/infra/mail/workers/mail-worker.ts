@@ -1,6 +1,7 @@
 import { Job, Worker, UnrecoverableError } from 'bullmq'
 import { makeSendEmailUseCase } from '@infra/mail/factories/make-send-email.service'
 import { attachRedisLogger } from '@infra/redis/connections/redis-bullMQ-connection'
+import { logWorkerErrors } from '@infra/redis/connections/log-worker-errors'
 import { logger } from '@infra/logger'
 import { createWorkerConnection, getRedisCache } from '@infra/redis/clients/clients'
 import { IOutboxRepository, IOutboxEventStatus } from '@infra/outbox/repositories/outbox-repository.interface'
@@ -445,6 +446,8 @@ export function startMailWorker(outboxRepository: IOutboxRepository) {
       duration: env.MAIL_RATE_LIMIT_DURATION_MS,
     },
   })
+
+  logWorkerErrors(worker, 'MailWorker')
 
   // Named `onJobFailed`, not `handleJobFailure`: the module already declares a
   // function by that name, and shadowing it here made the two indistinguishable

@@ -26,6 +26,8 @@ export default [
       // Shared test scenarios reused by several specs — test code, so exempt
       // from the Layer 4 structural rules exactly as the specs themselves are.
       '**/*.contract.ts',
+      // Fake servers and harnesses, imported only by specs.
+      'src/testing/**',
     ],
   },
   {
@@ -300,12 +302,12 @@ export default [
   {
     // --- `no-process-exit` exemption: the processes that own the exit code ---
     //
-    // These three files ARE the shutdown path. crash-shutdown exists to turn an
+    // These files ARE the shutdown path (marketing-queue.ts: a one-off command that must end itself). crash-shutdown exists to turn an
     // unrecoverable state into a non-zero exit so the supervisor restarts the
     // process; server.ts and worker.ts call it after close-with-grace has
     // drained. Throwing instead, as the rule suggests, would land back in the
     // same crash handler.
-    files: ['src/server.ts', 'src/worker.ts', 'src/infra/shutdown/**/*.ts'],
+    files: ['src/server.ts', 'src/worker.ts', 'src/marketing-queue.ts', 'src/infra/shutdown/**/*.ts'],
     rules: {
       'n/no-process-exit': 'off',
     },

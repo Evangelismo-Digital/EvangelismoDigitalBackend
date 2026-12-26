@@ -41,17 +41,21 @@ export class AnalyticsRetention {
     await withDistributedLock({
       lockKey: ANALYTICS_CONSTANTS.LOCK_KEYS.ANALYTICS_RETENTION,
       ttlMs: this.LOCK_TTL_MS,
-      errorMessage: ANALYTICS_LOGS.RETENTION_ERROR,
       work: async (renew) => {
         collectMetricsAnalyticsRetentionRuns?.inc()
 
         const deleted: Record<string, number> = {}
+        const failures: AppError[] = []
 
         for (const target of this.targets()) {
-          deleted[target.table] = await this.purgeInBatches(target, renew)
+          const purged = await this.purgeInBatches(target, renew)
+          deleted[target.table] = purged.deleted
+          if (purged.error) failures.push(purged.error)
         }
 
         logger.info({ deleted }, ANALYTICS_LOGS.RETENTION_DONE)
+        // Only now: every table had its turn, and the worker still learns to retry.
+        if (failures.length > 0) throw failures[0]
       },
     })
   }
@@ -80,50 +84,32 @@ export class AnalyticsRetention {
    * Loops one bounded batch at a time, renewing the lock between them, until a
    * pass deletes nothing or the per-run ceiling is reached.
    *
-   * A repository failure ENDS this target and leaves the rest of the sweep to
-   * run. Retention is not transactional and does not need to be: whatever was
-   * not deleted tonight is deleted tomorrow, and aborting the whole sweep
-   * because one table erred would let the other two grow unbounded.
+   * A repository failure ENDS this target and is handed back rather than thrown:
+   * retention is not transactional, and aborting the whole sweep because one
+   * table erred would let the other two grow unbounded.
    */
-  private async purgeInBatches(target: RetentionTarget, renew: () => Promise<void>): Promise<number> {
+  private async purgeInBatches(
+    target: RetentionTarget,
+    renew: () => Promise<void>,
+  ): Promise<{ deleted: number; error?: AppError }> {
     const cutoff = new Date(Date.now() - ms(`${target.days}d`))
-    let totalDeleted = 0
+    let deleted = 0
 
     for (let batch = 0; batch < ANALYTICS_CONSTANTS.RETENTION.MAX_BATCHES_PER_RUN; batch++) {
-      const deleted = await this.purgeOneBatch(target, cutoff)
+      const result = await target.purge(cutoff, ANALYTICS_CONSTANTS.RETENTION.BATCH_SIZE)
 
-      // A single exit: zero means "nothing left, or this table just failed", and
-      // both call for the same thing — stop here and let the next table run.
-      if (deleted === 0) {
-        break
+      if (isErr(result)) {
+        logger.error({ error: result.error, table: target.table }, ANALYTICS_LOGS.RETENTION_ERROR)
+        return { deleted, error: result.error }
       }
+      if (result.value === 0) break
 
-      totalDeleted += deleted
-      collectMetricsAnalyticsRetentionDeleted?.inc({ table: target.table }, deleted)
+      deleted += result.value
+      collectMetricsAnalyticsRetentionDeleted?.inc({ table: target.table }, result.value)
 
       await renew()
     }
 
-    return totalDeleted
-  }
-
-  /**
-   * One batch, reporting a failure as zero deletions.
-   *
-   * Collapsing "errored" into "nothing more to do" is deliberate: retention is
-   * not transactional, and the correct response to either is to move on. What
-   * must NOT be collapsed is the logging — a failure is recorded with the table
-   * that produced it, so a table that quietly stops draining is visible.
-   */
-  private async purgeOneBatch(target: RetentionTarget, cutoff: Date): Promise<number> {
-    const result = await target.purge(cutoff, ANALYTICS_CONSTANTS.RETENTION.BATCH_SIZE)
-
-    if (isErr(result)) {
-      logger.error({ error: result.error, table: target.table }, ANALYTICS_LOGS.RETENTION_ERROR)
-
-      return 0
-    }
-
-    return result.value
+    return { deleted }
   }
 }

@@ -13,4 +13,6 @@ export interface AuthenticationAuditInput {
 
 export interface AuthenticationAuditRepository {
   create(data: AuthenticationAuditInput): Promise<Result<AuthenticationAudit, AppError>>
+  /** Deletes at most `batchSize` records created before `cutoff`, oldest first; answers how many. */
+  deleteOlderThan(cutoff: Date, batchSize: number): Promise<Result<number, AppError>>
 }

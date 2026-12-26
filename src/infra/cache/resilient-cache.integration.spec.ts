@@ -1,7 +1,7 @@
 /**
  * Integration — ResilientCache against a real Redis (docker-compose).
  *
- * Opt-in: `npm run test:integration:full` with the compose stack up. Not in CI.
+ * Needs the compose stack up. Runs in CI and before every push (project `integration`).
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { Redis } from 'ioredis'

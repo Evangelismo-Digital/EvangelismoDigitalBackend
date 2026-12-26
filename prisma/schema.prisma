@@ -49,6 +49,7 @@ model AuthenticationAudit {
   createdAt DateTime @default(now()) @map("created_at")
 
   @@index([userId, createdAt], name: "idx_auth_audit_user_date")
+  @@index([createdAt], map: "idx_auth_audit_created_at")
   @@map("authentication_audit")
 }
 
@@ -76,25 +77,109 @@ model User {
   analyticsSessions    AnalyticsSession[]
 
   @@index([name], name: "idx_user_name")
-  @@index([token], name: "idx_user_token")
   @@map("users")
 }
 
 model FormSubmission {
-  id               Int      @id @default(autoincrement())
-  publicId         String   @unique @default(uuid(7)) @map("public_id")
+  id               Int       @id @default(autoincrement())
+  publicId         String    @unique @default(uuid(7)) @map("public_id")
   name             String
   lastName         String
-  email            String   @unique
+  email            String    @unique
   // Só dígitos (DDD + número); NULL quando não informado
   phone            String?
   decisaoPorCristo Boolean
   location         String?
-  ipAddress        String?  @map("ip_address")
-  createdAt        DateTime @default(now())
-  updatedAt        DateTime @updatedAt
+  ipAddress        String?   @map("ip_address")
+  /// A pessoa marcou a caixa de e-mails de marketing. Só passa a true; uma caixa vazia não é descadastro.
+  marketingOptIn   Boolean   @default(false) @map("marketing_opt_in")
+  /// Quando marcou pela última vez (relógio do servidor): é a prova do consentimento.
+  marketingOptInAt DateTime? @map("marketing_opt_in_at")
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  marketingConsents MarketingConsent[]
 
   @@map("form_submissions")
+}
+
+/// PENDING espera a vez; PROCESSING está emprestada a um worker; o resto é final.
+/// SUPERSEDED: a pessoa se descadastrou depois, ou um opt-in mais novo tomou o lugar.
+enum MarketingConsentStatus {
+  PENDING
+  PROCESSING
+  SUCCEEDED
+  DEAD
+  SUPERSEDED
+}
+
+/// A bandeja de inscrições a entregar ao Constant Contact. É a fonte da verdade: o
+/// BullMQ só avisa o worker para olhar uma linha. Linhas finalizadas são apagadas
+/// pela limpeza diária; a prova do opt-in fica em form_submissions.
+model MarketingConsent {
+  id                 Int                    @id @default(autoincrement())
+  publicId           String                 @unique @default(uuid(7)) @map("public_id")
+  formSubmissionId   Int                    @map("form_submission_id")
+  formSubmission     FormSubmission         @relation(fields: [formSubmissionId], references: [id], onDelete: Cascade)
+  email              String
+  firstName          String?                @map("first_name")
+  lastName           String?                @map("last_name")
+  /// Lista fixada no opt-in: trocar CTCT_LIST_ID nunca redireciona uma inscrição já gravada.
+  listId             String                 @map("list_id")
+  source             String
+  consentTextVersion String                 @map("consent_text_version")
+  consentedAt        DateTime               @default(now()) @map("consented_at")
+  status             MarketingConsentStatus @default(PENDING)
+  /// Contada no empréstimo, antes de qualquer chamada: um worker que cai não esconde tentativa.
+  attempts           Int                    @default(0)
+  /// A partir de quando qualquer worker pode pegar a linha, inclusive uma abandonada em PROCESSING.
+  nextAttemptAt      DateTime               @default(now()) @map("next_attempt_at")
+  /// Fim do empréstimo, e o token que prova quem o detém.
+  leaseUntil         DateTime?              @map("lease_until")
+  /// Código seguro, nunca texto do provedor.
+  lastReason         String?                @map("last_reason")
+  lastHttpStatus     Int?                   @map("last_http_status")
+  finishedAt         DateTime?              @map("finished_at")
+  updatedAt          DateTime               @updatedAt @map("updated_at")
+
+  @@index([status, nextAttemptAt])
+  @@index([status, finishedAt])
+  @@index([email, listId])
+  @@index([formSubmissionId])
+  @@map("marketing_consents")
+}
+
+/// Pausas da fila, numa linha só. Ficam no Postgres porque o Redis daqui não grava em disco.
+model MarketingQueueControl {
+  id                  String    @id
+  pausedUntil         DateTime? @map("paused_until")
+  pauseReason         String?   @map("pause_reason")
+  /// Pausa manual: só termina com o comando `resume`.
+  manuallyPausedAt    DateTime? @map("manually_paused_at")
+  /// Falhas seguidas do provedor, somando todos os workers.
+  consecutiveFailures Int       @default(0) @map("consecutive_failures")
+  updatedAt           DateTime  @updatedAt @map("updated_at")
+
+  @@map("marketing_queue_control")
+}
+
+/// Tokens do Constant Contact, cifrados (AES-256-GCM). Uma linha só, compartilhada
+/// por todos os workers; `version` impede sobrescrever uma renovação mais nova.
+model ConstantContactCredential {
+  id               String    @id
+  ciphertext       String
+  iv               String
+  authTag          String    @map("auth_tag")
+  accessCiphertext String?   @map("access_ciphertext")
+  accessIv         String?   @map("access_iv")
+  accessAuthTag    String?   @map("access_auth_tag")
+  accessExpiresAt  DateTime? @map("access_expires_at")
+  /// Última renovação aceita pelo Constant Contact.
+  renewedAt        DateTime? @map("renewed_at")
+  version          Int       @default(1)
+  updatedAt        DateTime  @updatedAt @map("updated_at")
+
+  @@map("constant_contact_credentials")
 }
 
 model OutboxEvent {

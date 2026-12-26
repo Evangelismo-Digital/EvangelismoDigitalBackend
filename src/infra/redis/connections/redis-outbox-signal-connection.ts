@@ -9,6 +9,7 @@ const baseConfig = {
   host: env.REDIS_HOST,
   port: env.REDIS_PORT,
   password: env.REDIS_PASSWORD || undefined,
+  db: env.REDIS_DB,
   protocol: REDIS_WIRE_PROTOCOL,
   lazyConnect: true,
   family: 4, // force IPv4

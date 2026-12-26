@@ -16,12 +16,15 @@ import { prisma } from '@infra/database/prisma'
 import { PrismaAnalyticsRepository } from './prisma-analytics.repository'
 import { describeAnalyticsRepositoryContract } from './analytics-repository.contract'
 
-async function truncate() {
-  // CASCADE reaches events and sessions through their foreign keys; visitors is
-  // the root, so naming it alone would leave orphans behind for the next file.
-  await prisma.$executeRawUnsafe(
-    'TRUNCATE TABLE analytics_visitors, analytics_sessions, analytics_events, users CASCADE',
-  )
+async function emptyTables() {
+  // Deletes, not TRUNCATE: rewriting the files of the tables took 2 s per test.
+  await prisma.$transaction([
+    prisma.analyticsEvent.deleteMany(),
+    prisma.analyticsSession.deleteMany(),
+    prisma.analyticsVisitor.deleteMany(),
+    prisma.authenticationAudit.deleteMany(),
+    prisma.user.deleteMany(),
+  ])
 }
 
 beforeAll(async () => {
@@ -29,13 +32,13 @@ beforeAll(async () => {
 })
 
 afterAll(async () => {
-  await truncate()
+  await emptyTables()
   await prisma.$disconnect()
 })
 
 describeAnalyticsRepositoryContract('Prisma + Postgres', {
   create: async () => {
-    await truncate()
+    await emptyTables()
     return new PrismaAnalyticsRepository()
   },
   // `analytics_visitors.user_id` is a real foreign key to `users.public_id`, so

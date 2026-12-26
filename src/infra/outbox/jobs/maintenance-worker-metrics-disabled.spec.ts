@@ -15,6 +15,7 @@ vi.mock('@infra/sentry/capture', () => ({ captureError: vi.fn() }))
 
 // Registry ausente: é exatamente o que `getRegistry()` devolve sem métricas.
 vi.mock('@infra/metrics/outbox-metrics', () => ({
+  collectMetricsMaintenanceLastSuccess: null,
   collectMetricsOutboxCronRuns: null,
   collectMetricsOutboxCronFailures: null,
 }))
@@ -33,6 +34,10 @@ function makeDeps() {
     maintenance: {
       sweepExpiredEvents: vi.fn().mockResolvedValue(undefined),
       purgeOldEvents: vi.fn().mockResolvedValue(undefined),
+    },
+    loginData: {
+      eraseOldLoginRecords: vi.fn().mockResolvedValue(undefined),
+      clearExpiredResetLinks: vi.fn().mockResolvedValue(undefined),
     },
     analyticsRetention: { purgeExpiredData: vi.fn().mockResolvedValue(undefined) },
   }
