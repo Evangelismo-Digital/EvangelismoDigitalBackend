@@ -7,14 +7,19 @@ export interface IFormSubmissionInputData {
   email: string
   phone?: string
   decisaoPorCristo: boolean
+  /** Raw, as received: 18+ and consent for the decision above. Only the exact boolean `true` counts. */
+  religiousDataConsent?: unknown
   location?: string
   ipAddress?: string
   /** Raw, as received: only the exact boolean `true` opts in. */
   marketingOptIn?: unknown
 }
 
-/** What is stored: the box as a plain yes or no, dated by the repository when it is a yes. */
-export type NewFormSubmission = Omit<IFormSubmissionInputData, 'marketingOptIn'> & { marketingOptIn: boolean }
+/** What is stored: each box as a plain yes or no, dated by the repository when it is a yes. */
+export type NewFormSubmission = Omit<IFormSubmissionInputData, 'marketingOptIn' | 'religiousDataConsent'> & {
+  marketingOptIn: boolean
+  religiousDataConsent: boolean
+}
 
 export interface IFormSubmission {
   id: number
@@ -24,6 +29,9 @@ export interface IFormSubmission {
   email: string
   phone?: string | null
   decisaoPorCristo: boolean
+  religiousDataConsent: boolean
+  religiousDataConsentAt: Date | null
+  religiousDataConsentTextVersion: string | null
   location?: string | null
   ipAddress?: string | null
   marketingOptIn: boolean

@@ -49,6 +49,7 @@ const VALID = {
   lastName: 'Souza',
   email: 'forms-it@example.com',
   decisaoPorCristo: true,
+  religiousDataConsent: true,
   location: 'Recife, PE',
 }
 

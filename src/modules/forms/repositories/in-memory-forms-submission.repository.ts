@@ -5,6 +5,7 @@ import {
 } from '@modules/forms/repositories/forms-repository.interface'
 import { Result, ok, err } from '@common/utils/result'
 import { AppError } from '@common/errors/app-error'
+import { religiousDataConsentProof } from '@modules/forms/constants/religious-data-consent'
 import { FormNotFoundError } from '@modules/forms/errors/form-not-found-error'
 import { randomUUID } from 'node:crypto'
 
@@ -21,6 +22,8 @@ export class InMemoryFormsSubmissionRepository implements FormsRepository {
       email: data.email,
       phone: data.phone || null,
       decisaoPorCristo: data.decisaoPorCristo,
+      religiousDataConsent: data.religiousDataConsent,
+      ...religiousDataConsentProof(data.religiousDataConsent),
       location: data.location || null,
       ipAddress: data.ipAddress || null,
       marketingOptIn: data.marketingOptIn,

@@ -370,6 +370,10 @@ No timezone is passed to `upsertJobScheduler` **on purpose**: BullMQ's cron-pars
 
 `CTCT_ENABLED=1` turns delivery on; a misconfiguration disables only the integration. The suites never reach the provider: `.env.test` blanks the credentials and points `CTCT_API_BASE_URL`/`CTCT_AUTH_TOKEN_URL` at an unroutable host; `npm run test:ctct:live` (read-only) is the only exception. Operators use `npm run marketing:queue`. Runbook: [`docs/constant-contact.md`](docs/constant-contact.md).
 
+### Consent for religious information (LGPD)
+
+`decisaoPorCristo` is religious, so sensitive, information. It is kept only with `religiousDataConsent: true` in the same request ("Sou maior de 18 anos e autorizo…"); otherwise the use case stores, answers and e-mails it as `false`, and the contact still goes through. The proof is on the form: `religious_data_consent`, `_at` and `_text_version` (text and version in `src/modules/forms/constants/religious-data-consent.ts`; bump it with the frontend copy). Forms from before this rule have a decision and no consent.
+
 ### Repositories & testing doubles
 
 Each aggregate colocates its repository interface (`*-repository.interface.ts`), contract runner (`*.contract.ts`), Prisma implementation (`prisma-*.repository.ts`), and in-memory test double (`in-memory-*.repository.ts`) inside `src/modules/<feature>/repositories/` (or `src/infra/outbox/repositories/`). Prisma repositories receive a `DatabaseContext` (`@infra/database/prisma/database-context`) and one or more `PrismaErrorMapper`s that translate Prisma errors into typed `AppError`s.

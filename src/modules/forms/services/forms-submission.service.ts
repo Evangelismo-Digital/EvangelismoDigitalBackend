@@ -56,6 +56,8 @@ export class FormsSubmissionUseCase {
       return existing
     }
 
+    const religiousDataConsent = hasReligiousDataConsent(request)
+
     // 2. Persistência (Escrita)
     // Como este UseCase será decorado, esta chamada ocorrerá dentro de uma transação do Prisma
     const formSubmissionResult = await this.formsSubmissionRepository.create({
@@ -63,7 +65,9 @@ export class FormsSubmissionUseCase {
       lastName: request.lastName,
       email: request.email,
       phone: request.phone,
-      decisaoPorCristo: request.decisaoPorCristo,
+      // Sensitive data: without the consent it is never stored, answered or e-mailed.
+      decisaoPorCristo: religiousDataConsent,
+      religiousDataConsent,
       location: request.location || undefined,
       ipAddress: request.ipAddress || undefined,
       marketingOptIn: hasOptedIn(request),
@@ -159,6 +163,11 @@ export class FormsSubmissionUseCase {
       },
     })
   }
+}
+
+/** A decision for Jesus, from someone who ticked the 18+ consent for it (exactly `true`). */
+function hasReligiousDataConsent(request: IFormSubmissionInputData): boolean {
+  return request.decisaoPorCristo && request.religiousDataConsent === true
 }
 
 /** Exactly `true`: a string or a number is not someone ticking a box. */

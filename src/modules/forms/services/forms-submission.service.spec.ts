@@ -40,6 +40,7 @@ describe('Forms Submission Use Case', async () => {
       lastName: 'Smith',
       email: 'test@example.com',
       decisaoPorCristo: true,
+      religiousDataConsent: true,
       location: 'New York',
     }
 
@@ -161,6 +162,7 @@ describe('Forms Submission Use Case', async () => {
       lastName: 'User',
       email: 'existing@example.com',
       decisaoPorCristo: false,
+      religiousDataConsent: false,
       marketingOptIn: false,
     })
     const useCase = new FormsSubmissionUseCase(formsRepository, mockEventRegistration)
@@ -177,6 +179,45 @@ describe('Forms Submission Use Case', async () => {
     expect(formsRepository.items).toHaveLength(1)
     expect(formsRepository.items[0]).toMatchObject({ name: 'Existing', decisaoPorCristo: false })
     expect(mockEventRegistration.register).not.toHaveBeenCalled()
+  })
+
+  describe('religious information (the decision for Jesus) needs the 18+ consent', () => {
+    const decision = { name: 'Maria', lastName: 'Souza', email: 'maria@example.com', decisaoPorCristo: true }
+
+    async function submit(request: Parameters<FormsSubmissionUseCase['execute']>[0]) {
+      const formsRepository = new InMemoryFormsSubmissionRepository()
+      const useCase = new FormsSubmissionUseCase(formsRepository, mockEventRegistration)
+      const result = created(await useCase.execute(request))
+      const event = mockEventRegistration.register.mock.calls[0][0]
+      return { stored: formsRepository.items[0], answered: result.sanitizedFormSubmission, emailed: event.payload }
+    }
+
+    it('keeps the decision, everywhere it goes, when the box was ticked', async () => {
+      const { stored, answered, emailed } = await submit({ ...decision, religiousDataConsent: true })
+
+      expect(stored).toMatchObject({ decisaoPorCristo: true, religiousDataConsent: true })
+      expect(answered.decisaoPorCristo).toBe(true)
+      expect(emailed.decisaoPorCristo).toBe(true)
+    })
+
+    it.each([
+      ['absent', undefined],
+      ['false', false],
+      ['the string "true"', 'true'],
+      ['1', 1],
+    ])('drops the decision, and keeps the contact, when the consent is %s', async (_label, religiousDataConsent) => {
+      const { stored, answered, emailed } = await submit({ ...decision, religiousDataConsent })
+
+      expect(stored).toMatchObject({ email: decision.email, decisaoPorCristo: false, religiousDataConsent: false })
+      expect(answered.decisaoPorCristo).toBe(false)
+      expect(emailed.decisaoPorCristo).toBe(false)
+    })
+
+    it('records no consent when there is no religious information to consent to', async () => {
+      const { stored } = await submit({ ...decision, decisaoPorCristo: false, religiousDataConsent: true })
+
+      expect(stored).toMatchObject({ decisaoPorCristo: false, religiousDataConsent: false })
+    })
   })
 
   describe('failures inside the transaction propagate unchanged', () => {

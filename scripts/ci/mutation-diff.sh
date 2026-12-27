@@ -25,4 +25,9 @@ fi
 
 printf '[mutation] %s file(s) changed since %s:\n' "${#FILES[@]}" "$BASE"
 printf '  %s\n' "${FILES[@]}"
-node scripts/stryker-scoped.mjs "$(IFS=,; echo "${FILES[*]}")"
+# A fresh report every time, as on a CI runner: the shared incremental file adds the
+# results of every earlier run to the score, which once hid an 83 % change behind a
+# project-wide 91 %.
+REPORT_DIR="$(mktemp -d)"
+trap 'rm -rf "$REPORT_DIR"' EXIT
+node scripts/stryker-scoped.mjs "$(IFS=,; echo "${FILES[*]}")" -- --incrementalFile "$REPORT_DIR/incremental.json"

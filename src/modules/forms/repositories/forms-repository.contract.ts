@@ -14,6 +14,7 @@ const form = (data: Partial<NewFormSubmission> = {}): NewFormSubmission => ({
   lastName: 'Conceição',
   email: 'joao@example.com',
   decisaoPorCristo: false,
+  religiousDataConsent: false,
   marketingOptIn: false,
   ...data,
 })
@@ -51,6 +52,20 @@ export function describeFormsRepositoryContract(
       expect(unticked).toMatchObject({ marketingOptIn: false, marketingOptInAt: null })
     })
 
+    it('keeps the proof of the religious-data consent, date and text version, only when it was given', async () => {
+      const before = Date.now()
+      const given = unwrap(await forms.create(form({ decisaoPorCristo: true, religiousDataConsent: true })))
+      const notGiven = unwrap(await forms.create(form({ email: 'other@example.com' })))
+
+      expect(given).toMatchObject({ religiousDataConsent: true, religiousDataConsentTextVersion: '2026-12-v1' })
+      expect(given.religiousDataConsentAt?.getTime()).toBeGreaterThanOrEqual(before)
+      expect(notGiven).toMatchObject({
+        religiousDataConsent: false,
+        religiousDataConsentAt: null,
+        religiousDataConsentTextVersion: null,
+      })
+    })
+
     it('records a later opt-in on that form only, changing nothing else', async () => {
       const first = unwrap(await forms.create(form()))
       await forms.create(form({ email: 'other@example.com' }))
@@ -65,6 +80,15 @@ export function describeFormsRepositoryContract(
         marketingOptInAt: after.marketingOptInAt,
       })
       expect(unwrap(await forms.findByEmail('other@example.com')).marketingOptIn).toBe(false)
+    })
+
+    it('refuses an opt-in on a form that no longer exists, touching no other', async () => {
+      await forms.create(form())
+
+      const result = await forms.recordMarketingOptIn(2_000_000_000)
+
+      expect(isErr(result) && result.error).toBeInstanceOf(FormNotFoundError)
+      expect(unwrap(await forms.findByEmail('joao@example.com')).marketingOptIn).toBe(false)
     })
 
     it('says "not found" for an unknown address', async () => {
