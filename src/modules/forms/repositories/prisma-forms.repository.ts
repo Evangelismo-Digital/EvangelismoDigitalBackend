@@ -1,5 +1,6 @@
 import { DatabaseContext } from '@infra/database/prisma/helpers/database-context'
 import { PrismaErrorMapper } from '@infra/database/prisma/utils/prisma-error-mapper'
+import { religiousDataConsentProof } from '@modules/forms/constants/religious-data-consent'
 import { FormNotFoundError } from '@modules/forms/errors/form-not-found-error'
 import {
   FormsRepository,
@@ -18,7 +19,11 @@ export class PrismaFormsRepository implements FormsRepository {
   async create(data: NewFormSubmission): Promise<Result<IFormSubmission, AppError>> {
     try {
       const formSubmission = await this.dbContext.client.formSubmission.create({
-        data: { ...data, marketingOptInAt: data.marketingOptIn ? new Date() : null },
+        data: {
+          ...data,
+          ...religiousDataConsentProof(data.religiousDataConsent),
+          marketingOptInAt: data.marketingOptIn ? new Date() : null,
+        },
       })
 
       return ok(formSubmission)

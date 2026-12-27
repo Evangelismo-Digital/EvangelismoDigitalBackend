@@ -32,6 +32,7 @@ describe('what the database guarantees', () => {
       lastName: 'Lima',
       email: 'a@example.com',
       decisaoPorCristo: false,
+      religiousDataConsent: false,
       marketingOptIn: false,
     }
 

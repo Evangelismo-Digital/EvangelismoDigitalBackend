@@ -71,6 +71,23 @@ describe('formsSchema names', () => {
   })
 })
 
+describe('formsSchema religiousDataConsent', () => {
+  it.each([
+    ['true', true],
+    ['the string "true"', 'true'],
+    ['an object', { yes: 1 }],
+  ])('accepts any value (%s): a malformed consent drops the decision, never the contact', (_label, value) => {
+    expect(formsSchema.parse({ ...VALID, religiousDataConsent: value }).religiousDataConsent).toEqual(value)
+  })
+
+  it('documents in the OpenAPI schema that the decision needs it', () => {
+    expect(formsSchema.shape.religiousDataConsent.meta()).toEqual({
+      description:
+        'Maior de 18 anos e autoriza o uso da informação religiosa (LGPD, art. 11). Sem `true`, `decisaoPorCristo` é descartado.',
+    })
+  })
+})
+
 describe('formsSchema marketingOptIn', () => {
   it.each([
     ['true', true],

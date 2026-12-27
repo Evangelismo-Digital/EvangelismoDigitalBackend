@@ -20,6 +20,7 @@ function submission() {
     email: `form${randomUUID().slice(0, 12)}@example.com`,
     phone: '(21) 98765-4321',
     decisaoPorCristo: true,
+    religiousDataConsent: true,
   }
 }
 
@@ -48,6 +49,25 @@ describe('POST /forms/submit-form', () => {
     })
     expect(await prisma.formSubmission.findUnique({ where: { email: form.email } })).toMatchObject({
       phone: '21987654321',
+      decisaoPorCristo: true,
+      religiousDataConsent: true,
+      religiousDataConsentAt: expect.any(Date),
+      religiousDataConsentTextVersion: '2026-12-v1',
+    })
+  })
+
+  it('stores the contact without the decision when the 18+ consent is missing', async () => {
+    const { religiousDataConsent: _missing, ...form } = submission()
+
+    const response = await request(app.server).post('/forms/submit-form').set('x-forwarded-for', clientIp()).send(form)
+
+    expect(response.status).toBe(201)
+    expect(response.body.sanitizedFormSubmission.decisaoPorCristo).toBe(false)
+    expect(await prisma.formSubmission.findUnique({ where: { email: form.email } })).toMatchObject({
+      decisaoPorCristo: false,
+      religiousDataConsent: false,
+      religiousDataConsentAt: null,
+      religiousDataConsentTextVersion: null,
     })
   })
 

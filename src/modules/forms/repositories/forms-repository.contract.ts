@@ -14,6 +14,7 @@ const form = (data: Partial<NewFormSubmission> = {}): NewFormSubmission => ({
   lastName: 'Conceição',
   email: 'joao@example.com',
   decisaoPorCristo: false,
+  religiousDataConsent: false,
   marketingOptIn: false,
   ...data,
 })
@@ -49,6 +50,20 @@ export function describeFormsRepositoryContract(
       expect(ticked.marketingOptIn).toBe(true)
       expect(ticked.marketingOptInAt?.getTime()).toBeGreaterThanOrEqual(before)
       expect(unticked).toMatchObject({ marketingOptIn: false, marketingOptInAt: null })
+    })
+
+    it('keeps the proof of the religious-data consent, date and text version, only when it was given', async () => {
+      const before = Date.now()
+      const given = unwrap(await forms.create(form({ decisaoPorCristo: true, religiousDataConsent: true })))
+      const notGiven = unwrap(await forms.create(form({ email: 'other@example.com' })))
+
+      expect(given).toMatchObject({ religiousDataConsent: true, religiousDataConsentTextVersion: '2026-12-v1' })
+      expect(given.religiousDataConsentAt?.getTime()).toBeGreaterThanOrEqual(before)
+      expect(notGiven).toMatchObject({
+        religiousDataConsent: false,
+        religiousDataConsentAt: null,
+        religiousDataConsentTextVersion: null,
+      })
     })
 
     it('records a later opt-in on that form only, changing nothing else', async () => {

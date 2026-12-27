@@ -9,6 +9,11 @@ export const formsSchema = z.object({
   email: emailSchema,
   phone: optionalPhoneSchema,
   decisaoPorCristo: z.boolean(),
+  // Same leniency as the opt-in below: anything but `true` drops the decision, never the contact.
+  religiousDataConsent: z.unknown().optional().meta({
+    description:
+      'Maior de 18 anos e autoriza o uso da informação religiosa (LGPD, art. 11). Sem `true`, `decisaoPorCristo` é descartado.',
+  }),
   location: z.string().optional(),
   // Explicit marketing e-mail opt-in. Deliberately lenient: any value is accepted
   // here so a malformed opt-in can never fail the form; the server then treats
