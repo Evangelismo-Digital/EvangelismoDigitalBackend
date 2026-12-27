@@ -37,7 +37,7 @@ export function DecisionForChristStaffEmail({
             </li>
           )}
           <li>
-            <strong>Local:</strong> {location ?? 'não informado'}
+            <strong>Local:</strong> {location || 'não informado'}
           </li>
           {ipAddress && (
             <li>

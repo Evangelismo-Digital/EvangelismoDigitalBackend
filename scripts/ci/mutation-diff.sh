@@ -10,8 +10,12 @@ cd "$(dirname "$0")/../.."
 
 BASE="${1:-origin/main}"
 mapfile -t FILES < <(
-  git diff --name-only --diff-filter=AM "$BASE...HEAD" -- 'src/**/*.ts' \
-    | grep -vE '\.spec\.ts$|\.d\.ts$|^src/security/|/factories/|\.module\.ts$|^src/(app|server|worker)\.ts$|^src/config/env/index\.ts$' || true
+  # Against the working tree, new files included: run before the commit, comparing
+  # commits would skip exactly the change being checked.
+  {
+    git diff --name-only --diff-filter=AM "$(git merge-base "$BASE" HEAD)" -- 'src/**/*.ts'
+    git ls-files --others --exclude-standard -- 'src/**/*.ts'
+  } | grep -vE '\.spec\.ts$|\.contract\.ts$|\.d\.ts$|^src/(security|testing)/|/factories/|\.module\.ts$|^src/(app|server|worker|marketing-queue)\.ts$|^src/config/env/index\.ts$' || true
 )
 
 if [ "${#FILES[@]}" -eq 0 ]; then

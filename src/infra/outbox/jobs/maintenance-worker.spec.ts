@@ -14,11 +14,14 @@ const mockRunsInc = vi.fn()
 const mockFailuresInc = vi.fn()
 
 vi.mock('@infra/metrics/outbox-metrics', () => ({
+  collectMetricsMaintenanceLastSuccess: { set: (...args: unknown[]) => mockLastSuccessSet(...args) },
   collectMetricsOutboxCronRuns: { inc: (...args: unknown[]) => mockRunsInc(...args) },
   collectMetricsOutboxCronFailures: { inc: (...args: unknown[]) => mockFailuresInc(...args) },
 }))
 
 const mockWorkerConstructor = vi.fn()
+const mockWorkerOn = vi.fn()
+const mockLastSuccessSet = vi.fn()
 const mockAttachRedisLogger = vi.fn()
 
 vi.mock('@infra/redis/clients/clients', () => ({
@@ -37,6 +40,7 @@ vi.mock('bullmq', async (importOriginal) => {
       constructor(name: string, processor: unknown, opts: unknown) {
         mockWorkerConstructor(name, processor, opts)
       }
+      on = mockWorkerOn
     },
   }
 })
@@ -66,6 +70,10 @@ function makeDeps() {
     analyticsRetention: {
       purgeExpiredData: vi.fn().mockResolvedValue(undefined),
     },
+    loginData: {
+      eraseOldLoginRecords: vi.fn().mockResolvedValue(undefined),
+      clearExpiredResetLinks: vi.fn().mockResolvedValue(undefined),
+    },
   }
 }
 
@@ -94,7 +102,112 @@ describe('createMaintenanceJobProcessor', () => {
     process = createMaintenanceJobProcessor(deps as unknown as MaintenanceDeps)
   })
 
+  describe('apagar inscrições de marketing finalizadas', () => {
+    it('runs with the daily retention purge, after it, and only there', async () => {
+      const marketing = { sweep: vi.fn(), eraseFinished: vi.fn().mockResolvedValue(undefined) }
+      const withMarketing = createMaintenanceJobProcessor({ ...deps, marketing } as unknown as MaintenanceDeps)
+
+      await withMarketing(makeJob(QUEUE.JOBS.FIVE_MIN_SWEEP))
+      expect(marketing.eraseFinished).not.toHaveBeenCalled()
+
+      await withMarketing(makeJob(QUEUE.JOBS.RETENTION_PURGE))
+      expect(marketing.eraseFinished).toHaveBeenCalledOnce()
+      expect(deps.maintenance.purgeOldEvents.mock.invocationCallOrder[0]).toBeLessThan(
+        marketing.eraseFinished.mock.invocationCallOrder[0],
+      )
+    })
+
+    it('reports a failure under its own phase', async () => {
+      const failure = new Error('db down')
+      const marketing = { eraseFinished: vi.fn().mockRejectedValue(failure) }
+      const withMarketing = createMaintenanceJobProcessor({ ...deps, marketing } as unknown as MaintenanceDeps)
+
+      await withMarketing(lastAttempt(QUEUE.JOBS.RETENTION_PURGE))
+
+      expect(mockFailuresInc).toHaveBeenCalledExactlyOnceWith({
+        phase: 'marketing_erase_finished',
+        outcome: 'exhausted',
+      })
+      expect(logger.error).toHaveBeenCalledExactlyOnceWith(
+        { error: failure },
+        'Falha ao apagar inscrições de marketing finalizadas',
+      )
+    })
+  })
+
+  describe('dados de login', () => {
+    it.each([
+      ['eraseOldLoginRecords', 'login_records_purge', 'Falha ao apagar registros de login antigos'],
+      ['clearExpiredResetLinks', 'reset_links_cleanup', 'Falha ao apagar links de redefinição de senha vencidos'],
+    ] as const)(
+      '%s runs once a day, and its failure is counted under its own phase',
+      async (method, phase, message) => {
+        const failure = new Error('db down')
+
+        await process(makeJob(QUEUE.JOBS.RETENTION_PURGE))
+        expect(deps.loginData[method]).toHaveBeenCalledOnce()
+
+        deps.loginData[method].mockRejectedValue(failure)
+        await process(lastAttempt(QUEUE.JOBS.RETENTION_PURGE))
+
+        expect(mockFailuresInc).toHaveBeenCalledExactlyOnceWith({ phase, outcome: 'exhausted' })
+        expect(logger.error).toHaveBeenCalledExactlyOnceWith({ error: failure }, message)
+      },
+    )
+  })
+
+  it('records when each phase last worked, in seconds, and leaves a failed one as it was', async () => {
+    vi.useFakeTimers({ now: new Date('2026-12-26T03:00:00Z') })
+    deps.loginData.eraseOldLoginRecords.mockRejectedValue(new Error('db down'))
+
+    await process(lastAttempt(QUEUE.JOBS.RETENTION_PURGE))
+    vi.useRealTimers()
+
+    expect(mockLastSuccessSet.mock.calls).toEqual([
+      [{ phase: 'retention_purge' }, 1_798_254_000],
+      [{ phase: 'reset_links_cleanup' }, 1_798_254_000],
+    ])
+  })
+
   describe('varredura de 5 minutos', () => {
+    it('runs the marketing recovery phase after the outbox phases when it is wired', async () => {
+      const marketing = { sweep: vi.fn().mockResolvedValue(undefined) }
+      const withMarketing = createMaintenanceJobProcessor({ ...deps, marketing } as unknown as MaintenanceDeps)
+
+      await withMarketing(makeJob(QUEUE.JOBS.FIVE_MIN_SWEEP))
+
+      expect(marketing.sweep).toHaveBeenCalledOnce()
+      expect(deps.processor.processPendingEvents.mock.invocationCallOrder[0]).toBeLessThan(
+        marketing.sweep.mock.invocationCallOrder[0],
+      )
+    })
+
+    it('still runs the outbox phases when the marketing recovery fails', async () => {
+      const marketing = { sweep: vi.fn().mockRejectedValue(new Error('db down')) }
+      const withMarketing = createMaintenanceJobProcessor({ ...deps, marketing } as unknown as MaintenanceDeps)
+
+      await withMarketing(lastAttempt(QUEUE.JOBS.FIVE_MIN_SWEEP))
+
+      expect(deps.maintenance.sweepExpiredEvents).toHaveBeenCalledOnce()
+      expect(deps.processor.processPendingEvents).toHaveBeenCalledOnce()
+    })
+
+    it('reports an exhausted marketing recovery under its own phase label, message and Sentry context', async () => {
+      const failure = new Error('db down')
+      const marketing = { sweep: vi.fn().mockRejectedValue(failure) }
+      const withMarketing = createMaintenanceJobProcessor({ ...deps, marketing } as unknown as MaintenanceDeps)
+
+      await withMarketing(lastAttempt(QUEUE.JOBS.FIVE_MIN_SWEEP))
+
+      expect(mockRunsInc).toHaveBeenCalledWith({ phase: 'marketing_recovery' })
+      expect(mockFailuresInc).toHaveBeenCalledExactlyOnceWith({ phase: 'marketing_recovery', outcome: 'exhausted' })
+      expect(logger.error).toHaveBeenCalledExactlyOnceWith(
+        { error: failure },
+        'Falha na recuperação de inscrições de marketing',
+      )
+      expect(mockCaptureError).toHaveBeenCalledExactlyOnceWith(failure, { phase: 'marketing_recovery' })
+    })
+
     it('executa expiração ANTES dos pendentes (PENDING recém-expirado é deletado, não despachado)', async () => {
       await process(makeJob(QUEUE.JOBS.FIVE_MIN_SWEEP))
 
@@ -421,5 +534,24 @@ describe('startMaintenanceWorker', () => {
     )
     expect(logger.info).toHaveBeenCalledWith(OUTBOX_LOGS.MAINTENANCE_WORKER_STARTED)
     expect(worker).toBeDefined()
+    expect(mockWorkerOn).toHaveBeenCalledWith('error', expect.any(Function))
+  })
+
+  it('starts the clock of every phase at boot, so one that never finishes is noticed', () => {
+    mockLastSuccessSet.mockClear()
+
+    startMaintenanceWorker(makeDeps() as unknown as MaintenanceDeps)
+
+    expect(mockLastSuccessSet.mock.calls.map(([{ phase }]) => phase)).toEqual([
+      'five_min_sweep',
+      'five_min_pending',
+      'midnight_recovery',
+      'midnight_pending',
+      'retention_purge',
+      'login_records_purge',
+      'reset_links_cleanup',
+      'analytics_retention',
+      'failed_jobs_cleanup',
+    ])
   })
 })

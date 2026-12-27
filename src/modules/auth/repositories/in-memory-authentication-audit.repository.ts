@@ -28,4 +28,14 @@ export class InMemoryAuthenticationAuditRepository implements AuthenticationAudi
 
     return ok(audit)
   }
+
+  async deleteOlderThan(cutoff: Date, batchSize: number): Promise<Result<number, AppError>> {
+    const old = this.items
+      .filter((audit) => audit.createdAt < cutoff)
+      .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
+      .slice(0, batchSize)
+    this.items = this.items.filter((audit) => !old.includes(audit))
+
+    return ok(old.length)
+  }
 }

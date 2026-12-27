@@ -18,12 +18,16 @@ const envSchema = z.object({
   DB_POOL_MAX: z.coerce.number().int().positive().default(10),
   DB_POOL_MIN: z.coerce.number().int().positive().default(2),
   DB_CONNECTION_TIMEOUT: z.coerce.number().int().positive().default(ms('10s')),
+  /** Without it, a database that stops answering holds each request, and /health, forever. */
+  DB_QUERY_TIMEOUT: z.coerce.number().int().positive().default(ms('10s')),
   DB_IDLE_TIMEOUT: z.coerce.number().int().positive().default(ms('30s')),
 
   // Redis
   REDIS_HOST: z.string().default('localhost'),
   REDIS_PORT: z.coerce.number().default(6379),
   REDIS_PASSWORD: optionalEnv(z.string()),
+  // Logical database. The suites use their own (.env.test), so they never touch development keys.
+  REDIS_DB: z.coerce.number().int().min(0).max(15).default(0),
   REDIS_LOG_OUTAGE_INTERVAL_MS: z.coerce.number().int().positive().default(ms('30s')),
 
   // Health probe for ingress rate limiting. Bounded on both ends deliberately:
@@ -226,6 +230,36 @@ const envSchema = z.object({
     .default(false),
 
   COOKIE_SECRET_PREVIOUS: optionalEnv(z.string().min(32, 'Previous cookie secret must be at least 32 characters long')),
+
+  // Whether POST /forms/submit-form queues its own confirmation + staff e-mails.
+  // Off by default: the frontend's Web3Forms submission already notifies both,
+  // and the route is now called alongside it. The form row is written either way.
+  FORMS_NOTIFICATION_EMAILS_ENABLED: z
+    .enum(['true', 'false'])
+    .transform((v) => v === 'true')
+    .default(false),
+
+  // Constant Contact (consent-gated signup to the marketing list). Every value is
+  // a raw optional string ON PURPOSE: a misconfigured marketing integration must
+  // disable itself with one warning (resolveConstantContactConfig), never stop
+  // the API from booting. See docs/constant-contact.md.
+  CTCT_ENABLED: optionalEnv(z.string()),
+  CTCT_CLIENT_ID: optionalEnv(z.string()),
+  CTCT_CLIENT_SECRET: optionalEnv(z.string()),
+  CTCT_REFRESH_TOKEN: optionalEnv(z.string()),
+  CTCT_LIST_ID: optionalEnv(z.string()),
+  CTCT_TOKEN_ENCRYPTION_KEY: optionalEnv(z.string()),
+  // Only read by scripts/ctct-auth.ts (one-time OAuth bootstrap).
+  CTCT_REDIRECT_URI: optionalEnv(z.string()),
+  // Test gate for the live read-only check; never read by the runtime.
+  CTCT_INTEGRATION: optionalEnv(z.string()),
+  // Load ceiling for ALL workers together (BullMQ global limits), not per worker.
+  MARKETING_SIGNUP_GLOBAL_CONCURRENCY: z.coerce.number().int().positive().default(1),
+  MARKETING_SIGNUP_MAX_PER_SECOND: z.coerce.number().int().positive().default(1),
+  // Stub endpoints for the end-to-end suite only (a local mock server). Unset in
+  // every real deployment: the defaults are Constant Contact's own hosts.
+  CTCT_API_BASE_URL: optionalEnv(z.url()),
+  CTCT_AUTH_TOKEN_URL: optionalEnv(z.url()),
 })
 
 const _env = envSchema.safeParse(process.env)

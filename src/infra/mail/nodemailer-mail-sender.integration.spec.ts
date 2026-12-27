@@ -8,7 +8,7 @@
  * (nodemailer 9 → 10) é exatamente essa a pergunta: o pool conecta, autentica
  * o diálogo, entrega a mensagem e fecha.
  *
- * Opt-in (`npm run test:integration:full`): abre um socket, então não pertence
+ * Projeto `integration` (CI e pre-push): abre um socket, então não pertence
  * à camada unitária, que o repositório define como zero-I/O.
  */
 import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest'

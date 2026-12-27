@@ -67,6 +67,18 @@ export class PrismaUsersRepository implements UsersRepository {
     }
   }
 
+  async clearExpiredResetTokens(now: Date): Promise<Result<number, AppError>> {
+    try {
+      // Raw because `updateMany` would also move `updatedAt`, as if the person had changed the account.
+      const cleared = await this.dbContext.client.$executeRaw`
+        UPDATE users SET token = NULL, token_expires_at = NULL
+         WHERE token IS NOT NULL AND token_expires_at <= ${now.toISOString()}::timestamptz AT TIME ZONE 'UTC'`
+      return ok(cleared)
+    } catch (error) {
+      return err(this.errorMapper.map(error))
+    }
+  }
+
   async list(): Promise<Result<User[], AppError>> {
     try {
       const users = await this.dbContext.client.user.findMany()

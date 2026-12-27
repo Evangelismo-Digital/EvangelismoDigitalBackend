@@ -12,7 +12,8 @@ groups:
           description: 'O alvo de scrape fastify-api está inacessível há mais de 2 minutos.'
 
       - alert: BackendWorkerDown
-        expr: up{job="fastify-worker"} == 0
+        # Sem nenhum worker, a descoberta por DNS fica sem alvos e up some.
+        expr: up{job="fastify-worker"} == 0 or absent(up{job="fastify-worker"})
         for: 2m
         labels:
           severity: critical
@@ -81,15 +82,8 @@ groups:
   # ---------------------------------------------------------------------------
   - name: bullmq
     rules:
-      - alert: BullMQHighFailedJobs
-        expr: bullmq_jobs{state="failed"} > 20
-        for: 10m
-        labels:
-          severity: warning
-        annotations:
-          summary: 'Muitos jobs falhados na fila {{ $labels.queue }}'
-          description: 'Há mais de 20 jobs no estado "failed" na fila {{ $labels.queue }} há 10 minutos.'
-
+      # Nenhuma fila guarda jobs falhados (removeOnFail), então não há alerta sobre
+      # bullmq_jobs{state="failed"}: e-mail, manutenção e inscrições têm os seus.
       - alert: BullMQJobsBacklog
         expr: bullmq_jobs{state="waiting"} > 100
         for: 15m
@@ -232,7 +226,6 @@ groups:
           summary: 'Detecção de rejeições permanentes SMTP (5xx/EENVELOPE)'
           description: 'Mais de 5 rejeições permanentes (destinatários inválidos ou caixas inexistentes) nos últimos 15 minutos.'
 
-
       - alert: OutboxRevertFailed
         expr: increase(outbox_events_revert_failed_total[15m]) > 0
         labels:
@@ -297,6 +290,15 @@ groups:
           summary: 'Fase de manutenção repetindo com frequência ({{ $labels.phase }})'
           description: 'A fase "{{ $labels.phase }}" vem falhando e sendo repetida pelo BullMQ; ela ainda se recupera, mas a causa (Redis/banco instável) deve ser investigada antes de esgotar as tentativas.'
 
+      # O valor nasce no início do worker: uma fase que nunca concluiu também alerta.
+      - alert: MaintenanceCleanupOverdue
+        expr: time() - max by (phase) (maintenance_phase_last_success_timestamp_seconds) > 26 * 3600
+        labels:
+          severity: critical
+        annotations:
+          summary: 'Limpeza "{{ $labels.phase }}" sem concluir há {{ $value | humanizeDuration }}'
+          description: 'As limpezas rodam todo dia. Sem elas, dados vencidos, inclusive pessoais, continuam no banco: verifique o worker, o Redis e os erros da fase nos logs.'
+
       - alert: MaintenanceSchedulerStalled
         expr: increase(outbox_cron_runs_total{phase="five_min_sweep"}[30m]) == 0
         for: 15m
@@ -343,6 +345,60 @@ groups:
         annotations:
           summary: 'Latência p95 alta no provedor {{ $labels.provider }} ({{ $labels.layer }})'
           description: 'O p95 da latência do provedor {{ $labels.provider }} na camada {{ $labels.layer }} está acima de 3s há 10 minutos.'
+
+  # ---------------------------------------------------------------------------
+  # Inscrição consentida no Constant Contact (lista ApologetIA). Runbook:
+  # docs/constant-contact.md. Os rótulos são conjuntos fechados (outcome, reason,
+  # kind) — nunca e-mail, id ou mensagem do provedor.
+  - name: marketing-signup
+    rules:
+      # Estados vêm do Postgres (lidos a cada 5 min por cada worker), por isso o max.
+      - alert: MarketingQueueBlocked
+        expr: max by (reason) (marketing_queue_blocked) == 1
+        labels:
+          severity: critical
+        annotations:
+          summary: 'Inscrições no Constant Contact paradas: {{ $labels.reason }}'
+          description: 'Credencial recusada, lista errada ou configuração inválida. Nada se perde: as inscrições esperam até alguém corrigir. Veja "Quando o alerta chega" em docs/constant-contact.md.'
+
+      - alert: ConstantContactTokenNotRenewed
+        expr: max(constant_contact_token_age_seconds) > 36 * 3600
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'Tokens do Constant Contact sem renovação há {{ $value | humanizeDuration }}'
+          description: 'A varredura renova cerca de uma vez por dia. Sem renovação, as inscrições param quando o token atual vencer. Veja docs/constant-contact.md.'
+
+      # O "unless … offset" pega a primeira ocorrência: increase() vale 0 quando a série nasce em 1.
+      - alert: MarketingSignupDied
+        expr: |
+          increase(marketing_signup_outcomes_total{outcome="dead"}[1h]) > 0
+            or (marketing_signup_outcomes_total{outcome="dead"} > 0
+                unless marketing_signup_outcomes_total{outcome="dead"} offset 1h)
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Uma inscrição de marketing desistiu ({{ $labels.reason }})'
+          description: 'Veja quais com "marketing:queue list dead" e, corrigida a causa, use "retry" ou "retry-dead". São apagadas após 30 dias. Veja docs/constant-contact.md.'
+
+      - alert: MarketingSignupOverdue
+        expr: max(marketing_signup_overdue_seconds) > 3600
+        # Cada worker mostra por 5 min o que leu: 10 min exigem que uma leitura nova confirme o atraso.
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Inscrição de marketing vencida há {{ $value | humanizeDuration }} com a fila aberta'
+          description: 'A fila está aberta e ninguém entregou: verifique o worker e o Redis, ou se há mais inscrições do que o limite de velocidade permite.'
+
+      - alert: MarketingQueueForgottenPaused
+        expr: max(marketing_queue_paused_by_hand_seconds) > 24 * 3600
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Fila de inscrições pausada à mão há mais de 24 h'
+          description: 'As inscrições continuam sendo salvas, mas nada é entregue até "marketing:queue resume".'
 
   # ---------------------------------------------------------------------------
   - name: host

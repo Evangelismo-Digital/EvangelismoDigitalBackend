@@ -1,3 +1,9 @@
+/**
+ * Operator command for the outbox events that failed for good.
+ *
+ *   npm run outbox:triage -- list            # local
+ *   node dist/outbox-triage.js list          # inside the production container
+ */
 import { DatabaseContext } from '../src/infra/database/prisma/helpers/database-context'
 import { PrismaOutboxRepository } from '../src/infra/outbox/repositories/prisma-outbox-event.repository'
 import { PrismaErrorMapper } from '../src/infra/database/prisma/utils/prisma-error-mapper'
@@ -63,11 +69,19 @@ async function main() {
       }
       console.log(`${result.value} eventos FAILED com mais de ${days} dias removidos da base.`)
     } else {
-      console.log('Uso: npx tsx scripts/outbox-triage.ts [list | retry <publicId> | retry-all | purge-failed [days]]')
+      console.log('Uso: outbox-triage [list | retry <publicId> | retry-all | purge-failed [days]]')
     }
   } finally {
     await closeOutboxDispatchQueue()
   }
 }
 
+// Explicit: the application's database pool keeps idle connections, and with them the process, open.
 void main()
+  .catch((error: unknown) => {
+    console.error('Falha:', error instanceof Error ? error.message : error)
+    process.exitCode = 1
+  })
+  .finally(() => {
+    process.exit()
+  })

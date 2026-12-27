@@ -24,6 +24,10 @@ exclude:
     - '**/*.regression.spec.ts'
     - test/**
     - prisma/vitest-environment-prisma/**
+    # Test code without the .spec name: scenarios shared by two specs (sample
+    # @example.com people) and the fake servers they talk to, plain HTTP on loopback.
+    - '**/*.contract.ts'
+    - src/testing/**
     # The security regression suite's attack toolkit (test code: the fixed login
     # secret of its throwaway test accounts).
     - src/security/**

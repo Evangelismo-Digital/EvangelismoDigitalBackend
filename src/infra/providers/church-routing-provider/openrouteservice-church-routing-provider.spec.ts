@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { ProviderFailureError } from '@common/errors/infrastructure/provider-failure-error'
 
 const { mockedPost } = vi.hoisted(() => ({ mockedPost: vi.fn() }))
 
@@ -204,24 +205,20 @@ describe('OpenRouteServiceChurchRoutingProvider', () => {
       ['no body at all', undefined],
       ['no rows', []],
       ['a missing first row', [undefined]],
-    ])('marks every destination unreachable when the matrix has %s', async (_label, distances) => {
+    ])('fails, so the next provider is asked, when the matrix has %s', async (_label, distances) => {
       if (distances === undefined) {
         mockedPost.mockResolvedValueOnce({ status: 200, data: undefined })
       } else {
         answer(distances)
       }
 
-      const results = await rawProvider().fetchRawDistances(origin, three)
-
-      expect(results).toEqual(three.map(() => ({ distance: null, status: 404 })))
+      await expect(rawProvider().fetchRawDistances(origin, three)).rejects.toBeInstanceOf(ProviderFailureError)
     })
 
-    it('marks every destination unreachable when the body has no distances field', async () => {
+    it('fails, so the next provider is asked, when the body has no distances field', async () => {
       mockedPost.mockResolvedValueOnce({ status: 200, data: {} })
 
-      const results = await rawProvider().fetchRawDistances(origin, [three[0]])
-
-      expect(results).toEqual([{ distance: null, status: 404 }])
+      await expect(rawProvider().fetchRawDistances(origin, [three[0]])).rejects.toBeInstanceOf(ProviderFailureError)
     })
   })
 })

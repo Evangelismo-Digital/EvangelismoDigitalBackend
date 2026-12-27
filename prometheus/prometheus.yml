@@ -22,9 +22,12 @@ scrape_configs:
         regex: 'nodejs_gc_duration_seconds_bucket'
         action: drop
 
+  # Um alvo por contêiner: com `--scale fastify-worker=2`, um alvo fixo leria ora um, ora outro.
   - job_name: 'fastify-worker'
-    static_configs:
-      - targets: ['fastify-worker:9092']
+    dns_sd_configs:
+      - names: ['fastify-worker']
+        type: A
+        port: 9092
     metric_relabel_configs:
       - source_labels: [__name__]
         regex: 'nodejs_gc_duration_seconds_bucket'

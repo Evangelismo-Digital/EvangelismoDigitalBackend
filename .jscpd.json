@@ -9,6 +9,7 @@
     "**/*.spec.ts",
     "**/*.spec.mts",
     "**/*.contract.ts",
+    "**/src/testing/**",
     "**/load-test/**",
     "**/generated/**",
     "**/node_modules/**",

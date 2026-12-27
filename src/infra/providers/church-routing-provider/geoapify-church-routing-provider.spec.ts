@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { ProviderFailureError } from '@common/errors/infrastructure/provider-failure-error'
 
 const { mockedPost } = vi.hoisted(() => ({ mockedPost: vi.fn() }))
 
@@ -224,12 +225,10 @@ describe('GeoapifyChurchRoutingProvider', () => {
       ['no sources_to_targets field', {}],
       ['no rows', { sources_to_targets: [] }],
       ['a missing first row', { sources_to_targets: [undefined] }],
-    ])('marks every destination unreachable when the matrix has %s', async (_label, data) => {
+    ])('fails, so the next provider is asked, when the matrix has %s', async (_label, data) => {
       mockedPost.mockResolvedValueOnce({ status: 200, data })
 
-      const results = await rawProvider().fetchRawDistances(origin, three)
-
-      expect(results).toEqual(three.map(() => ({ distance: null, status: 404 })))
+      await expect(rawProvider().fetchRawDistances(origin, three)).rejects.toBeInstanceOf(ProviderFailureError)
     })
   })
 })

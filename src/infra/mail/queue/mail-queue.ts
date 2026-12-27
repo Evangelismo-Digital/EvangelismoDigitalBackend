@@ -24,8 +24,11 @@ export function getMailQueue(): Queue<IOutboxDispatchData> {
           delay: WORKER_CONSTANTS.QUEUE.BACKOFF_DELAY_MS,
           jitter: WORKER_CONSTANTS.QUEUE.BACKOFF_JITTER,
         },
-        removeOnComplete: WORKER_CONSTANTS.MAIL.REMOVE_ON_COMPLETE,
-        removeOnFail: WORKER_CONSTANTS.MAIL.REMOVE_ON_FAIL,
+        // A job carries the event's id and the whole message. Kept after it ended, it would
+        // make BullMQ ignore every later dispatch of that event (MAIL-01) and hold personal
+        // data: Postgres keeps the events that failed for good.
+        removeOnComplete: true,
+        removeOnFail: true,
       },
     })
 

@@ -1,4 +1,4 @@
-import { Counter } from 'prom-client'
+import { Counter, Gauge } from 'prom-client'
 import { getRegistry } from './index'
 
 const registry = getRegistry()
@@ -80,6 +80,16 @@ export const collectMetricsOutboxCronFailures = registry
       name: 'outbox_cron_failures_total',
       help: 'Maintenance phase failures by phase and outcome (retrying | exhausted)',
       labelNames: ['phase', 'outcome'],
+      registers: [registry],
+    })
+  : null
+
+/** Starts at the boot of the worker, so a phase that never finishes is noticed too. */
+export const collectMetricsMaintenanceLastSuccess = registry
+  ? new Gauge({
+      name: 'maintenance_phase_last_success_timestamp_seconds',
+      help: 'When each maintenance phase last finished without error, or when the worker started',
+      labelNames: ['phase'],
       registers: [registry],
     })
   : null

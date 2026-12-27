@@ -24,7 +24,7 @@ describe('AuthenticationAuditUseCase', () => {
 
   beforeEach(() => {
     vi.clearAllMocks()
-    repository = { create: vi.fn() }
+    repository = { create: vi.fn(), deleteOlderThan: vi.fn() }
   })
 
   it('grava o registro de auditoria com sucesso, sem logar ou capturar no Sentry', async () => {

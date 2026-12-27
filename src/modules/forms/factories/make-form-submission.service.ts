@@ -6,6 +6,10 @@ import { TransactionalUseCaseDecorator } from '@common/decorators/transactional-
 import { FormsSubmissionUseCase } from '@modules/forms/services/forms-submission.service'
 import { PrismaErrorMapper } from '@infra/database/prisma/utils/prisma-error-mapper'
 import { formsPrismaErrorMapping } from '@modules/forms/repositories/errors/forms-prisma-error-mapping'
+import { PrismaMarketingConsentRepository } from '@modules/marketing/repositories/prisma-marketing-consent.repository'
+import { MarketingConsentRecorder } from '@modules/marketing/services/marketing-consent-recorder.service'
+import { resolveMarketingListId } from '@infra/providers/constant-contact/constant-contact-config'
+import { env } from '@config/env/index'
 import {
   outboxDomainPrismaErrorMapping,
   outboxInfraPrismaErrorMapping,
@@ -27,9 +31,16 @@ export function makeFormSubmissionUseCase() {
   // 4. Infraestrutura (Publisher usa o repositório de outbox)
   const notificationPublisher = new OutboxEventUseCase(outboxRepository)
 
-  // 5. Use Case Puro (Regra de Negócio)
-  const useCase = new FormsSubmissionUseCase(formsRepository, notificationPublisher)
+  // 5. Consentimento de marketing, na mesma transação do formulário
+  const consentRepository = new PrismaMarketingConsentRepository(dbContext)
+  const consentRecorder = new MarketingConsentRecorder(consentRepository, resolveMarketingListId(env))
 
-  // 6. Decoração (Envolve o Use Case na Transação)
+  // 6. Use Case Puro (Regra de Negócio)
+  const useCase = new FormsSubmissionUseCase(formsRepository, notificationPublisher, {
+    notificationEmailsEnabled: env.FORMS_NOTIFICATION_EMAILS_ENABLED,
+    consentRecorder,
+  })
+
+  // 7. Decoração (Envolve o Use Case na Transação)
   return new TransactionalUseCaseDecorator(useCase, dbContext)
 }

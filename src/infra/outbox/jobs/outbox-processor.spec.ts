@@ -432,13 +432,11 @@ describe('OutboxProcessor', () => {
       expect(mockRelease).not.toHaveBeenCalled()
     })
 
-    it('falha ao buscar pendentes: loga, captura no Sentry e libera o lock', async () => {
+    it('falha ao buscar pendentes: sobe para o worker, que repete e alerta, e libera o lock', async () => {
       repository.shouldFailOn.findPending = true
 
-      await processor.processPendingEvents()
+      await expect(processor.processPendingEvents()).rejects.toBeInstanceOf(InfrastructureError)
 
-      expect(logger.error).toHaveBeenCalledWith(expect.anything(), OUTBOX_LOGS.PENDING_FETCH_ERROR)
-      expect(mockCaptureError).toHaveBeenCalledWith(expect.anything())
       expect(mockRelease).toHaveBeenCalledOnce()
     })
 
@@ -474,14 +472,12 @@ describe('OutboxProcessor', () => {
       expect(repository.items[1].status).toBe(IOutboxEventStatus.SENDING)
     })
 
-    it('erro inesperado no loop (renew rejeita): loga erro crítico, captura no Sentry e ainda libera o lock', async () => {
+    it('erro inesperado no loop (renew rejeita): sobe para o worker e ainda libera o lock', async () => {
       await createEvent(repository)
       mockRenew.mockRejectedValueOnce(new Error('conexão perdida'))
 
-      await processor.processPendingEvents()
+      await expect(processor.processPendingEvents()).rejects.toThrow('conexão perdida')
 
-      expect(logger.error).toHaveBeenCalledWith(expect.anything(), OUTBOX_LOGS.CRITICAL_LOOP_ERROR)
-      expect(mockCaptureError).toHaveBeenCalledWith(expect.anything())
       expect(mockRelease).toHaveBeenCalledOnce()
     })
   })
@@ -520,26 +516,22 @@ describe('OutboxProcessor', () => {
       expect(limit).toBe(OUTBOX_CONSTANTS.THRESHOLDS.STUCK_FETCH_LIMIT)
     })
 
-    it('falha ao buscar travados: loga, captura no Sentry e libera o lock', async () => {
+    it('falha ao buscar travados: sobe para o worker, que repete e alerta, e libera o lock', async () => {
       repository.shouldFailOn.findStuck = true
 
-      await processor.processStuckSendingEvents()
+      await expect(processor.processStuckSendingEvents()).rejects.toBeInstanceOf(InfrastructureError)
 
-      expect(logger.error).toHaveBeenCalledWith(expect.anything(), OUTBOX_LOGS.STUCK_FETCH_ERROR)
-      expect(mockCaptureError).toHaveBeenCalledWith(expect.anything())
       expect(mockRelease).toHaveBeenCalledOnce()
     })
 
-    it('erro inesperado no loop de recuperação (renew rejeita): loga CRITICAL_RECOVERY_ERROR, captura no Sentry e ainda libera o lock', async () => {
+    it('erro inesperado no loop de recuperação (renew rejeita): sobe para o worker e ainda libera o lock', async () => {
       const stuck = await createEvent(repository)
       await repository.updateStatus(stuck.publicId, IOutboxEventStatus.SENDING)
       repository.items[0].sendingAt = new Date(Date.now() - 2 * OUTBOX_CONSTANTS.THRESHOLDS.STUCK_SENDING_MS)
       mockRenew.mockRejectedValueOnce(new Error('conexão perdida'))
 
-      await processor.processStuckSendingEvents()
+      await expect(processor.processStuckSendingEvents()).rejects.toThrow('conexão perdida')
 
-      expect(logger.error).toHaveBeenCalledWith(expect.anything(), OUTBOX_LOGS.CRITICAL_RECOVERY_ERROR)
-      expect(mockCaptureError).toHaveBeenCalledWith(expect.anything())
       expect(mockRelease).toHaveBeenCalledOnce()
     })
 

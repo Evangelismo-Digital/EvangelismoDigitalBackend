@@ -79,6 +79,7 @@ export enum EnumProviderConfig {
   LOCATION_IQ_GEOCODING = 'locationIqGeocodingProvider',
   OPENROUTESERVICE_ROUTING = 'openRouteServiceRoutingProvider',
   GEOAPIFY_ROUTING = 'geoapifyRoutingProvider',
+  CONSTANT_CONTACT_API = 'constantContactApi',
 }
 
 /**
@@ -152,6 +153,12 @@ export class RedisRateLimiter {
     // mirrored here — Geoapify answers 429 once it is spent, which is RETRYABLE.
     [EnumProviderConfig.GEOAPIFY_ROUTING]: {
       points: 5,
+      windowSeconds: 1,
+    },
+    // Constant Contact's documented default per API key: 4 requests/second, shared
+    // by every worker AND every other consumer of the key — hence global here.
+    [EnumProviderConfig.CONSTANT_CONTACT_API]: {
+      points: 4,
       windowSeconds: 1,
     },
   }

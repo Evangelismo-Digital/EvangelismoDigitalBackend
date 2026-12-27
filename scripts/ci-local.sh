@@ -126,19 +126,20 @@ npx prisma migrate diff \
   --to-schema ./prisma/schema.prisma \
   --exit-code
 
-npx prisma migrate deploy
-
+# The suites create and migrate their own database (evangelismodigital_test), so
+# the development one is never touched. The smoke test below uses it too.
 # Same explicit project allowlist as ci.yml (see comment there for why the
 # flaky e2e-api-providers-fallback-strategy and redundant e2e-users are absent).
 npx vitest run --coverage \
   --project=unit-core --project=unit-providers-helpers \
   --project=unit-env --project=unit-errors --project=unit-use-cases --project=unit-churches \
   --project=unit-users --project=unit-messaging --project=unit-forms \
+  --project=unit-marketing --project=unit-constant-contact-provider \
   --project=unit-geo-provider --project=unit-address-provider --project=unit-http \
   --project=unit-http-users --project=unit-church-routing-provider --project=unit-lib \
   --project=unit-resilient-cache --project=unit-rate-limiter --project=unit-repositories \
   --project=integration-cache --project=integration-jobs \
-  --project=integration-repositories --project=e2e \
+  --project=integration-repositories --project=integration --project=e2e \
   --project=acceptance --project=security \
   --coverage.reporter=json-summary \
   --coverage.reporter=json \
@@ -182,7 +183,7 @@ stage_done 'Security findings'
 stage 'Build verification — tsup (mirrors job: build)'
 # dist/ is tracked in git; build into a gitignored scratch dir so a
 # verification build never dirties the working tree mid-push.
-npx tsup src/server.ts src/worker.ts --format cjs --clean --out-dir .ci-local/dist
+npx tsup --entry.server src/server.ts --entry.worker src/worker.ts --entry.marketing-queue src/marketing-queue.ts --entry.outbox-triage scripts/outbox-triage.ts --format cjs --clean --out-dir .ci-local/dist
 stage_done 'Build verification'
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -230,7 +231,7 @@ stage 'Snyk — open source, code, container (mirrors job: snyk + docker)'
 # warns and moves on, exactly as in CI (scripts/ci/snyk.sh).
 bash scripts/ci/snyk.sh open-source test --severity-threshold=high
 bash scripts/ci/snyk.sh code code test --severity-threshold=high
-bash scripts/ci/snyk.sh container container test evangelismo-digital-backend:local-ci --file=Dockerfile --severity-threshold=high
+bash scripts/ci/snyk.sh container container test evangelismo-digital-backend:local-ci --file=Dockerfile --severity-threshold=high --policy-path=.snyk
 stage_done 'Snyk'
 
 # ─────────────────────────────────────────────────────────────────────────────

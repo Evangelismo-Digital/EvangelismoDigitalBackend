@@ -7,6 +7,7 @@ const pool = new Pool({
   max: env.DB_POOL_MAX,
   min: env.DB_POOL_MIN,
   connectionTimeoutMillis: env.DB_CONNECTION_TIMEOUT,
+  query_timeout: env.DB_QUERY_TIMEOUT,
   idleTimeoutMillis: env.DB_IDLE_TIMEOUT,
 })
 

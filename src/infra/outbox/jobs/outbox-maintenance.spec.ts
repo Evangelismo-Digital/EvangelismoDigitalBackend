@@ -105,37 +105,30 @@ describe('OutboxMaintenance', () => {
       expect(mockRelease).not.toHaveBeenCalled()
     })
 
-    it('falha do repositório: loga, captura no Sentry e libera o lock', async () => {
+    it('falha do repositório: sobe para o worker, que repete e alerta, e libera o lock', async () => {
       const infraError = new InfraTestError()
       repository.deleteExpired.mockResolvedValueOnce(err(infraError))
 
-      await maintenance.sweepExpiredEvents()
+      await expect(maintenance.sweepExpiredEvents()).rejects.toBe(infraError)
 
-      expect(logger.error).toHaveBeenCalledWith({ error: infraError }, OUTBOX_LOGS.EXPIRY_SWEEP_ERROR)
-      expect(mockCaptureError).toHaveBeenCalledWith(infraError)
       expect(mockRelease).toHaveBeenCalledOnce()
     })
 
-    it('falha do repositório no meio dos lotes: para o loop, loga, captura e libera o lock', async () => {
+    it('falha do repositório no meio dos lotes: para o loop, sobe para o worker e libera o lock', async () => {
       const infraError = new InfraTestError()
       repository.deleteExpired.mockResolvedValueOnce(ok(BATCH)).mockResolvedValueOnce(err(infraError))
 
-      await maintenance.sweepExpiredEvents()
+      await expect(maintenance.sweepExpiredEvents()).rejects.toBe(infraError)
 
       expect(repository.deleteExpired).toHaveBeenCalledTimes(2)
-      expect(logger.error).toHaveBeenCalledWith({ error: infraError }, OUTBOX_LOGS.EXPIRY_SWEEP_ERROR)
-      expect(mockCaptureError).toHaveBeenCalledWith(infraError)
-      // o que já foi varrido antes da falha ainda é reportado
-      expect(logger.info).toHaveBeenCalledWith({ deleted: BATCH }, OUTBOX_LOGS.EXPIRY_SWEEP_DELETED)
       expect(mockRelease).toHaveBeenCalledOnce()
     })
 
-    it('rejeição inesperada: loga, captura e ainda libera o lock', async () => {
+    it('rejeição inesperada: sobe para o worker e ainda libera o lock', async () => {
       repository.deleteExpired.mockRejectedValueOnce(new Error('estouro'))
 
-      await expect(maintenance.sweepExpiredEvents()).resolves.toBeUndefined()
+      await expect(maintenance.sweepExpiredEvents()).rejects.toThrow('estouro')
 
-      expect(mockCaptureError).toHaveBeenCalledOnce()
       expect(mockRelease).toHaveBeenCalledOnce()
     })
   })
@@ -247,32 +240,23 @@ describe('OutboxMaintenance', () => {
       expect(repository.deleteOlderThan).not.toHaveBeenCalled()
     })
 
-    it('falha do repositório no meio dos lotes: para o loop, loga, captura e libera o lock', async () => {
+    it('falha do repositório no meio dos lotes: para o loop, sobe para o worker e libera o lock', async () => {
       const infraError = new InfraTestError()
       repository.deleteOlderThan
         .mockResolvedValueOnce(ok({ deleted: BATCH, byStatus: { [IOutboxEventStatus.FAILED]: BATCH } }))
         .mockResolvedValueOnce(err(infraError))
 
-      await maintenance.purgeOldEvents()
+      await expect(maintenance.purgeOldEvents()).rejects.toBe(infraError)
 
       expect(repository.deleteOlderThan).toHaveBeenCalledTimes(2)
-      expect(logger.error).toHaveBeenCalledWith({ error: infraError }, OUTBOX_LOGS.RETENTION_ERROR)
-      expect(mockCaptureError).toHaveBeenCalledWith(infraError)
-      // o que já foi purgado antes da falha ainda é reportado
-      expect(logger.info).toHaveBeenCalledWith(
-        { deleted: BATCH, byStatus: { [IOutboxEventStatus.FAILED]: BATCH } },
-        OUTBOX_LOGS.RETENTION_PURGED,
-      )
       expect(mockRelease).toHaveBeenCalledOnce()
     })
 
-    it('rejeição inesperada (renew rejeita): loga, captura e ainda libera o lock', async () => {
+    it('rejeição inesperada (renew rejeita): sobe para o worker e ainda libera o lock', async () => {
       mockRenew.mockRejectedValueOnce(new Error('conexão perdida'))
 
-      await expect(maintenance.purgeOldEvents()).resolves.toBeUndefined()
+      await expect(maintenance.purgeOldEvents()).rejects.toThrow('conexão perdida')
 
-      expect(logger.error).toHaveBeenCalledWith(expect.anything(), OUTBOX_LOGS.RETENTION_ERROR)
-      expect(mockCaptureError).toHaveBeenCalledOnce()
       expect(mockRelease).toHaveBeenCalledOnce()
     })
   })
@@ -332,26 +316,21 @@ describe('OutboxMaintenance', () => {
       expect(repository.deleteFailedOlderThan).not.toHaveBeenCalled()
     })
 
-    it('falha do repositório no meio dos lotes: para o loop, loga, captura e libera o lock', async () => {
+    it('falha do repositório no meio dos lotes: para o loop, sobe para o worker e libera o lock', async () => {
       const infraError = new InfraTestError()
       repository.deleteFailedOlderThan.mockResolvedValueOnce(ok(BATCH)).mockResolvedValueOnce(err(infraError))
 
-      await maintenance.purgeFailedEvents()
+      await expect(maintenance.purgeFailedEvents()).rejects.toBe(infraError)
 
       expect(repository.deleteFailedOlderThan).toHaveBeenCalledTimes(2)
-      expect(logger.error).toHaveBeenCalledWith({ error: infraError }, OUTBOX_LOGS.FAILED_PURGE_ERROR)
-      expect(mockCaptureError).toHaveBeenCalledWith(infraError)
-      expect(logger.info).toHaveBeenCalledWith({ deleted: BATCH }, OUTBOX_LOGS.FAILED_PURGED)
       expect(mockRelease).toHaveBeenCalledOnce()
     })
 
-    it('rejeição inesperada: loga, captura e ainda libera o lock', async () => {
+    it('rejeição inesperada: sobe para o worker e ainda libera o lock', async () => {
       repository.deleteFailedOlderThan.mockRejectedValueOnce(new Error('banco indisponível'))
 
-      await expect(maintenance.purgeFailedEvents()).resolves.toBeUndefined()
+      await expect(maintenance.purgeFailedEvents()).rejects.toThrow('banco indisponível')
 
-      expect(logger.error).toHaveBeenCalledWith(expect.anything(), OUTBOX_LOGS.FAILED_PURGE_ERROR)
-      expect(mockCaptureError).toHaveBeenCalledOnce()
       expect(mockRelease).toHaveBeenCalledOnce()
     })
   })

@@ -5,8 +5,7 @@ import { EnumProviderConfig } from '@infra/rate-limiter/redis-rate-limiter'
 import { RoutingProfile } from '@common/types/routing-profile/routing-profile-enum'
 import { IRawChurchRoutingProvider } from '@infra/providers/interfaces/raw-providers.interface'
 import { OPENROUTESERVICE_CONFIG } from '@common/messages/constants/providers/openrouteservice'
-import { UPSTREAM_STATUS } from '@common/constants/upstream-http-status'
-import { acceptsMatrixStatus, allUnreachable, readDistanceRow } from './routing-matrix'
+import { acceptsMatrixStatus, readMatrixRow } from './routing-matrix'
 
 interface OpenRouteServiceChurchRoutingProviderConfig {
   /** Matrix base URL; the ORS profile is appended per request. */
@@ -101,12 +100,7 @@ export class OpenRouteServiceChurchRoutingProvider implements IRawChurchRoutingP
     signal?: AbortSignal,
   ): Promise<RouteDistanceResult[]> {
     const response = await this.postMatrix(origin, destinations, profile, signal)
-    const row = response.data?.distances?.at(0)
 
-    if (response.status === UPSTREAM_STATUS.NOT_FOUND || !row) {
-      return allUnreachable(destinations.length)
-    }
-
-    return readDistanceRow(row, destinations.length)
+    return readMatrixRow(response.status, response.data?.distances?.[0], destinations.length)
   }
 }

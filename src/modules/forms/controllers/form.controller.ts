@@ -4,6 +4,8 @@ import { formsSchema } from '@modules/forms/dto/forms.dto'
 import { makeFormSubmissionUseCase } from '@modules/forms/factories/make-form-submission.service'
 import { logger } from '@infra/logger'
 import { enqueueOutboxDispatch } from '@infra/outbox/queue/outbox-dispatch-queue'
+import { FormAlreadyExistsError } from '@modules/forms/errors/form-already-exists-error'
+import { ringMarketingWorker } from '@modules/marketing/jobs/marketing-signup-queue'
 import { isErr } from '@common/utils/result'
 import { HttpErrorMapper } from '@common/filters/http-error-mapper'
 import { HTTP_STATUS } from '@common/constants/http-status'
@@ -26,11 +28,22 @@ export async function formSubmission(request: ZodRequest<{ body: typeof formsSch
     return HttpErrorMapper.map(result.error, reply)
   }
 
+  // Depois do commit e sem esperar: a inscrição já está salva, e a varredura cobre
+  // um aviso perdido. Vale também para quem já enviou o formulário antes.
+  if (result.value.marketingSignup) {
+    void ringMarketingWorker(result.value.marketingSignup)
+  }
+
+  if (result.value.kind === 'already_submitted') {
+    return HttpErrorMapper.map(new FormAlreadyExistsError(), reply)
+  }
+
   // 5. Sucesso
   const { sanitizedFormSubmission, outboxEvent } = result.value
 
-  // Fire-and-forget: enqueueOutboxDispatch catches and logs its own failures internally.
-  void enqueueOutboxDispatch(outboxEvent)
+  if (outboxEvent) {
+    void enqueueOutboxDispatch(outboxEvent)
+  }
 
   logger.info({ sanitizedFormSubmission }, 'Formulário recebido com sucesso')
 

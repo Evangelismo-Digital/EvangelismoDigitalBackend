@@ -29,13 +29,12 @@ export function requireStringField(value: unknown, fieldName: string): Result<st
 /**
  * A field that may be absent, but must be a string if present.
  *
- * Absent collapses to `''` rather than `undefined` because every consumer is a
- * template that interpolates it.
+ * `null` is absent too: that is how the form stores a field left out. Absent
+ * collapses to `''` because every consumer is a template that interpolates it.
  */
 export function optionalStringField(value: unknown, fieldName: string): Result<string, AppError> {
-  if (value === undefined || typeof value === 'string') {
-    return ok((value as string) || '')
-  }
+  if (value === undefined || value === null) return ok('')
+  if (typeof value === 'string') return ok(value)
 
   return err(new InvalidFormPayloadError(fieldName))
 }

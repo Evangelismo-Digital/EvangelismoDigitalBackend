@@ -4,19 +4,28 @@ import { OutboxMaintenance } from './outbox-maintenance'
 import { AnalyticsRetention } from './analytics-retention'
 import { logger } from '@infra/logger'
 import { captureError } from '@infra/sentry/capture'
-import { collectMetricsOutboxCronRuns, collectMetricsOutboxCronFailures } from '@infra/metrics/outbox-metrics'
+import {
+  collectMetricsMaintenanceLastSuccess,
+  collectMetricsOutboxCronRuns,
+  collectMetricsOutboxCronFailures,
+} from '@infra/metrics/outbox-metrics'
 import { QUEUE } from '@common/messages/constants/queue/queue'
 import { OUTBOX_LOGS } from '@common/messages/constants/logs/outbox'
 import { ANALYTICS_LOGS } from '@common/messages/constants/analytics/analytics'
 import { WORKER_CONSTANTS } from '@common/messages/constants/workers/workers'
 import { createWorkerConnection } from '@infra/redis/clients/clients'
 import { attachRedisLogger } from '@infra/redis/connections/redis-bullMQ-connection'
+import { logWorkerErrors } from '@infra/redis/connections/log-worker-errors'
 import { IMaintenanceJobData } from '@infra/outbox/interfaces/maintenance-job-data.interface'
 
 export interface MaintenanceDeps {
   processor: OutboxProcessor
   maintenance: OutboxMaintenance
   analyticsRetention: AnalyticsRetention
+  /** Login records older than 6 months and unused password-reset links. */
+  loginData: { eraseOldLoginRecords(): Promise<void>; clearExpiredResetLinks(): Promise<void> }
+  /** Constant Contact signups: renews the tokens, rings for forgotten signups, erases finished ones. */
+  marketing?: { sweep(): Promise<void>; eraseFinished(): Promise<void> }
 }
 
 /** Uma fase do job: o rótulo da métrica, o trabalho e como relatar a falha. */
@@ -34,8 +43,8 @@ type MaintenanceJob = Job<IMaintenanceJobData>
  * Varredura de 5 min: expira ANTES de processar pendentes, para que um PENDING
  * recém-expirado seja deletado e não despachado (link morto nunca é enviado).
  */
-function fiveMinSweepPhases({ processor, maintenance }: MaintenanceDeps): Phase[] {
-  return [
+function fiveMinSweepPhases({ processor, maintenance, marketing }: MaintenanceDeps): Phase[] {
+  const phases: Phase[] = [
     {
       name: 'five_min_sweep',
       run: () => maintenance.sweepExpiredEvents(),
@@ -47,6 +56,17 @@ function fiveMinSweepPhases({ processor, maintenance }: MaintenanceDeps): Phase[
       errorMessage: OUTBOX_LOGS.FIVE_MIN_SWEEP_PENDING_ERROR,
     },
   ]
+
+  if (marketing) {
+    phases.push({
+      name: 'marketing_recovery',
+      run: () => marketing.sweep(),
+      errorMessage: 'Falha na recuperação de inscrições de marketing',
+      sentryContext: { phase: 'marketing_recovery' },
+    })
+  }
+
+  return phases
 }
 
 /**
@@ -72,14 +92,34 @@ function midnightScanPhases({ processor }: MaintenanceDeps): Phase[] {
   ]
 }
 
-function retentionPurgePhases({ maintenance }: MaintenanceDeps): Phase[] {
-  return [
+function retentionPurgePhases({ maintenance, loginData, marketing }: MaintenanceDeps): Phase[] {
+  const phases: Phase[] = [
     {
       name: 'retention_purge',
       run: () => maintenance.purgeOldEvents(),
       errorMessage: OUTBOX_LOGS.RETENTION_CRON_ERROR,
     },
+    {
+      name: 'login_records_purge',
+      run: () => loginData.eraseOldLoginRecords(),
+      errorMessage: 'Falha ao apagar registros de login antigos',
+    },
+    {
+      name: 'reset_links_cleanup',
+      run: () => loginData.clearExpiredResetLinks(),
+      errorMessage: 'Falha ao apagar links de redefinição de senha vencidos',
+    },
   ]
+
+  if (marketing) {
+    phases.push({
+      name: 'marketing_erase_finished',
+      run: () => marketing.eraseFinished(),
+      errorMessage: 'Falha ao apagar inscrições de marketing finalizadas',
+    })
+  }
+
+  return phases
 }
 
 function analyticsRetentionPhases({ analyticsRetention }: MaintenanceDeps): Phase[] {
@@ -118,6 +158,10 @@ const PHASE_BUILDERS = new Map<string, (deps: MaintenanceDeps) => Phase[]>([
   [QUEUE.JOBS.FAILED_JOBS_CLEANUP, failedJobsCleanupPhases],
 ])
 
+function markFinished({ name }: Phase): void {
+  collectMetricsMaintenanceLastSuccess?.set({ phase: name }, Date.now() / 1000)
+}
+
 function phasesFor(jobName: string, deps: MaintenanceDeps): Phase[] {
   return PHASE_BUILDERS.get(jobName)?.(deps) ?? []
 }
@@ -142,6 +186,7 @@ async function runPhase(phase: Phase, job: MaintenanceJob): Promise<{ error: unk
 
   try {
     await phase.run()
+    markFinished(phase)
 
     if (phase.onSuccess) {
       logger.info(phase.onSuccess)
@@ -254,6 +299,9 @@ export function startMaintenanceWorker(deps: MaintenanceDeps): Worker<IMaintenan
     connection: workerConnection,
     concurrency: WORKER_CONSTANTS.MAINTENANCE.CONCURRENCY_LIMIT,
   })
+
+  logWorkerErrors(worker, 'MaintenanceWorker')
+  for (const phasesOf of PHASE_BUILDERS.values()) phasesOf(deps).forEach(markFinished)
 
   logger.info(OUTBOX_LOGS.MAINTENANCE_WORKER_STARTED)
 

@@ -54,4 +54,6 @@ export interface UsersRepository {
   update(publicId: string, data: UserUpdateInput): Promise<Result<User, AppError>>
   updatePassword(publicId: string, data: UserPasswordUpdateInput): Promise<Result<User, AppError>>
   delete(publicId: string): Promise<Result<User, AppError>>
+  /** Forgets every password-reset token already expired at `now`; answers how many. */
+  clearExpiredResetTokens(now: Date): Promise<Result<number, AppError>>
 }

@@ -3,7 +3,11 @@
  * Covers HTTP validation, the form + outbox write committed in one transaction,
  * the duplicate-email conflict, and transactional rollback on an outbox failure.
  *
- * Opt-in: `npm run test:integration:full` with the compose stack up. Not in CI.
+ * Needs the compose stack up. Runs in CI and before every push (project `integration`).
+ *
+ * The route's own e-mails are muted by default now (FORMS_NOTIFICATION_EMAILS_ENABLED),
+ * so this suite turns them on: what it proves is the e-mail outbox path, which
+ * still exists and is one variable away from production.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import request from 'supertest'
@@ -12,6 +16,7 @@ const { enqueueOutboxDispatch } = vi.hoisted(() => ({ enqueueOutboxDispatch: vi.
 vi.mock('@infra/outbox/queue/outbox-dispatch-queue', () => ({ enqueueOutboxDispatch }))
 
 import { app } from 'app'
+import { env } from '@config/env/index'
 import { prisma } from '@infra/database/prisma'
 import { closeAllRedisConnections } from '@infra/redis/clients/clients'
 import { PrismaOutboxRepository } from '@infra/outbox/repositories/prisma-outbox-event.repository'
@@ -52,7 +57,10 @@ async function wipe() {
   await prisma.outboxEvent.deleteMany({ where: { type: OUTBOX_EVENT_TYPES.FORM_SUBMISSION_CREATED } })
 }
 
+const emailsEnabledBefore = env.FORMS_NOTIFICATION_EMAILS_ENABLED
+
 beforeAll(async () => {
+  env.FORMS_NOTIFICATION_EMAILS_ENABLED = true
   await app.ready()
 })
 
@@ -67,6 +75,7 @@ afterEach(async () => {
 })
 
 afterAll(async () => {
+  env.FORMS_NOTIFICATION_EMAILS_ENABLED = emailsEnabledBefore
   await app.close()
   await closeAllRedisConnections() // rate-limit plugin holds getRedisRateLimit()
   await prisma.$disconnect()
@@ -155,7 +164,8 @@ describe('POST /forms/submit-form (integration, real Postgres)', () => {
   })
 
   it.each([
-    ['name too short', { ...VALID, name: 'ab' }],
+    // The form's minimum is 2 (VALIDATION_LIMITS.FORM_NAME_MIN); 'ab' is now a valid name.
+    ['name too short', { ...VALID, name: 'a' }],
     ['invalid email', { ...VALID, email: 'not-an-email' }],
     ['missing decisaoPorCristo', { name: 'Maria', lastName: 'Souza', email: 'forms-it-x@example.com' }],
     ['invalid phone', { ...VALID, phone: '(20) 1234-5678' }],

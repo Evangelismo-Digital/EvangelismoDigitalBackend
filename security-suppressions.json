@@ -5,5 +5,24 @@
     "line": 1,
     "expires": "2027-01-31T00:00:00Z",
     "justification": "CVE-2026-142201, pg-protocol 1.16.0 (via pg 8.23.0 and @prisma/adapter-pg): a NUL byte in a CONNECTION PARAMETER (database, user, application_name, options) can split the StartupMessage. No fixed version exists yet. NOT REACHABLE: every connection parameter comes from DATABASE_URL in the server's own environment, never from a request; and request input cannot carry NUL anywhere since the reject-nul-characters plugin (400 for any body, query or path containing one). Revisit by 2027-01-31 or when pg-protocol publishes a fix."
+  },
+  {
+    "rule": "javascript/HttpToHttps",
+    "file": "src/infra/providers/constant-contact/oauth-bootstrap.ts",
+    "line": 128,
+    "justification": "One-time OAuth bootstrap callback (scripts/ctct-auth.ts), never part of the deployed service. The listener is bound to the LOOPBACK address only (127.0.0.1 / ::1, enforced by parseLoopbackRedirect and tested), lives for one valid callback or 5 minutes, and serves the registered http://127.0.0.1:<port> redirect URI: RFC 8252 §7.3 specifies plain-http loopback redirects for native apps because the traffic never leaves the machine and no local TLS certificate exists. The authorization code it receives is single-use, bound to a random state, and exchanged over HTTPS."
+  },
+  {
+    "rule": "javascript/NoHardcodedCredentials",
+    "file": "src/modules/marketing/repositories/marketing-consent-repository.contract.ts",
+    "line": 51,
+    "justification": "Test code, not a credential: the flagged value is the fixture address maria@example.com (RFC 2606 reserved domain) passed to repository.create() by the shared repository contract. The file is imported only by *.spec.ts files, so tsup never reaches it and it is not in the published image."
+  },
+  {
+    "rule": "SNYK-JS-AXIOS-24427179",
+    "file": "package-lock.json",
+    "line": 1,
+    "expires": "2027-01-21T00:00:00Z",
+    "justification": "axios 1.22.0: an uppercase or `//` data: URL bypasses the Fetch adapter's maxContentLength pre-check. NOT REACHABLE: no code sets `adapter: 'fetch'` (createHttpClient leaves axios on its Node HTTP adapter, which the advisory states is not affected), and every URL axios receives is built from configuration constants and env, never from request input. No fixed version exists; revisit by 2027-01-21 or when axios publishes one."
   }
 ]

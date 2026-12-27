@@ -5,8 +5,7 @@ import { EnumProviderConfig } from '@infra/rate-limiter/redis-rate-limiter'
 import { RoutingProfile } from '@common/types/routing-profile/routing-profile-enum'
 import { IRawChurchRoutingProvider } from '@infra/providers/interfaces/raw-providers.interface'
 import { GEOAPIFY_CONFIG } from '@common/messages/constants/providers/geoapify'
-import { UPSTREAM_STATUS } from '@common/constants/upstream-http-status'
-import { acceptsMatrixStatus, allUnreachable, readDistanceRow } from './routing-matrix'
+import { acceptsMatrixStatus, readMatrixRow } from './routing-matrix'
 
 interface GeoapifyChurchRoutingProviderConfig {
   /** Route Matrix endpoint; the key travels as the `apiKey` query parameter. */
@@ -51,9 +50,9 @@ function toWaypoint(point: RoutingPoint): { location: [number, number] } {
   return { location: [point.lon, point.lat] }
 }
 
-/** Meters to km, leaving "no route" (null/undefined) as it is. */
-function toKm(meters: number | null | undefined): number | null | undefined {
-  return meters == null ? meters : meters / GEOAPIFY_CONFIG.METERS_PER_KM
+/** Meters to km, leaving "no route" (null) as it is. */
+function toKm(meters: number | null): number | null {
+  return meters === null ? null : meters / GEOAPIFY_CONFIG.METERS_PER_KM
 }
 
 export class GeoapifyChurchRoutingProvider implements IRawChurchRoutingProvider {
@@ -127,15 +126,14 @@ export class GeoapifyChurchRoutingProvider implements IRawChurchRoutingProvider 
     signal?: AbortSignal,
   ): Promise<RouteDistanceResult[]> {
     const response = await this.postMatrix(origin, destinations, profile, signal)
-    const row = response.data?.sources_to_targets?.at(0)
+    const row: unknown = response.data?.sources_to_targets?.[0]
+    const distances = Array.isArray(row)
+      ? (row as (GeoapifyMatrixEntry | undefined)[]).map((entry) => entry?.distance)
+      : row
 
-    if (response.status === UPSTREAM_STATUS.NOT_FOUND || !row) {
-      return allUnreachable(destinations.length)
-    }
-
-    return readDistanceRow(
-      row.map((entry) => toKm(entry?.distance)),
-      destinations.length,
-    )
+    return readMatrixRow(response.status, distances, destinations.length).map(({ distance, status }) => ({
+      distance: toKm(distance),
+      status,
+    }))
   }
 }
