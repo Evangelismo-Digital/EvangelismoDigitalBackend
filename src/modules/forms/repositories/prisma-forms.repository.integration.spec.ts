@@ -5,7 +5,6 @@ import { prisma } from '@infra/database/prisma'
 import { DatabaseContext } from '@infra/database/prisma/helpers/database-context'
 import { PrismaErrorMapper } from '@infra/database/prisma/utils/prisma-error-mapper'
 import { FormAlreadyExistsError } from '@modules/forms/errors/form-already-exists-error'
-import { FormNotFoundError } from '@modules/forms/errors/form-not-found-error'
 import { formsPrismaErrorMapping } from './errors/forms-prisma-error-mapping'
 import { describeFormsRepositoryContract } from './forms-repository.contract'
 import { PrismaFormsRepository } from './prisma-forms.repository'
@@ -44,11 +43,5 @@ describe('what the database guarantees', () => {
       FormAlreadyExistsError,
     ])
     expect(await prisma.formSubmission.count()).toBe(1)
-  })
-
-  it('reports an opt-in on a form that no longer exists', async () => {
-    const result = await forms.recordMarketingOptIn(2_000_000_000)
-
-    expect(isErr(result) && result.error).toBeInstanceOf(FormNotFoundError)
   })
 })

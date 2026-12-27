@@ -82,6 +82,15 @@ export function describeFormsRepositoryContract(
       expect(unwrap(await forms.findByEmail('other@example.com')).marketingOptIn).toBe(false)
     })
 
+    it('refuses an opt-in on a form that no longer exists, touching no other', async () => {
+      await forms.create(form())
+
+      const result = await forms.recordMarketingOptIn(2_000_000_000)
+
+      expect(isErr(result) && result.error).toBeInstanceOf(FormNotFoundError)
+      expect(unwrap(await forms.findByEmail('joao@example.com')).marketingOptIn).toBe(false)
+    })
+
     it('says "not found" for an unknown address', async () => {
       const result = await forms.findByEmail('nobody@example.com')
 
