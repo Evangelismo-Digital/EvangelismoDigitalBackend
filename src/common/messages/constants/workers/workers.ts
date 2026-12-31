@@ -9,21 +9,16 @@ export const WORKER_CONSTANTS = {
     LOCK_DURATION_MS: 30_000,
     STALLED_INTERVAL_MS: 30_000,
   },
-  /**
-   * Inscrição no Constant Contact. A concorrência é da FILA (env
-   * MARKETING_SIGNUP_GLOBAL_CONCURRENCY), não de cada worker. O lock é renovado
-   * enquanto o worker vive; curto, para que a vaga de um worker morto seja
-   * liberada em até ~1 min.
-   */
+  OUTBOX_RECOVERY: {
+    CONCURRENCY_LIMIT: 1,
+    GLOBAL_CONCURRENCY_LIMIT: 1,
+    LOCK_DURATION_MS: 60_000,
+    STALLED_INTERVAL_MS: 30_000,
+  },
   MARKETING_SIGNUP: {
     LOCK_DURATION_MS: 30_000,
     STALLED_INTERVAL_MS: 30_000,
   },
-  /**
-   * Concorrência 1: as varreduras de manutenção são pesadas no banco e já se
-   * excluem via DistributedLock. Deixar duas rodarem juntas só trocaria o lock
-   * por espera, sem ganho — e a fila nunca tem mais que quatro jobs por hora.
-   */
   MAINTENANCE: {
     CONCURRENCY_LIMIT: 1,
   },

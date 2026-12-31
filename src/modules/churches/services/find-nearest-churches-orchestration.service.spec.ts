@@ -114,7 +114,11 @@ describe('FindNearestChurchesUseCase orchestration', () => {
         id: 10,
         publicId: 'church-10',
         name: 'Igreja Centro',
+        denomination: 'IPB',
         address: 'Av Principal',
+        phone: null,
+        email: null,
+        website: null,
         lat: -23.5,
         lon: -46.6,
         distanceKm: 0,
@@ -189,7 +193,7 @@ describe('FindNearestChurchesUseCase orchestration', () => {
 
     it('reads no response cached before the origin existed', () => {
       // Cached answers live for a week: without a new key version they would be served without an origin.
-      expect(makeNearestChurchesCacheOptions().prefix).toBe('cache:nearest-churches:v3:')
+      expect(makeNearestChurchesCacheOptions().prefix).toBe('cache:nearest-churches:v4:')
     })
 
     it('has no origin when the CEP cannot be located', async () => {

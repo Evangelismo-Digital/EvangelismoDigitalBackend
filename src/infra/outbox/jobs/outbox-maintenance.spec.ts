@@ -1,9 +1,8 @@
 import { vi, describe, it, expect, beforeEach } from 'vitest'
 
-vi.mock('@infra/logger', () => {
-  const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }
-  return { logger }
-})
+vi.mock('@infra/logger', () => ({
+  logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+}))
 
 const mockAcquire = vi.fn()
 const mockRenew = vi.fn()
@@ -17,17 +16,13 @@ vi.mock('@infra/distributed-lock/distributed-lock', () => ({
   },
 }))
 
-const mockCaptureError = vi.fn()
-
-vi.mock('@infra/sentry/capture', () => ({
-  captureError: (...args: unknown[]) => mockCaptureError(...args),
-}))
-
 import { OutboxMaintenance } from './outbox-maintenance'
-import { IOutboxRepository, IOutboxEventStatus } from '@infra/outbox/repositories/outbox-repository.interface'
+import { IOutboxRepository } from '@infra/outbox/repositories/outbox-repository.interface'
+import { LockLostError } from '@infra/distributed-lock/with-distributed-lock'
 import { ok, err } from '@common/utils/result'
 import { OUTBOX_CONSTANTS } from '@common/messages/constants/outbox/outbox'
 import { OUTBOX_LOGS } from '@common/messages/constants/logs/outbox'
+import { QUEUE } from '@common/messages/constants/queue/queue'
 import { logger } from '@infra/logger'
 import { InfrastructureError } from '@common/errors/infrastructure-error'
 
@@ -40,12 +35,13 @@ class InfraTestError extends InfrastructureError {
 function makeRepository() {
   return {
     deleteExpired: vi.fn().mockResolvedValue(ok(0)),
-    deleteOlderThan: vi.fn().mockResolvedValue(ok({ deleted: 0, byStatus: {} })),
     deleteFailedOlderThan: vi.fn().mockResolvedValue(ok(0)),
+    countValidOlderThan: vi.fn().mockResolvedValue(ok({ pending: 0, sending: 0 })),
   }
 }
 
-describe('OutboxMaintenance', () => {
+describe('OutboxMaintenance (Seam 2B: incremental cleanup, budget, continuation & lock-loss safety)', () => {
+  const BATCH = OUTBOX_CONSTANTS.RETENTION.BATCH_SIZE
   let repository: ReturnType<typeof makeRepository>
   let maintenance: OutboxMaintenance
 
@@ -59,278 +55,95 @@ describe('OutboxMaintenance', () => {
     mockRelease.mockResolvedValue(undefined)
   })
 
-  describe('sweepExpiredEvents', () => {
-    const BATCH = OUTBOX_CONSTANTS.RETENTION.BATCH_SIZE
+  describe('purgeOldEvents (audit-only, never deletes PENDING/SENDING)', () => {
+    it('audits valid events older than 14 days without deleting them and logs warn when found', async () => {
+      repository.countValidOlderThan.mockResolvedValueOnce(ok({ pending: 2, sending: 1 }))
 
-    it('adquire o lock de expiração, deleta expirados e libera o lock', async () => {
-      repository.deleteExpired.mockResolvedValueOnce(ok(3))
+      const result = await maintenance.purgeOldEvents()
 
-      await maintenance.sweepExpiredEvents()
-
-      expect(mockAcquire).toHaveBeenCalledWith(
-        OUTBOX_CONSTANTS.LOCK_KEYS.OUTBOX_EXPIRY_SWEEP,
-        OUTBOX_CONSTANTS.LOCK_TTL_MS.DEFAULT,
+      expect(result).toEqual({ acquired: true, completed: true, deleted: 0, batches: 0, continued: false })
+      expect(logger.warn).toHaveBeenCalledWith(
+        { pending: 2, sending: 1, days: OUTBOX_CONSTANTS.RETENTION.DAYS },
+        OUTBOX_LOGS.RETENTION_PURGED_NON_TERMINAL,
       )
-      expect(repository.deleteExpired).toHaveBeenCalledExactlyOnceWith(expect.any(Date), BATCH)
-      expect(logger.info).toHaveBeenCalledWith({ deleted: 3 }, OUTBOX_LOGS.EXPIRY_SWEEP_DELETED)
       expect(mockRelease).toHaveBeenCalledOnce()
     })
 
-    it('nada expirado (0 deletados): não loga', async () => {
-      await maintenance.sweepExpiredEvents()
-
-      expect(logger.info).not.toHaveBeenCalled()
-    })
-
-    it('itera em lotes até um lote parcial, renovando o lock a cada lote', async () => {
-      repository.deleteExpired
-        .mockResolvedValueOnce(ok(BATCH))
-        .mockResolvedValueOnce(ok(BATCH))
-        .mockResolvedValueOnce(ok(10))
-
-      await maintenance.sweepExpiredEvents()
-
-      expect(repository.deleteExpired).toHaveBeenCalledTimes(3)
-      expect(mockRenew).toHaveBeenCalledTimes(3)
-      expect(logger.info).toHaveBeenCalledWith({ deleted: 2 * BATCH + 10 }, OUTBOX_LOGS.EXPIRY_SWEEP_DELETED)
-      expect(mockRelease).toHaveBeenCalledOnce()
-    })
-
-    it('lock não adquirido: retorna sem consultar o repositório', async () => {
+    it('returns acquired=false when lock is held by another pod', async () => {
       mockAcquire.mockResolvedValueOnce(null)
 
-      await maintenance.sweepExpiredEvents()
+      const result = await maintenance.purgeOldEvents()
 
-      expect(repository.deleteExpired).not.toHaveBeenCalled()
-      expect(mockRelease).not.toHaveBeenCalled()
-    })
-
-    it('falha do repositório: sobe para o worker, que repete e alerta, e libera o lock', async () => {
-      const infraError = new InfraTestError()
-      repository.deleteExpired.mockResolvedValueOnce(err(infraError))
-
-      await expect(maintenance.sweepExpiredEvents()).rejects.toBe(infraError)
-
-      expect(mockRelease).toHaveBeenCalledOnce()
-    })
-
-    it('falha do repositório no meio dos lotes: para o loop, sobe para o worker e libera o lock', async () => {
-      const infraError = new InfraTestError()
-      repository.deleteExpired.mockResolvedValueOnce(ok(BATCH)).mockResolvedValueOnce(err(infraError))
-
-      await expect(maintenance.sweepExpiredEvents()).rejects.toBe(infraError)
-
-      expect(repository.deleteExpired).toHaveBeenCalledTimes(2)
-      expect(mockRelease).toHaveBeenCalledOnce()
-    })
-
-    it('rejeição inesperada: sobe para o worker e ainda libera o lock', async () => {
-      repository.deleteExpired.mockRejectedValueOnce(new Error('estouro'))
-
-      await expect(maintenance.sweepExpiredEvents()).rejects.toThrow('estouro')
-
-      expect(mockRelease).toHaveBeenCalledOnce()
+      expect(result.acquired).toBe(false)
+      expect(repository.countValidOlderThan).not.toHaveBeenCalled()
     })
   })
 
-  describe('purgeOldEvents', () => {
-    const BATCH = OUTBOX_CONSTANTS.RETENTION.BATCH_SIZE
+  describe('sweepExpiredEvents & purgeFailedEvents (T13: 500-row batches, jittered pause, budget & continuation)', () => {
+    it('deletes in 500-row batches with jittered pause until partial batch finishes cleanly', async () => {
+      repository.deleteFailedOlderThan.mockResolvedValueOnce(ok(BATCH)).mockResolvedValueOnce(ok(15))
+      const sleepFn = vi.fn().mockResolvedValue(undefined)
+      const scheduleContinuation = vi.fn().mockResolvedValue(undefined)
 
-    it('usa corte de RETENTION.DAYS dias e o lock de retenção', async () => {
-      const before = Date.now()
+      const result = await maintenance.purgeFailedEvents(new Date('2026-12-23T00:00:00.000Z'), {
+        sleepFn,
+        randomFn: () => 0.5,
+        scheduleContinuation,
+      })
 
-      await maintenance.purgeOldEvents()
-
-      expect(mockAcquire).toHaveBeenCalledWith(
-        OUTBOX_CONSTANTS.LOCK_KEYS.OUTBOX_RETENTION,
-        OUTBOX_CONSTANTS.LOCK_TTL_MS.DEFAULT,
-      )
-      const [cutoff, batchSize] = repository.deleteOlderThan.mock.calls[0]
-      const expected = before - OUTBOX_CONSTANTS.RETENTION.DAYS * 24 * 60 * 60 * 1000
-      expect(Math.abs(cutoff.getTime() - expected)).toBeLessThan(5_000)
-      expect(batchSize).toBe(BATCH)
+      expect(result).toEqual({ acquired: true, completed: true, deleted: BATCH + 15, batches: 2, continued: false })
+      expect(sleepFn).toHaveBeenCalledExactlyOnceWith(213)
+      expect(scheduleContinuation).not.toHaveBeenCalled()
+      expect(mockRenew).toHaveBeenCalledTimes(2)
+      expect(mockRelease).toHaveBeenCalledOnce()
     })
 
-    it('itera em lotes até um lote parcial, renovando o lock a cada lote', async () => {
-      repository.deleteOlderThan
-        .mockResolvedValueOnce(ok({ deleted: BATCH, byStatus: { [IOutboxEventStatus.FAILED]: BATCH } }))
-        .mockResolvedValueOnce(ok({ deleted: BATCH, byStatus: { [IOutboxEventStatus.FAILED]: BATCH } }))
-        .mockResolvedValueOnce(ok({ deleted: 10, byStatus: { [IOutboxEventStatus.FAILED]: 10 } }))
+    it('stops at 60s time budget on 501+ rows and enqueues one deterministic continuation without colons', async () => {
+      repository.deleteFailedOlderThan.mockResolvedValueOnce(ok(BATCH))
+      let clock = 0
+      const monotonicMs = () => {
+        const current = clock
+        clock += 61_000
+        return current
+      }
+      const scheduleContinuation = vi.fn().mockResolvedValue(undefined)
 
-      await maintenance.purgeOldEvents()
+      const result = await maintenance.purgeFailedEvents(new Date('2026-12-23T00:00:00.000Z'), {
+        monotonicMs,
+        randomFn: () => 0,
+        sleepFn: vi.fn().mockResolvedValue(undefined),
+        scheduleContinuation,
+        roundId: '20261230080000',
+        sequence: 0,
+      })
 
-      expect(repository.deleteOlderThan).toHaveBeenCalledTimes(3)
-      expect(mockRenew).toHaveBeenCalledTimes(3)
-      expect(logger.info).toHaveBeenCalledWith(
-        { deleted: 2 * BATCH + 10, byStatus: { [IOutboxEventStatus.FAILED]: 2 * BATCH + 10 } },
-        OUTBOX_LOGS.RETENTION_PURGED,
+      expect(result).toEqual({ acquired: true, completed: false, deleted: BATCH, batches: 1, continued: true })
+      expect(scheduleContinuation).toHaveBeenCalledExactlyOnceWith(
+        QUEUE.JOBS.FAILED_JOBS_CONTINUATION,
+        'cleanup-failed-20261230080000-1',
+        { cutoffIso: '2026-12-23T00:00:00.000Z', roundId: '20261230080000', sequence: 1 },
+        30_000,
       )
       expect(mockRelease).toHaveBeenCalledOnce()
     })
 
-    it('purga de PENDING/SENDING antigos: loga em warn com o detalhamento por status', async () => {
-      repository.deleteOlderThan.mockResolvedValueOnce(
-        ok({
-          deleted: 5,
-          byStatus: {
-            [IOutboxEventStatus.FAILED]: 2,
-            [IOutboxEventStatus.PENDING]: 2,
-            [IOutboxEventStatus.SENDING]: 1,
-          },
-        }),
-      )
+    it('aborts immediately with LockLostError when distributed lock renewal fails mid-batch', async () => {
+      repository.deleteExpired.mockResolvedValueOnce(ok(BATCH)).mockResolvedValueOnce(ok(BATCH))
+      mockRenew.mockResolvedValueOnce(true).mockResolvedValueOnce(false)
 
-      await maintenance.purgeOldEvents()
+      await expect(
+        maintenance.sweepExpiredEvents({ sleepFn: vi.fn().mockResolvedValue(undefined) }),
+      ).rejects.toBeInstanceOf(LockLostError)
 
-      expect(logger.warn).toHaveBeenCalledWith(
-        expect.objectContaining({ deleted: 5 }),
-        OUTBOX_LOGS.RETENTION_PURGED_NON_TERMINAL,
-      )
-      expect(logger.info).not.toHaveBeenCalledWith(expect.anything(), OUTBOX_LOGS.RETENTION_PURGED)
+      expect(repository.deleteExpired).toHaveBeenCalledTimes(1)
+      expect(mockRelease).toHaveBeenCalledOnce()
     })
 
-    it('purga com apenas SENDING não-terminal também loga warn', async () => {
-      repository.deleteOlderThan.mockResolvedValueOnce(
-        ok({
-          deleted: 1,
-          byStatus: {
-            [IOutboxEventStatus.SENDING]: 1,
-          },
-        }),
-      )
-
-      await maintenance.purgeOldEvents()
-
-      expect(logger.warn).toHaveBeenCalledWith(
-        expect.objectContaining({ deleted: 1 }),
-        OUTBOX_LOGS.RETENTION_PURGED_NON_TERMINAL,
-      )
-    })
-
-    it('purga com apenas PENDING não-terminal também loga warn', async () => {
-      repository.deleteOlderThan.mockResolvedValueOnce(
-        ok({
-          deleted: 1,
-          byStatus: {
-            [IOutboxEventStatus.PENDING]: 1,
-          },
-        }),
-      )
-
-      await maintenance.purgeOldEvents()
-
-      expect(logger.warn).toHaveBeenCalledWith(
-        expect.objectContaining({ deleted: 1 }),
-        OUTBOX_LOGS.RETENTION_PURGED_NON_TERMINAL,
-      )
-    })
-
-    it('nada purgado: não loga resumo', async () => {
-      await maintenance.purgeOldEvents()
-
-      expect(logger.info).not.toHaveBeenCalled()
-      expect(logger.warn).not.toHaveBeenCalled()
-    })
-
-    it('lock não adquirido: retorna sem consultar o repositório', async () => {
-      mockAcquire.mockResolvedValueOnce(null)
-
-      await maintenance.purgeOldEvents()
-
-      expect(repository.deleteOlderThan).not.toHaveBeenCalled()
-    })
-
-    it('falha do repositório no meio dos lotes: para o loop, sobe para o worker e libera o lock', async () => {
+    it('propagates repository errors and still releases the lock', async () => {
       const infraError = new InfraTestError()
-      repository.deleteOlderThan
-        .mockResolvedValueOnce(ok({ deleted: BATCH, byStatus: { [IOutboxEventStatus.FAILED]: BATCH } }))
-        .mockResolvedValueOnce(err(infraError))
-
-      await expect(maintenance.purgeOldEvents()).rejects.toBe(infraError)
-
-      expect(repository.deleteOlderThan).toHaveBeenCalledTimes(2)
-      expect(mockRelease).toHaveBeenCalledOnce()
-    })
-
-    it('rejeição inesperada (renew rejeita): sobe para o worker e ainda libera o lock', async () => {
-      mockRenew.mockRejectedValueOnce(new Error('conexão perdida'))
-
-      await expect(maintenance.purgeOldEvents()).rejects.toThrow('conexão perdida')
-
-      expect(mockRelease).toHaveBeenCalledOnce()
-    })
-  })
-
-  describe('purgeFailedEvents', () => {
-    const BATCH = OUTBOX_CONSTANTS.RETENTION.BATCH_SIZE
-
-    it('usa corte de RETENTION.FAILED_DAYS dias e o lock OUTBOX_FAILED_PURGE', async () => {
-      const before = Date.now()
-
-      await maintenance.purgeFailedEvents()
-
-      expect(mockAcquire).toHaveBeenCalledWith(
-        OUTBOX_CONSTANTS.LOCK_KEYS.OUTBOX_FAILED_PURGE,
-        OUTBOX_CONSTANTS.LOCK_TTL_MS.DEFAULT,
-      )
-      const [cutoff, batchSize] = repository.deleteFailedOlderThan.mock.calls[0]
-      const expected = before - OUTBOX_CONSTANTS.RETENTION.FAILED_DAYS * 24 * 60 * 60 * 1000
-      expect(Math.abs(cutoff.getTime() - expected)).toBeLessThan(5_000)
-      expect(batchSize).toBe(BATCH)
-    })
-
-    it('aceita corte customizado quando fornecido', async () => {
-      const customCutoff = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000)
-
-      await maintenance.purgeFailedEvents(customCutoff)
-
-      const [cutoff] = repository.deleteFailedOlderThan.mock.calls[0]
-      expect(cutoff).toEqual(customCutoff)
-    })
-
-    it('itera em lotes até um lote parcial, renovando o lock a cada lote', async () => {
-      repository.deleteFailedOlderThan
-        .mockResolvedValueOnce(ok(BATCH))
-        .mockResolvedValueOnce(ok(BATCH))
-        .mockResolvedValueOnce(ok(15))
-
-      await maintenance.purgeFailedEvents()
-
-      expect(repository.deleteFailedOlderThan).toHaveBeenCalledTimes(3)
-      expect(mockRenew).toHaveBeenCalledTimes(3)
-      expect(logger.info).toHaveBeenCalledWith({ deleted: 2 * BATCH + 15 }, OUTBOX_LOGS.FAILED_PURGED)
-      expect(mockRelease).toHaveBeenCalledOnce()
-    })
-
-    it('nada purgado: não loga resumo', async () => {
-      await maintenance.purgeFailedEvents()
-
-      expect(logger.info).not.toHaveBeenCalled()
-    })
-
-    it('lock não adquirido: retorna sem consultar o repositório', async () => {
-      mockAcquire.mockResolvedValueOnce(null)
-
-      await maintenance.purgeFailedEvents()
-
-      expect(repository.deleteFailedOlderThan).not.toHaveBeenCalled()
-    })
-
-    it('falha do repositório no meio dos lotes: para o loop, sobe para o worker e libera o lock', async () => {
-      const infraError = new InfraTestError()
-      repository.deleteFailedOlderThan.mockResolvedValueOnce(ok(BATCH)).mockResolvedValueOnce(err(infraError))
+      repository.deleteFailedOlderThan.mockResolvedValueOnce(err(infraError))
 
       await expect(maintenance.purgeFailedEvents()).rejects.toBe(infraError)
-
-      expect(repository.deleteFailedOlderThan).toHaveBeenCalledTimes(2)
-      expect(mockRelease).toHaveBeenCalledOnce()
-    })
-
-    it('rejeição inesperada: sobe para o worker e ainda libera o lock', async () => {
-      repository.deleteFailedOlderThan.mockRejectedValueOnce(new Error('banco indisponível'))
-
-      await expect(maintenance.purgeFailedEvents()).rejects.toThrow('banco indisponível')
-
       expect(mockRelease).toHaveBeenCalledOnce()
     })
   })

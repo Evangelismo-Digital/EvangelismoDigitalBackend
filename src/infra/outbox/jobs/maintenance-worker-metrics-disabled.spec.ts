@@ -61,7 +61,7 @@ describe('manutenção com métricas desligadas', () => {
     await expect(process(makeJob(QUEUE.JOBS.FIVE_MIN_SWEEP))).resolves.toBeUndefined()
 
     expect(deps.maintenance.sweepExpiredEvents).toHaveBeenCalledOnce()
-    expect(deps.processor.processPendingEvents).toHaveBeenCalledOnce()
+    expect(deps.processor.processPendingEvents).not.toHaveBeenCalled()
   })
 
   it('a falha retentável ainda lança para o BullMQ, sem contador de falhas', async () => {

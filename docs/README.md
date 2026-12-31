@@ -21,6 +21,7 @@ vence** — e o documento está com defeito, não o código.
 | [`architecture-assessment-BullMQ-native-jobs-and-routing.md`](architecture-assessment-BullMQ-native-jobs-and-routing.md) | Avaliação de BullMQ nativo + roteamento. **Ainda vivo**: é o único registro de 5 defeitos em aberto, listados no topo dele.       |
 | [`nestjs-folder-organization-refactor-plan.md`](nestjs-folder-organization-refactor-plan.md)                             | Plano fase a fase (Fases 0–8) para reorganizar `src/` seguindo as convenções de módulos e pastas do NestJS (`modules/`, `common/`, `config/`, `infra/`). |
 | [`error-classes-refactor-plan.md`](error-classes-refactor-plan.md)                                                       | Plano fase a fase (Fases 0–6) para padronizar a nomenclatura e hierarquia das classes de erro, `PrismaErrorMapper.map`, `ProviderErrorMapper` e tabelas `*PrismaErrorMapping`. |
+| [`adr/0001-brevo-transactional-suppression-webhook.md`](adr/0001-brevo-transactional-suppression-webhook.md)             | ADR do webhook transacional da Brevo (`POST /webhooks/brevo`), lista local de supressão e checklist de cadastro no painel da Brevo. |
 
 ## O que está em aberto
 

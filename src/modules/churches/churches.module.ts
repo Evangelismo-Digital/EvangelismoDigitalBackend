@@ -2,6 +2,7 @@
 import { BEARER_AUTH } from '@common/docs/openapi-security'
 import { FastifyInstance } from 'fastify'
 import { findNearestChurches } from './controllers/find-nearest-churches.controller'
+import { registerChurchSearchLead } from './controllers/register-church-search-lead.controller'
 import { createChurch } from './controllers/create-church.controller'
 import { verifyJwt } from '@modules/auth/guards/verify-jwt.guard'
 import { verifyUserRole } from '@modules/auth/guards/verify-user-role.guard'
@@ -15,6 +16,7 @@ import { createChurchBodySchema } from '@modules/churches/dto/create-church.dto'
 import { deleteChurchBodySchema } from '@modules/churches/dto/delete-church.dto'
 import { findChurchByNameSchema } from '@modules/churches/dto/find-church-by-name.dto'
 import { findNearestChurchesQuerySchema } from '@modules/churches/dto/find-nearest-churches.dto'
+import { churchSearchLeadBodySchema } from '@modules/churches/dto/church-search-lead.dto'
 
 import { ZodTypeProvider } from 'fastify-type-provider-zod'
 
@@ -34,6 +36,21 @@ export async function churchesRoutes(appInst: FastifyInstance) {
       },
     },
     findNearestChurches,
+  )
+
+  app.post(
+    '/search-leads',
+    {
+      config: {
+        rateLimit: HTTP_RATE_LIMIT_POLICIES.churches.searchLeads,
+      },
+      schema: {
+        tags: ['Churches'],
+        summary: 'Registra lead de busca de igreja para notificação assíncrona à equipe',
+        body: churchSearchLeadBodySchema,
+      },
+    },
+    registerChurchSearchLead,
   )
 
   app.post(

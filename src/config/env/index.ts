@@ -82,6 +82,9 @@ const envSchema = z.object({
   HTTP_RATE_LIMIT_CHURCHES_NEAREST_MAX: z.coerce.number().int().positive().default(30000),
   HTTP_RATE_LIMIT_CHURCHES_NEAREST_TIME_WINDOW: z.string().default('1 minute'),
 
+  HTTP_RATE_LIMIT_CHURCHES_SEARCH_LEADS_MAX: z.coerce.number().int().positive().default(30),
+  HTTP_RATE_LIMIT_CHURCHES_SEARCH_LEADS_TIME_WINDOW: z.string().default('1 minute'),
+
   HTTP_RATE_LIMIT_FORMS_SUBMIT_MAX: z.coerce.number().int().positive().default(60),
   HTTP_RATE_LIMIT_FORMS_SUBMIT_TIME_WINDOW: z.string().default('1 minute'),
 
@@ -161,8 +164,26 @@ const envSchema = z.object({
   SMTP_GREETING_TIMEOUT_MS: z.coerce.number().int().positive().default(5_000),
   SMTP_SOCKET_TIMEOUT_MS: z.coerce.number().int().positive().default(10_000),
 
-  // ADMIN EMAIL
+  // Brevo transactional e-mail (v3 REST API — único provedor ativo, sem fallback para Nodemailer)
+  BREVO_API_KEY: z.string().min(1, 'BREVO_API_KEY is required'),
+  BREVO_SENDER_EMAIL: z.email('BREVO_SENDER_EMAIL is required'),
+  BREVO_SENDER_NAME: z.string().min(1).default('ApologetIA'),
+  BREVO_REPLY_TO_EMAIL: optionalEnv(z.email()),
+  BREVO_API_BASE_URL: z.url().default('https://api.brevo.com'),
+  BREVO_TIMEOUT_MS: z.coerce.number().int().positive().default(10_000),
+  BREVO_WEBHOOK_SECRET: optionalEnv(z.string().min(16)),
+  EMAIL_ASSETS_BASE_URL: z.url().default('https://evangelismo-digital-sage.vercel.app'),
+
+  // Cloudflare Email Worker relay (notificações internas de busca de igrejas, 0 créditos Brevo)
+  CLOUDFLARE_EMAIL_NOTIFY_URL: z.url().default('https://notify.apologetia.com.br/send'),
+  CLOUDFLARE_EMAIL_NOTIFY_SECRET: optionalEnv(z.string().min(16)),
+  CLOUDFLARE_EMAIL_NOTIFY_TIMEOUT_MS: z.coerce.number().int().positive().default(10_000),
+
+  // ADMIN EMAIL (also used by Alertmanager; kept as single email)
   ADMIN_EMAIL: z.email(),
+  // Optional single staff routing address (e.g. Cloudflare Email Routing group).
+  // Falls back to ADMIN_EMAIL when empty/unset.
+  STAFF_EMAIL: optionalEnv(z.email()),
 
   // Seed data (dev/local only — override for anything beyond a throwaway local DB)
   SEED_ADMIN_PASSWORD: z.string().min(8).default('ChangeMe123!SeedAdmin'),

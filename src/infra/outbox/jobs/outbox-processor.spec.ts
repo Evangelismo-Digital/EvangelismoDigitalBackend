@@ -17,6 +17,7 @@ vi.mock('@config/env/index', () => ({
     SMTP_PORT: 465,
     SMTP_HOST: 'smtp.test.com',
     SMTP_SECURE: true,
+    EMAIL_ASSETS_BASE_URL: 'https://evangelismo-digital-sage.vercel.app',
     ADMIN_EMAIL: 'admin@example.com',
     SENTRY_DSN: '',
   },
@@ -260,14 +261,7 @@ describe('OutboxProcessor', () => {
       mockQueueAdd.mockRejectedValueOnce(new Error('redis indisponível'))
 
       const revertError = new StrategyTestError()
-      const originalUpdateStatus = repository.updateStatus.bind(repository)
-      const updateStatusSpy = vi.spyOn(repository, 'updateStatus')
-      updateStatusSpy.mockImplementation(async (publicId, status) => {
-        if (status === IOutboxEventStatus.PENDING) {
-          return err(revertError)
-        }
-        return originalUpdateStatus(publicId, status)
-      })
+      vi.spyOn(repository, 'revertSendingToPending').mockResolvedValueOnce(err(revertError))
 
       await expect(processor.processSingleEvent(event)).resolves.toBeUndefined()
 

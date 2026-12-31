@@ -6,7 +6,13 @@ const church: Church = {
   id: 1,
   publicId: 'pub-1',
   name: 'Igreja Central',
+  denomination: 'IPB',
   address: 'Rua A, 100',
+  phone: '1133334444',
+  email: 'contato@ipb.org.br',
+  website: 'https://ipb.org.br',
+  sourceUrl: 'https://www.icalvinus.app/consulta_ipb/anuario_igrejas.html',
+  sourceId: 'ipb-1',
   lat: -23.5,
   lon: -46.6,
   geog: { type: 'Point' },
@@ -18,7 +24,11 @@ const nearby: NearbyChurch = {
   id: 2,
   publicId: 'pub-2',
   name: 'Igreja Norte',
+  denomination: 'CBN',
   address: 'Rua B, 200',
+  phone: null,
+  email: 'norte@cbn.org.br',
+  website: null,
   lat: -23.4,
   lon: -46.5,
   distanceKm: 1.5,
@@ -26,13 +36,17 @@ const nearby: NearbyChurch = {
 }
 
 describe('ChurchPresenter.toHTTP', () => {
-  it('serializes a single Church, exposing only the whitelisted fields', () => {
+  it('serializes a single Church, exposing public metadata and hiding internal id/source fields', () => {
     const result = ChurchPresenter.toHTTP(church)
 
     expect(result).toEqual({
       publicId: 'pub-1',
       name: 'Igreja Central',
+      denomination: 'IPB',
       address: 'Rua A, 100',
+      phone: '1133334444',
+      email: 'contato@ipb.org.br',
+      website: 'https://ipb.org.br',
       lat: -23.5,
       lon: -46.6,
       geog: { type: 'Point' },
@@ -40,15 +54,21 @@ describe('ChurchPresenter.toHTTP', () => {
       updatedAt: church.updatedAt,
     })
     expect(result).not.toHaveProperty('id')
+    expect(result).not.toHaveProperty('sourceUrl')
+    expect(result).not.toHaveProperty('sourceId')
   })
 
-  it('serializes a single NearbyChurch with distance fields and no timestamps', () => {
+  it('serializes a single NearbyChurch with public metadata and distance fields, no timestamps or source fields', () => {
     const result = ChurchPresenter.toHTTP(nearby)
 
     expect(result).toEqual({
       publicId: 'pub-2',
       name: 'Igreja Norte',
+      denomination: 'CBN',
       address: 'Rua B, 200',
+      phone: null,
+      email: 'norte@cbn.org.br',
+      website: null,
       lat: -23.4,
       lon: -46.5,
       distanceKm: 1.5,
@@ -56,6 +76,8 @@ describe('ChurchPresenter.toHTTP', () => {
     })
     expect(result).not.toHaveProperty('geog')
     expect(result).not.toHaveProperty('createdAt')
+    expect(result).not.toHaveProperty('sourceUrl')
+    expect(result).not.toHaveProperty('sourceId')
   })
 
   it('maps an array element-by-element, discriminating Church vs NearbyChurch per item', () => {

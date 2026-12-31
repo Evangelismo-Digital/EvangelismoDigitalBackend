@@ -9,7 +9,7 @@ import { HttpErrorMapper } from '@common/filters/http-error-mapper'
 import { HTTP_STATUS } from '@common/constants/http-status'
 
 export async function createChurch(request: ZodRequest<{ body: typeof createChurchBodySchema }>, reply: FastifyReply) {
-  const { name, address, lat, lon } = request.body
+  const { name, denomination, address, phone, email, website, lat, lon } = request.body
 
   logger.info({
     msg: 'Criando uma nova igreja',
@@ -19,7 +19,11 @@ export async function createChurch(request: ZodRequest<{ body: typeof createChur
 
   const result = await createChurchUseCase.execute({
     name,
+    denomination,
     address,
+    phone,
+    email,
+    website,
     lat,
     lon,
   })

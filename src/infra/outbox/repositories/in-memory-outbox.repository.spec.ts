@@ -367,6 +367,10 @@ describe('InMemoryOutboxRepository (contrato da máquina de estados)', () => {
       await repository.updateStatus(b.value.publicId, IOutboxEventStatus.FAILED)
       await repository.updateStatus(c.value.publicId, IOutboxEventStatus.FAILED)
       await repository.updateStatus(failedRecent.value.publicId, IOutboxEventStatus.FAILED)
+      repository.items[0].failedAt = old
+      repository.items[1].failedAt = new Date(old.getTime() + 1000)
+      repository.items[2].failedAt = new Date(old.getTime() + 2000)
+      repository.items[4].failedAt = new Date()
       // pendingOld permanece PENDING
 
       const cutoff = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000)

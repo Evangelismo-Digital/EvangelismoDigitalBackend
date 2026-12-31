@@ -12,8 +12,13 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const { smtp } = vi.hoisted(() => ({ smtp: vi.fn<(email: { to: string }) => Promise<unknown>>() }))
-vi.mock('@infra/mail/nodemailer-mail-sender', () => ({
-  NodemailerMailSender: class {
+vi.mock('@infra/mail/brevo-mail-sender', () => ({
+  BrevoMailSender: class {
+    send = smtp
+  },
+}))
+vi.mock('@infra/mail/cloudflare-worker-mail-sender', () => ({
+  CloudflareWorkerMailSender: class {
     send = smtp
   },
 }))
@@ -55,8 +60,11 @@ const sentTo = (email: string) =>
   )
 const until = (check: () => Promise<void>) => vi.waitFor(check, { timeout: 5_000, interval: 20 })
 
-/** The 5-minute sweep, without the wait. */
-const sweep = () => processor.processPendingEvents()
+/** Simula a passagem da janela de backoff e executa a varredura de pendentes. */
+const sweep = async () => {
+  await prisma.outboxEvent.updateMany({ data: { nextAttemptAt: null } })
+  await processor.processPendingEvents()
+}
 
 beforeEach(async () => {
   smtp.mockReset()
@@ -99,10 +107,13 @@ describe('an e-mail that failed on every try', () => {
   it('stops after 5 rounds and stays in Postgres as FAILED, for someone to look at', async () => {
     smtp.mockImplementation(down)
     const { publicId } = await newForm('maria-dead@example.com')
-    for (let round = 0; round < 5; round++) {
+    for (let round = 0; round < 4; round++) {
       await sweep()
       await until(async () => expect(await statusOf(publicId)).toBe('PENDING'))
     }
+    // 5th round exhausts MAX_DISPATCH_ATTEMPTS and transitions straight to FAILED
+    await sweep()
+    await until(async () => expect(await statusOf(publicId)).toBe('FAILED'))
     const tries = smtp.mock.calls.length
 
     await sweep()

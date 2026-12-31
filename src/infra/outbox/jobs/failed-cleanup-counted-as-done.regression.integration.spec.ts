@@ -43,9 +43,7 @@ afterAll(async () => {
 describe('a cleanup whose database call fails', () => {
   it.each([
     ['expired events', QUEUE.JOBS.FIVE_MIN_SWEEP, 'five_min_sweep', () => vi.spyOn(outbox, 'deleteExpired')],
-    ['waiting events', QUEUE.JOBS.FIVE_MIN_SWEEP, 'five_min_pending', () => vi.spyOn(outbox, 'findPending')],
-    ['stuck events', QUEUE.JOBS.MIDNIGHT_SCAN, 'midnight_recovery', () => vi.spyOn(outbox, 'findStuck')],
-    ['old events', QUEUE.JOBS.RETENTION_PURGE, 'retention_purge', () => vi.spyOn(outbox, 'deleteOlderThan')],
+    ['old events audit', QUEUE.JOBS.RETENTION_PURGE, 'retention_purge', () => vi.spyOn(outbox, 'countValidOlderThan')],
     [
       'failed events',
       QUEUE.JOBS.FAILED_JOBS_CLEANUP,
@@ -75,6 +73,8 @@ describe('a cleanup whose database call fails', () => {
       (await getRegistry()?.getSingleMetric('maintenance_phase_last_success_timestamp_seconds')?.get())?.values.find(
         ({ labels }) => labels.phase === 'failed_jobs_cleanup',
       )?.value
+    // Establish an initial real success timestamp before injecting the DB outage
+    await run(QUEUE.JOBS.FAILED_JOBS_CLEANUP)
     const before = await lastSuccess()
     vi.spyOn(outbox, 'deleteFailedOlderThan').mockImplementation(databaseIsDown)
 
@@ -86,7 +86,7 @@ describe('a cleanup whose database call fails', () => {
 
   it('recovers on the next try without being reported as exhausted', async () => {
     const before = await failures('retention_purge', 'exhausted')
-    vi.spyOn(outbox, 'deleteOlderThan').mockImplementationOnce(databaseIsDown)
+    vi.spyOn(outbox, 'countValidOlderThan').mockImplementationOnce(databaseIsDown)
 
     expect(await run(QUEUE.JOBS.RETENTION_PURGE)).toBe(2)
     expect(await failures('retention_purge', 'exhausted')).toBe(before)

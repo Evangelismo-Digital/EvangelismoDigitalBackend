@@ -9,6 +9,7 @@ import {
   collectMetricsAnalyticsRetentionRuns,
 } from '@infra/metrics/analytics-metrics'
 import { ANALYTICS_CONSTANTS, ANALYTICS_LOGS } from '@common/messages/constants/analytics/analytics'
+import { OUTBOX_CONSTANTS } from '@common/messages/constants/outbox/outbox'
 import ms from 'ms'
 
 type PurgeStep = (cutoff: Date, batchSize: number) => Promise<Result<number, AppError>>
@@ -88,14 +89,21 @@ export class AnalyticsRetention {
    * retention is not transactional, and aborting the whole sweep because one
    * table erred would let the other two grow unbounded.
    */
+  private isBudgetExhausted(batch: number, startedAt: number): boolean {
+    return batch > 0 && performance.now() - startedAt >= OUTBOX_CONSTANTS.RETENTION.BUDGET_MS
+  }
+
   private async purgeInBatches(
     target: RetentionTarget,
     renew: () => Promise<void>,
   ): Promise<{ deleted: number; error?: AppError }> {
     const cutoff = new Date(Date.now() - ms(`${target.days}d`))
+    const startedAt = performance.now()
     let deleted = 0
 
     for (let batch = 0; batch < ANALYTICS_CONSTANTS.RETENTION.MAX_BATCHES_PER_RUN; batch++) {
+      if (this.isBudgetExhausted(batch, startedAt)) break
+
       const result = await target.purge(cutoff, ANALYTICS_CONSTANTS.RETENTION.BATCH_SIZE)
 
       if (isErr(result)) {

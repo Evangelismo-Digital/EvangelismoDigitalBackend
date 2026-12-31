@@ -23,6 +23,8 @@ describe('outbox metrics', () => {
     const names = [...(await published()).entries()].map(([name, { type }]) => `${type} ${name}`)
 
     expect(names.sort()).toEqual([
+      'counter outbox_cleanup_batches_total',
+      'counter outbox_cleanup_continuations_total',
       'counter outbox_cron_failures_total',
       'counter outbox_cron_runs_total',
       'counter outbox_dispatch_enqueue_failed_total',
@@ -35,9 +37,16 @@ describe('outbox metrics', () => {
       'counter outbox_events_reverted_total',
       'counter outbox_events_stuck_sending_events_recovered_total',
       'counter outbox_maintenance_deleted_total',
+      'counter outbox_recovery_events_total',
       'counter outbox_signal_publish_failed_total',
       'counter outbox_signal_published_total',
       'gauge maintenance_phase_last_success_timestamp_seconds',
+      'gauge outbox_oldest_due_age_seconds',
+      'gauge outbox_oldest_pending_age_seconds',
+      'gauge outbox_recovery_last_success_timestamp_seconds',
+      'gauge outbox_stuck_sending_events',
+      'histogram outbox_recovery_cycle_duration_seconds',
+      'histogram outbox_recovery_delay_seconds',
     ])
   })
 

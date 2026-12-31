@@ -189,36 +189,75 @@ model ConstantContactCredential {
 }
 
 model OutboxEvent {
-  id                Int               @id @default(autoincrement())
-  publicId          String            @unique @default(uuid(7)) @map("public_id")
-  type              String
-  status            OutboxEventStatus @default(PENDING) @map("status")
-  payload           Json
-  attempts          Int               @default(0)
-  occurredAt        DateTime          @default(now()) @map("ocurred_at")
-  sendingAt         DateTime?         @map("sending_at")
-  expiresAt         DateTime?         @map("expires_at")
-  // Vazio = despacha o lote completo; não-vazio = re-tenta apenas estes destinatários (retry seletivo)
-  pendingRecipients String[]          @default([]) @map("pending_recipients")
+  id                     Int               @id @default(autoincrement())
+  publicId               String            @unique @default(uuid(7)) @map("public_id")
+  type                   String
+  status                 OutboxEventStatus @default(PENDING) @map("status")
+  payload                Json
+  attempts               Int               @default(0)
+  dispatchVersion        Int               @default(0) @map("dispatch_version")
+  occurredAt             DateTime          @default(now()) @map("ocurred_at")
+  sendingAt              DateTime?         @map("sending_at")
+  nextAttemptAt          DateTime?         @map("next_attempt_at")
+  failedAt               DateTime?         @map("failed_at")
+  expiresAt              DateTime?         @map("expires_at")
+  lastErrorCode          String?           @map("last_error_code")
+  // Vazio = despacha o lote completo; não-vazio = re-tenta apenas estas chaves/destinatários (retry seletivo)
+  pendingRecipients      String[]          @default([]) @map("pending_recipients")
+  permanentRecipientKeys String[]          @default([]) @map("permanent_recipient_keys")
 
   @@index([status, occurredAt])
   @@index([status, sendingAt])
+  @@index([status, nextAttemptAt, id])
+  @@index([status, failedAt, id])
   @@index([occurredAt])
   @@index([expiresAt], map: "outbox_events_expires_at_idx")
   @@map("outbox_events")
 }
 
-model Church {
-  id        Int                                    @id @default(autoincrement())
-  publicId  String                                 @unique @default(uuid(7)) @map("public_id")
-  name      String
-  address   String
-  lat       Float
-  lon       Float
-  geog      Unsupported("geography(Point, 4326)")?
-  createdAt DateTime                               @default(now()) @map("created_at")
-  updatedAt DateTime                               @updatedAt @map("updated_at")
+/// Pausa durável por canal de envio (ex.: 'brevo'). Vive no Postgres porque o Redis é volátil.
+model MailChannelControl {
+  channel             String    @id
+  pausedUntil         DateTime? @map("paused_until")
+  pauseReason         String?   @map("pause_reason")
+  consecutiveFailures Int       @default(0) @map("consecutive_failures")
+  updatedAt           DateTime  @updatedAt @map("updated_at")
 
+  @@map("mail_channel_control")
+}
+
+/// Endereços suprimidos via webhook da Brevo (hard_bounce / spam / blocked).
+/// Consultada antes de consumir crédito Brevo para proteger reputação e cota diária.
+model EmailSuppression {
+  id            Int      @id @default(autoincrement())
+  email         String   @unique
+  reason        String
+  sourceEventId String?  @map("source_event_id")
+  createdAt     DateTime @default(now()) @map("created_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+
+  @@map("email_suppressions")
+}
+
+model Church {
+  id           Int                                    @id @default(autoincrement())
+  publicId     String                                 @unique @default(uuid(7)) @map("public_id")
+  name         String
+  denomination String                                 @default("OTHER")
+  address      String
+  phone        String?
+  email        String?
+  website      String?
+  sourceUrl    String?                                @map("source_url")
+  sourceId     String?                                @map("source_id")
+  lat          Float
+  lon          Float
+  geog         Unsupported("geography(Point, 4326)")?
+  createdAt    DateTime                               @default(now()) @map("created_at")
+  updatedAt    DateTime                               @updatedAt @map("updated_at")
+
+  @@unique([denomination, sourceId], map: "churches_denomination_source_id_key")
+  @@index([geog], type: Gist, map: "churches_geog_gist_idx")
   @@map("churches")
 }
 

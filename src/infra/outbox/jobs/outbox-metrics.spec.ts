@@ -20,6 +20,7 @@ vi.mock('@config/env/index', () => ({
     SMTP_PORT: 465,
     SMTP_HOST: 'smtp.test.com',
     SMTP_SECURE: true,
+    EMAIL_ASSETS_BASE_URL: 'https://evangelismo-digital-sage.vercel.app',
     ADMIN_EMAIL: 'admin@example.com',
     SENTRY_DSN: '',
   },
@@ -210,12 +211,7 @@ describe('Outbox metrics instrumentation', () => {
       const event = await createEvent(repository)
       mockQueueAdd.mockRejectedValueOnce(new Error('redis indisponível'))
 
-      // A transição para SENDING (Fase 1) deve suceder; apenas o revert -> PENDING falha.
-      const realUpdateStatus = repository.updateStatus.bind(repository)
-      vi.spyOn(repository, 'updateStatus').mockImplementation(async (publicId, status) => {
-        if (status === IOutboxEventStatus.PENDING) return err(new TestRevertError())
-        return realUpdateStatus(publicId, status)
-      })
+      vi.spyOn(repository, 'revertSendingToPending').mockResolvedValueOnce(err(new TestRevertError()))
 
       await processor.processSingleEvent(event)
 
@@ -294,7 +290,7 @@ describe('Outbox metrics instrumentation', () => {
       expect(await metricValue(collectMetricsOutboxMaintenanceDeleted, { operation: 'expiry_sweep' })).toBe(2)
     })
 
-    it('counts retention-purge deletions by the number of events removed', async () => {
+    it('audits old valid rows in purgeOldEvents without deleting PENDING/SENDING events', async () => {
       const maintenance = new OutboxMaintenance(repository)
       const old = new Date(Date.now() - (OUTBOX_CONSTANTS.RETENTION.DAYS + 1) * 24 * 60 * 60 * 1000)
       for (let i = 0; i < 4; i++) {
@@ -304,7 +300,8 @@ describe('Outbox metrics instrumentation', () => {
 
       await maintenance.purgeOldEvents()
 
-      expect(await metricValue(collectMetricsOutboxMaintenanceDeleted, { operation: 'retention_purge' })).toBe(4)
+      expect(repository.items).toHaveLength(4)
+      expect(await metricValue(collectMetricsOutboxMaintenanceDeleted, { operation: 'retention_purge' })).toBe(0)
     })
 
     it('counts failed-purge deletions by the number of events removed', async () => {
@@ -363,15 +360,11 @@ describe('Outbox metrics instrumentation', () => {
         }) as unknown as Job<IMaintenanceJobData>
 
       await process(job(QUEUE.JOBS.FIVE_MIN_SWEEP))
-      await process(job(QUEUE.JOBS.MIDNIGHT_SCAN))
       await process(job(QUEUE.JOBS.RETENTION_PURGE))
       await process(job(QUEUE.JOBS.ANALYTICS_RETENTION))
       await process(job(QUEUE.JOBS.FAILED_JOBS_CLEANUP))
 
       expect(await metricValue(collectMetricsOutboxCronRuns, { phase: 'five_min_sweep' })).toBe(1)
-      expect(await metricValue(collectMetricsOutboxCronRuns, { phase: 'five_min_pending' })).toBe(1)
-      expect(await metricValue(collectMetricsOutboxCronRuns, { phase: 'midnight_recovery' })).toBe(1)
-      expect(await metricValue(collectMetricsOutboxCronRuns, { phase: 'midnight_pending' })).toBe(1)
       expect(await metricValue(collectMetricsOutboxCronRuns, { phase: 'retention_purge' })).toBe(1)
       expect(await metricValue(collectMetricsOutboxCronRuns, { phase: 'login_records_purge' })).toBe(1)
       expect(await metricValue(collectMetricsOutboxCronRuns, { phase: 'reset_links_cleanup' })).toBe(1)

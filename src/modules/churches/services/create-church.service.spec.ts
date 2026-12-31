@@ -47,7 +47,7 @@ describe('Create Church Use Case', () => {
     expect(churchesRepository.items).toHaveLength(1)
   })
 
-  it('should return ChurchAlreadyExistsError when church with same name exists', async () => {
+  it('should return ChurchAlreadyExistsError when church with same name and address exists', async () => {
     const churchData = {
       name: 'Igreja Presbiteriana',
       address: 'Avenida Paulista, 1000',
@@ -65,37 +65,32 @@ describe('Create Church Use Case', () => {
     expect(churchesRepository.items).toHaveLength(1)
   })
 
-  it('should not allow creating churches with same name but different locations', async () => {
+  it('allows creating churches with the same name at different addresses (e.g., different cities)', async () => {
     const church1 = {
-      name: 'Igreja Assembleia de Deus',
-      address: 'Rua A, 100',
+      name: 'Igreja Presbiteriana Central',
+      denomination: 'IPB',
+      address: 'Rua A, 100 - Centro, São Paulo - SP',
       lat: -23.5505,
       lon: -46.6333,
     }
 
     const church2 = {
-      name: 'Igreja Assembleia de Deus',
-      address: 'Rua B, 200',
+      name: 'Igreja Presbiteriana Central',
+      denomination: 'IPB',
+      address: 'Rua B, 200 - Centro, Rio de Janeiro - RJ',
       lat: -22.9068,
       lon: -43.1729,
     }
 
-    await createChurchUseCase.execute(church1)
+    const result1 = await createChurchUseCase.execute(church1)
+    const result2 = await createChurchUseCase.execute(church2)
 
-    const result = await createChurchUseCase.execute(church2)
-    expect(isErr(result)).toBe(true)
-    if (isErr(result)) {
-      expect(result.error).toBeInstanceOf(ChurchAlreadyExistsError)
-    }
-    expect(churchesRepository.items).toHaveLength(1)
+    expect(isOk(result1)).toBe(true)
+    expect(isOk(result2)).toBe(true)
+    expect(churchesRepository.items).toHaveLength(2)
   })
 
-  // This test asserted that two differently-named churches could share exact
-  // coordinates. That was only ever true of the in-memory double, which required
-  // name AND lat AND lon to match; the Prisma duplicate check is
-  // `name OR (lat AND lon)`, so production rejects the second one. The double
-  // has been corrected, and this now pins the real rule. See D19.
-  it('rejects a second church at identical coordinates, even under a different name', async () => {
+  it('allows a second differently-named church at the same coordinates/building', async () => {
     const church1 = {
       name: 'Igreja Batista',
       address: 'Rua Central, 100',
@@ -114,8 +109,8 @@ describe('Create Church Use Case', () => {
     const result2 = await createChurchUseCase.execute(church2)
 
     expect(isOk(result1)).toBe(true)
-    expect(isErr(result2)).toBe(true)
-    expect(churchesRepository.items).toHaveLength(1)
+    expect(isOk(result2)).toBe(true)
+    expect(churchesRepository.items).toHaveLength(2)
   })
 
   it('allows a second church once the coordinates differ', async () => {

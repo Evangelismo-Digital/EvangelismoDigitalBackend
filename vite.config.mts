@@ -101,6 +101,7 @@ export default defineConfig(({ mode }) => {
               // Request schemas (DTOs) of every module.
               'modules/*/dto/**/*.spec.ts',
               'modules/churches/factories/**/*.spec.ts',
+              'modules/churches/strategies/**/*.spec.ts',
               'modules/churches/seed/**/*.spec.ts',
               'infra/outbox/services/**/*.spec.ts',
             ],

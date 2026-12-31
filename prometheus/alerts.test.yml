@@ -85,3 +85,43 @@ tests:
             exp_annotations:
               summary: 'Limpeza "login_records_purge" sem concluir há 1d 3h 0m 0s'
               description: 'As limpezas rodam todo dia. Sem elas, dados vencidos, inclusive pessoais, continuam no banco: verifique o worker, o Redis e os erros da fase nos logs.'
+
+  - name: outbox recovery alerts distinguish healthy zero backlog from stalled recovery and paused channel
+    interval: 30s
+    input_series:
+      - series: 'outbox_recovery_last_success_timestamp_seconds{job="fastify-worker",instance="a"}'
+        values: '0x20'
+      - series: 'outbox_oldest_due_age_seconds{job="fastify-worker",instance="a"}'
+        values: '0x4 360x20'
+      - series: 'outbox_stuck_sending_events{job="fastify-worker",instance="a"}'
+        values: '0x25'
+      - series: 'mail_channel_paused{job="fastify-worker",instance="a",channel="brevo"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: OutboxRecoveryStalled
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: OutboxRecoveryStalled
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations:
+              summary: 'Recuperação dedicada da outbox parada há 5m 0s'
+              description: 'O ciclo de recuperação de 30s não registra sucesso há mais de 120s. Verifique o OutboxRecoveryWorker, a conexão com Redis/Postgres e a concorrência global.'
+      - eval_time: 8m
+        alertname: OutboxPendingOverdue
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: 'Eventos pendentes da outbox atrasados há 6m 0s'
+              description: 'Há eventos PENDING já elegíveis aguardando há mais de 5 minutos. Verifique pressão na Mail Queue, pausa de canal ou falhas de publicação.'
+      - eval_time: 12m
+        alertname: OutboxStuckSendingBacklog
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: MailChannelPaused
+        exp_alerts:
+          - exp_labels: { severity: warning, channel: brevo }
+            exp_annotations:
+              summary: 'Canal de e-mail "brevo" pausado por cota ou indisponibilidade'
+              description: 'O canal brevo está pausado em MailChannelControl; envios válidos aguardam a retomada automática sem queimar tentativas.'

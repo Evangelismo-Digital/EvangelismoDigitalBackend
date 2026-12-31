@@ -1,6 +1,6 @@
 {
   "$schema": "https://unpkg.com/knip@6/schema.json",
-  "entry": ["prisma/vitest-environment-prisma/*.ts", "src/testing/an-hour-in-a-minute.ts"],
+  "entry": ["prisma/vitest-environment-prisma/*.ts", "src/testing/an-hour-in-a-minute.ts", "src/seed.ts"],
   "project": ["src/**/*.{ts,tsx}"],
   "ignore": ["src/load-test/**"],
   "ignoreExportsUsedInFile": true,

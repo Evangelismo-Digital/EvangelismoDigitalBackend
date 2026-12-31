@@ -148,7 +148,7 @@ describe('outbox-triage', () => {
   })
 
   describe('retryAllFailedOutboxEvents', () => {
-    it('re-tenta todos os eventos FAILED e enfileira cada um no outbox-dispatch', async () => {
+    it('reabre todos os eventos FAILED para PENDING sem enfileirar rajada imediata (recuperação controlada)', async () => {
       const ev1 = await repository.create({
         status: IOutboxEventStatus.FAILED,
         type: 'FormSubmissionCreated',
@@ -166,7 +166,7 @@ describe('outbox-triage', () => {
       expect(isOk(result)).toBe(true)
       if (!isOk(result)) return
       expect(result.value).toBe(2)
-      expect(mockEnqueueOutboxDispatch).toHaveBeenCalledTimes(2)
+      expect(mockEnqueueOutboxDispatch).not.toHaveBeenCalled()
       expect(repository.items.every((e) => e.status === IOutboxEventStatus.PENDING)).toBe(true)
     })
 
@@ -243,11 +243,11 @@ describe('outbox-triage', () => {
       expect(repository.items[0].publicId).toBe(recentFailed.value.publicId)
     })
 
-    it('usa batchSize padrão 1000 quando omitido', async () => {
+    it('usa batchSize padrão 500 quando omitido', async () => {
       const spy = vi.spyOn(repository, 'deleteFailedOlderThan')
       const cutoff = new Date()
       await purgeFailedOutboxEvents(repository, cutoff)
-      expect(spy).toHaveBeenCalledWith(cutoff, 1000)
+      expect(spy).toHaveBeenCalledWith(cutoff, 500)
     })
   })
 })

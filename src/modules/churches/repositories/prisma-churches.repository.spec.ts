@@ -34,7 +34,13 @@ const storedChurch = {
   id: 1,
   publicId: 'church-1',
   name: 'Igreja Central',
+  denomination: 'IPB',
   address: 'Av Paulista, 1000',
+  phone: '1133334444',
+  email: 'contato@ipb.org.br',
+  website: 'https://ipb.org.br',
+  sourceUrl: 'https://www.icalvinus.app/consulta_ipb/anuario_igrejas.html',
+  sourceId: 'ipb-1',
   lat: -23.5505,
   lon: -46.6333,
   geog: '0101',
@@ -161,7 +167,7 @@ describe('PrismaChurchesRepository', () => {
     it('returns the matching church', async () => {
       mockQueryRaw.mockResolvedValue([storedChurch])
 
-      const result = await repository.findByParams({ name: 'Igreja Central', lat: -23.5505, lon: -46.6333 })
+      const result = await repository.findByParams({ name: 'Igreja Central', address: 'Av Paulista, 1000' })
 
       expect(isOk(result)).toBe(true)
       if (isOk(result)) expect(result.value?.name).toBe('Igreja Central')
@@ -169,7 +175,7 @@ describe('PrismaChurchesRepository', () => {
 
     it('returns null — not an error — when nothing matches', async () => {
       // A duplicate check that errored on "no duplicate" would block every create.
-      const result = await repository.findByParams({ name: 'Nenhuma', lat: 0, lon: 0 })
+      const result = await repository.findByParams({ name: 'Nenhuma', address: 'Rua X, 1' })
 
       expect(isOk(result)).toBe(true)
       if (isOk(result)) expect(result.value).toBeNull()
@@ -178,7 +184,7 @@ describe('PrismaChurchesRepository', () => {
     it('translates a database failure', async () => {
       mockQueryRaw.mockRejectedValue(new Error('boom'))
 
-      const result = await repository.findByParams({ name: 'X', lat: 0, lon: 0 })
+      const result = await repository.findByParams({ name: 'X', address: 'Rua Y, 2' })
 
       expect(isErr(result)).toBe(true)
     })

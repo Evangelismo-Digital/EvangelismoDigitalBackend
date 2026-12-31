@@ -19,27 +19,48 @@ describe('LoginDataRetention', () => {
     vi.useFakeTimers({ now: NOW })
   })
 
-  it('erases login records batch by batch until one comes back incomplete, and logs the total', async () => {
-    deleteOlderThan.mockResolvedValueOnce(ok(1_000)).mockResolvedValueOnce(ok(1_000)).mockResolvedValueOnce(ok(3))
+  it('erases login records batch by batch (500 rows) until one comes back incomplete, and logs the total', async () => {
+    deleteOlderThan.mockResolvedValueOnce(ok(500)).mockResolvedValueOnce(ok(500)).mockResolvedValueOnce(ok(3))
 
     await retention.eraseOldLoginRecords()
 
     // 184 days before: never less than 6 calendar months.
     const cutoff = new Date('2026-06-25T03:00:00Z')
     expect(deleteOlderThan.mock.calls).toEqual([
-      [cutoff, 1_000],
-      [cutoff, 1_000],
-      [cutoff, 1_000],
+      [cutoff, 500],
+      [cutoff, 500],
+      [cutoff, 500],
     ])
     expect(logger.info).toHaveBeenCalledExactlyOnceWith(
-      { deleted: 2_003 },
+      { deleted: 1_003 },
+      'Registros de login com mais de 6 meses apagados',
+    )
+  })
+
+  it('stops cleanly when the execution budget is reached even if more batches remain', async () => {
+    let clock = 0
+    const bounded = new LoginDataRetention(
+      { deleteOlderThan },
+      { clearExpiredResetTokens },
+      { budgetMs: 60_000, monotonicMs: () => clock },
+    )
+    deleteOlderThan.mockImplementation(async () => {
+      clock += 40_000
+      return ok(500)
+    })
+
+    await bounded.eraseOldLoginRecords()
+
+    expect(deleteOlderThan).toHaveBeenCalledTimes(2)
+    expect(logger.info).toHaveBeenCalledExactlyOnceWith(
+      { deleted: 1_000 },
       'Registros de login com mais de 6 meses apagados',
     )
   })
 
   it('stops and hands over the failure when a batch fails', async () => {
     const failure = new DatabaseQueryError(new Error('down'))
-    deleteOlderThan.mockResolvedValueOnce(ok(1_000)).mockResolvedValueOnce(err(failure))
+    deleteOlderThan.mockResolvedValueOnce(ok(500)).mockResolvedValueOnce(err(failure))
 
     await expect(retention.eraseOldLoginRecords()).rejects.toBe(failure)
 

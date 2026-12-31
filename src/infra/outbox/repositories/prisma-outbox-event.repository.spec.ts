@@ -123,7 +123,7 @@ describe('PrismaOutboxRepository', () => {
       })
     })
 
-    it('FAILED limpa sendingAt e não toca em attempts', async () => {
+    it('FAILED limpa sendingAt, grava failedAt e não toca em attempts', async () => {
       updateMock.mockResolvedValueOnce({})
 
       await repository.updateStatus('public-id', IOutboxEventStatus.FAILED)
@@ -133,6 +133,7 @@ describe('PrismaOutboxRepository', () => {
         data: {
           status: IOutboxEventStatus.FAILED,
           sendingAt: null,
+          failedAt: expect.any(Date),
         },
       })
     })
@@ -299,10 +300,10 @@ describe('PrismaOutboxRepository', () => {
       expect(findManyMock).toHaveBeenCalledWith({
         where: { expiresAt: { lte: now } },
         select: { id: true },
-        orderBy: { expiresAt: 'asc' },
+        orderBy: [{ expiresAt: 'asc' }, { id: 'asc' }],
         take: 50,
       })
-      expect(deleteManyMock).toHaveBeenCalledWith({ where: { id: { in: [1, 2] } } })
+      expect(deleteManyMock).toHaveBeenCalledWith({ where: { id: { in: [1, 2] }, expiresAt: { lte: now } } })
       expect(isOk(result)).toBe(true)
       if (!isOk(result)) return
       expect(result.value).toBe(2)
@@ -378,7 +379,7 @@ describe('PrismaOutboxRepository', () => {
   })
 
   describe('deleteFailedOlderThan', () => {
-    it('busca um lote de ids com status FAILED e occurredAt < corte, deleta por id e retorna a contagem', async () => {
+    it('busca um lote de ids com status FAILED e failedAt <= corte, re-aplica predicado no delete e retorna a contagem', async () => {
       const cutoff = new Date()
       findManyMock.mockResolvedValueOnce([{ id: 1 }, { id: 2 }])
       deleteManyMock.mockResolvedValueOnce({ count: 2 })
@@ -388,13 +389,15 @@ describe('PrismaOutboxRepository', () => {
       expect(findManyMock).toHaveBeenCalledWith({
         where: {
           status: IOutboxEventStatus.FAILED,
-          occurredAt: { lt: cutoff },
+          failedAt: { lte: cutoff },
         },
         select: { id: true },
-        orderBy: { occurredAt: 'asc' },
+        orderBy: [{ failedAt: 'asc' }, { id: 'asc' }],
         take: 50,
       })
-      expect(deleteManyMock).toHaveBeenCalledWith({ where: { id: { in: [1, 2] } } })
+      expect(deleteManyMock).toHaveBeenCalledWith({
+        where: { id: { in: [1, 2] }, status: IOutboxEventStatus.FAILED, failedAt: { lte: cutoff } },
+      })
       expect(isOk(result)).toBe(true)
       if (!isOk(result)) return
       expect(result.value).toBe(2)
@@ -438,7 +441,9 @@ describe('PrismaOutboxRepository', () => {
         data: {
           status: IOutboxEventStatus.SENDING,
           sendingAt: expect.any(Date),
+          nextAttemptAt: null,
           attempts: { increment: 1 },
+          dispatchVersion: { increment: 1 },
         },
       })
       expect(isOk(result)).toBe(true)
@@ -478,7 +483,9 @@ describe('PrismaOutboxRepository', () => {
         data: {
           status: IOutboxEventStatus.SENDING,
           sendingAt: expect.any(Date),
+          nextAttemptAt: null,
           attempts: { increment: 1 },
+          dispatchVersion: { increment: 1 },
         },
       })
       expect(isOk(result)).toBe(true)
@@ -553,7 +560,11 @@ describe('PrismaOutboxRepository', () => {
         data: {
           status: IOutboxEventStatus.PENDING,
           sendingAt: null,
+          nextAttemptAt: null,
+          failedAt: null,
+          lastErrorCode: null,
           attempts: 0,
+          dispatchVersion: { increment: 1 },
         },
       })
       expect(isOk(result)).toBe(true)

@@ -98,6 +98,8 @@ export async function buildUserMailJob(
     message,
     html,
     to: email,
+    recipientKey: 'user',
+    channel: 'brevo',
     context: { type, recipient: 'user' },
   })
 }
@@ -107,11 +109,20 @@ export interface StaffMailJobContent {
   subject: string
   message: string
   html: string
+  replyTo?: string
 }
 
-export function buildStaffMailJob(content: StaffMailJobContent): IMailJobData {
+export function resolveStaffRecipient(recipient?: string): string {
+  const candidate = (recipient ?? env.STAFF_EMAIL ?? '').trim()
+  return candidate || env.ADMIN_EMAIL
+}
+
+export function buildStaffMailJob(content: StaffMailJobContent, recipient = resolveStaffRecipient()): IMailJobData {
   return {
-    to: env.ADMIN_EMAIL,
+    to: recipient,
+    recipientKey: 'staff',
+    channel: 'cloudflare-worker',
+    ...(content.replyTo ? { replyTo: content.replyTo } : {}),
     subject: content.subject,
     message: content.message,
     html: content.html,

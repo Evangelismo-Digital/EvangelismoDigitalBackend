@@ -8,8 +8,8 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import type { Job } from 'bullmq'
 
 const { mockSend } = vi.hoisted(() => ({ mockSend: vi.fn() }))
-vi.mock('@infra/mail/nodemailer-mail-sender', () => ({
-  NodemailerMailSender: class {
+vi.mock('@infra/mail/brevo-mail-sender', () => ({
+  BrevoMailSender: class {
     send = mockSend
   },
 }))

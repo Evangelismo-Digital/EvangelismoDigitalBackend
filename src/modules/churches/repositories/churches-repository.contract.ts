@@ -22,7 +22,18 @@ export interface ChurchesRepositoryUnderTest {
   create: () => Promise<ChurchesRepository> | ChurchesRepository
 }
 
-const BASE = { name: 'Igreja Central', address: 'Av Paulista, 1000', lat: -23.5505, lon: -46.6333 }
+const BASE = {
+  name: 'Igreja Central',
+  denomination: 'IPB',
+  address: 'Av Paulista, 1000 - Bela Vista, São Paulo - SP',
+  phone: '1133334444',
+  email: 'contato@ipbcentral.org.br',
+  website: 'https://ipbcentral.org.br',
+  sourceUrl: 'https://www.icalvinus.app/consulta_ipb/anuario_igrejas.html',
+  sourceId: null as string | null,
+  lat: -23.5505,
+  lon: -46.6333,
+}
 
 export function describeChurchesRepositoryContract(label: string, setup: ChurchesRepositoryUnderTest): void {
   describe(`ChurchesRepository contract — ${label}`, () => {
@@ -38,58 +49,37 @@ export function describeChurchesRepositoryContract(label: string, setup: Churche
     }
 
     describe('findByParams — the duplicate check', () => {
-      it('matches on the same name alone, whatever the coordinates', async () => {
-        await seed()
-
-        const found = await repository.findByParams({ name: BASE.name, lat: 10, lon: 10 })
-
-        expect(isOk(found)).toBe(true)
-        if (isOk(found)) expect(found.value).not.toBeNull()
-      })
-
-      it('matches on the same coordinates alone, whatever the name', async () => {
-        // The half that used to differ: the double required the name to match
-        // too, so it accepted duplicates the database rejects.
+      it('matches when both name and address match, ignoring casing and surrounding whitespace', async () => {
         await seed()
 
         const found = await repository.findByParams({
-          name: 'Um Nome Totalmente Diferente',
-          lat: BASE.lat,
-          lon: BASE.lon,
+          name: '  igreja central  ',
+          address: '  AV PAULISTA, 1000 - BELA VISTA, SÃO PAULO - SP ',
         })
 
         expect(isOk(found)).toBe(true)
         if (isOk(found)) expect(found.value).not.toBeNull()
       })
 
-      it('matches a name differing only by case', async () => {
+      it('allows two churches with the same name at different addresses (e.g., different cities)', async () => {
         await seed()
 
-        const found = await repository.findByParams({ name: 'igreja central', lat: 10, lon: 10 })
+        const found = await repository.findByParams({
+          name: BASE.name,
+          address: 'Rua XV de Novembro, 200 - Centro, Curitiba - PR',
+        })
 
-        if (isOk(found)) expect(found.value).not.toBeNull()
+        expect(isOk(found)).toBe(true)
+        if (isOk(found)) expect(found.value).toBeNull()
       })
 
-      it('matches a name differing only by surrounding whitespace', async () => {
+      it('allows two churches with different names at the same address or coordinates', async () => {
         await seed()
 
-        const found = await repository.findByParams({ name: '  Igreja Central  ', lat: 10, lon: 10 })
-
-        if (isOk(found)) expect(found.value).not.toBeNull()
-      })
-
-      it('treats coordinates as equal to six decimal places', async () => {
-        await seed({ lat: -23.5505004, lon: -46.6333004 })
-
-        const found = await repository.findByParams({ name: 'Outro', lat: -23.5505001, lon: -46.6333001 })
-
-        if (isOk(found)) expect(found.value).not.toBeNull()
-      })
-
-      it('does not match when only one coordinate lines up', async () => {
-        await seed()
-
-        const found = await repository.findByParams({ name: 'Outro', lat: BASE.lat, lon: -40.0 })
+        const found = await repository.findByParams({
+          name: 'Um Nome Totalmente Diferente',
+          address: BASE.address,
+        })
 
         expect(isOk(found)).toBe(true)
         if (isOk(found)) expect(found.value).toBeNull()
@@ -98,7 +88,7 @@ export function describeChurchesRepositoryContract(label: string, setup: Churche
       it('returns null — not an error — when nothing matches', async () => {
         await seed()
 
-        const found = await repository.findByParams({ name: 'Inexistente', lat: 1, lon: 1 })
+        const found = await repository.findByParams({ name: 'Inexistente', address: 'Rua X, 1' })
 
         expect(isOk(found)).toBe(true)
         if (isOk(found)) expect(found.value).toBeNull()
@@ -211,15 +201,74 @@ export function describeChurchesRepositoryContract(label: string, setup: Churche
     })
 
     describe('createChurch', () => {
-      it('assigns a public id the caller can use afterwards', async () => {
-        const created = await repository.createChurch(BASE)
+      it('assigns a public id and persists denomination, contact fields, and source identity', async () => {
+        const created = await repository.createChurch({ ...BASE, sourceId: 'ipb-001' })
 
         expect(isOk(created)).toBe(true)
         if (isOk(created)) {
           expect(created.value.publicId).toBeTruthy()
+          expect(created.value.denomination).toBe('IPB')
+          expect(created.value.phone).toBe('1133334444')
+          expect(created.value.email).toBe('contato@ipbcentral.org.br')
+          expect(created.value.website).toBe('https://ipbcentral.org.br')
+          expect(created.value.sourceUrl).toBe('https://www.icalvinus.app/consulta_ipb/anuario_igrejas.html')
+          expect(created.value.sourceId).toBe('ipb-001')
 
           const found = await repository.findByName(BASE.name)
           if (isOk(found)) expect(found.value?.publicId).toBe(created.value.publicId)
+        }
+      })
+
+      it('defaults denomination to OTHER and optional metadata to null when omitted', async () => {
+        const created = await repository.createChurch({
+          name: 'Igreja Local',
+          address: 'Rua Flores, 10 - Centro, Niterói - RJ',
+          lat: -22.9,
+          lon: -43.1,
+        })
+
+        expect(isOk(created)).toBe(true)
+        if (isOk(created)) {
+          expect(created.value.denomination).toBe('OTHER')
+          expect(created.value.phone).toBeNull()
+          expect(created.value.email).toBeNull()
+          expect(created.value.website).toBeNull()
+          expect(created.value.sourceUrl).toBeNull()
+          expect(created.value.sourceId).toBeNull()
+        }
+      })
+
+      it('allows two churches with the same name in different addresses and carries public metadata in findNearest', async () => {
+        const first = await repository.createChurch({
+          ...BASE,
+          address: 'Rua A, 10 - Centro, São Paulo - SP',
+          lat: -23.5506,
+          lon: -46.6334,
+        })
+        const second = await repository.createChurch({
+          ...BASE,
+          denomination: 'CBN',
+          address: 'Rua B, 20 - Centro, Curitiba - PR',
+          phone: null,
+          email: null,
+          website: null,
+          lat: -25.4284,
+          lon: -49.2733,
+        })
+
+        expect(isOk(first)).toBe(true)
+        expect(isOk(second)).toBe(true)
+
+        const nearest = await repository.findNearest({ userLat: -23.5505, userLon: -46.6333, limit: 2 })
+        expect(isOk(nearest)).toBe(true)
+        if (isOk(nearest)) {
+          expect(nearest.value).toHaveLength(2)
+          expect(nearest.value[0].denomination).toBe('IPB')
+          expect(nearest.value[0].phone).toBe('1133334444')
+          expect(nearest.value[0].email).toBe('contato@ipbcentral.org.br')
+          expect(nearest.value[0].website).toBe('https://ipbcentral.org.br')
+          expect(nearest.value[1].denomination).toBe('CBN')
+          expect(nearest.value[1].phone).toBeNull()
         }
       })
     })

@@ -26,9 +26,10 @@ export const CACHE_CONFIG = {
      * otherwise be served for up to DEFAULT_TTL_SECONDS. v2: `totalFound` counts
      * the churches returned, walking routes avoid ferries, and the church
      * addresses were normalised (2026-10-25). v3: the response carries `origin`,
-     * the point the routes start from (2026-10-25). Old keys simply expire.
+     * the point the routes start from (2026-10-25). v4: nearby churches expose
+     * `denomination`, `phone`, `email`, and `website` (2026-12-29). Old keys simply expire.
      */
-    PREFIX: 'cache:nearest-churches:v3:',
+    PREFIX: 'cache:nearest-churches:v4:',
     DEFAULT_TTL_SECONDS: SECONDS_PER_DAY * DAYS_PER_WEEK,
 
     /**

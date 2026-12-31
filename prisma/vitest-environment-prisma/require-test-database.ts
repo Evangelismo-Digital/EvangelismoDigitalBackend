@@ -5,7 +5,9 @@ export function requireTestDatabase(databaseUrl: string | undefined): { url: URL
   const url = new URL(databaseUrl)
   const name = url.pathname.slice(1)
   if (!name.endsWith('_test')) {
-    throw new Error(`The test suites erase data and refuse to use the database "${name}": its name must end in "_test".`)
+    throw new Error(
+      `The test suites erase data and refuse to use the database "${name}": its name must end in "_test".`,
+    )
   }
 
   return { url, name }

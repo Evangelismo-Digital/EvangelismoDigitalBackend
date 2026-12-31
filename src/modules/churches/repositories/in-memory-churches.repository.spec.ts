@@ -120,20 +120,26 @@ describe('InMemoryChurchesRepository', () => {
       if (isOk(result)) expect(result.value).toBeNull()
     })
 
-    it('detects a duplicate by name or by coordinates', async () => {
+    it('detects a duplicate when both name and address match', async () => {
       await seed('Igreja Central', -23.55, -46.63)
 
-      const byName = await repository.findByParams({ name: 'Igreja Central', lat: 0, lon: 0 })
-      const byCoords = await repository.findByParams({ name: 'Outro Nome', lat: -23.55, lon: -46.63 })
+      const duplicate = await repository.findByParams({
+        name: 'igreja central',
+        address: '  rua igreja central  ',
+      })
+      const sameNameOtherAddress = await repository.findByParams({
+        name: 'Igreja Central',
+        address: 'Outro Endereço, 99',
+      })
 
-      if (isOk(byName)) expect(byName.value).not.toBeNull()
-      if (isOk(byCoords)) expect(byCoords.value).not.toBeNull()
+      if (isOk(duplicate)) expect(duplicate.value).not.toBeNull()
+      if (isOk(sameNameOtherAddress)) expect(sameNameOtherAddress.value).toBeNull()
     })
 
-    it('returns null when neither name nor coordinates match', async () => {
+    it('returns null when neither name nor address matches', async () => {
       await seed('Igreja Central', -23.55, -46.63)
 
-      const result = await repository.findByParams({ name: 'Outra', lat: 10, lon: 10 })
+      const result = await repository.findByParams({ name: 'Outra', address: 'Rua Outra, 1' })
 
       if (isOk(result)) expect(result.value).toBeNull()
     })

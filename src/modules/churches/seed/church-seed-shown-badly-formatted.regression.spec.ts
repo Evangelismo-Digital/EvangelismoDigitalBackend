@@ -1,5 +1,6 @@
+import path from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { CHURCH_SEED } from './church-seed-data'
+import { isWithinBrazilBounds, loadSeedChurchesFromDir } from './church-seed-loader'
 
 /**
  * Regression: **church names and addresses were shown badly formatted.**
@@ -7,13 +8,19 @@ import { CHURCH_SEED } from './church-seed-data'
  * The seeded list reached people as-is: "igreja batista carisma" / "r. atílio
  * vivacqua…" were all lowercase, "PRIMEIRA IGREJA BATISTA TANGUA" all caps,
  * "001, R. Prof. Lara Vilela, 140…" carried a stray prefix, and addresses mixed
- * "Niterói/RJ", "Niterói - RJ" and trailing CEPs. The seed replaces the table on
- * every deploy, so this is what production showed. Found by the frontend's
+ * "Niterói/RJ", "Niterói - RJ" and trailing CEPs. Found by the frontend's
  * real-backend suite. Defect: bad church seed data (2026-10-25).
+ *
+ * Extended for national datasets (`prisma/seed-data/{ipb,cbn,manual}.json`):
+ * accepts either `Rua, nº - Bairro, Cidade - UF` or `Rua, nº - Cidade - UF`
+ * (when neighborhood is absent), with optional alphanumeric house suffixes like
+ * `123A` or `123-B`.
  */
-
-/** `Rua, nº - Bairro, Cidade - UF` */
-const ADDRESS_FORMAT = /^[^,]+, \d+ - [^,]+, [^,-]+ - [A-Z]{2}$/
+const ADDRESS_FORMAT =
+  /^[^,]+, (?:\d+[A-Za-z0-9/-]*|(?:Qd\.?|Quadra|Lt\.?|Lotes?|Ch[áa]cara|[ÁA]rea Especial|Conj\.?|Conjunto) [A-Za-zÀ-ÿ0-9/.]+(?:-[A-Za-zÀ-ÿ0-9/.]+)?(?: [A-Za-zÀ-ÿ0-9/.]+(?:-[A-Za-zÀ-ÿ0-9/.]+)?)*) - (?:[^,]+, )?(?:[^,-]|-(?!\s))+ - [A-Z]{2}$/
+const PLACEHOLDER_ADDRESS_TEXT = /\b(?:n[aã]o\s+consta|sem\s+bairro|indefinido)\b/i
+const UUID_FORMAT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+const SEED_DATA_DIR = path.resolve(process.cwd(), 'prisma/seed-data')
 
 function isShouting(text: string): boolean {
   return text === text.toUpperCase()
@@ -24,17 +31,29 @@ function isWhispering(text: string): boolean {
 }
 
 describe('Regression: church names and addresses were shown badly formatted', () => {
-  it.each(CHURCH_SEED.map((church) => [church.name, church.address]))(
-    '%s has a cased name and a `Rua, nº - Bairro, Cidade - UF` address',
-    (name, address) => {
-      expect(isShouting(name) || isWhispering(name)).toBe(false)
-      expect(address).toMatch(ADDRESS_FORMAT)
-    },
-  )
+  it('enforces cased names, normalized addresses, valid UUIDs, and Brazil bounds across all seed JSONs', async () => {
+    const churches = await loadSeedChurchesFromDir(SEED_DATA_DIR)
+    expect(churches.length).toBeGreaterThan(0)
+
+    const seenIds = new Set<string>()
+    for (const church of churches) {
+      expect(isShouting(church.name) || isWhispering(church.name), `Bad name casing: ${church.name}`).toBe(false)
+      expect(church.address, `Bad address format for ${church.name}: ${church.address}`).toMatch(ADDRESS_FORMAT)
+      expect(church.address, `Placeholder neighborhood in ${church.name}: ${church.address}`).not.toMatch(
+        PLACEHOLDER_ADDRESS_TEXT,
+      )
+      if (church.website) {
+        const parsed = new URL(church.website)
+        expect(parsed.username, `Email leaked into website for ${church.name}`).toBe('')
+      }
+      expect(church.publicId).toMatch(UUID_FORMAT)
+      expect(seenIds.has(church.publicId)).toBe(false)
+      seenIds.add(church.publicId)
+      expect(isWithinBrazilBounds(church.lat, church.lon), `Out of Brazil bounds: ${church.name}`).toBe(true)
+    }
+  })
 
   it('rejects every defect it was written for', () => {
-    // Counterweight: a format check that accepts the broken originals proves
-    // nothing about the data above.
     for (const broken of [
       'r. atílio vivacqua, 101 - jardim américa, rio de janeiro - rj',
       '001, R. Prof. Lara Vilela, 140 - São Domingos, Niterói - RJ',
@@ -45,19 +64,5 @@ describe('Regression: church names and addresses were shown badly formatted', ()
     }
     expect(isWhispering('igreja batista carisma')).toBe(true)
     expect(isShouting('PRIMEIRA IGREJA BATISTA TANGUA')).toBe(true)
-  })
-
-  it('keeps every church identifiable and placed in Brazil', () => {
-    expect(CHURCH_SEED.length).toBeGreaterThan(0)
-    for (const { publicId } of CHURCH_SEED) {
-      expect(publicId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/)
-    }
-    expect(new Set(CHURCH_SEED.map((church) => church.publicId)).size).toBe(CHURCH_SEED.length)
-    for (const { lat, lon } of CHURCH_SEED) {
-      expect(lat).toBeGreaterThan(-34)
-      expect(lat).toBeLessThan(6)
-      expect(lon).toBeGreaterThan(-74)
-      expect(lon).toBeLessThan(-34)
-    }
   })
 })

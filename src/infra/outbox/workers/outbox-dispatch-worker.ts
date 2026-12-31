@@ -12,7 +12,11 @@ import { captureError } from '@infra/sentry/capture'
 export function createOutboxDispatchJobProcessor(processor: OutboxProcessor) {
   return async (job: Job<IOutboxEventJobData>): Promise<void> => {
     try {
-      await processor.processSingleEvent(job.data.event)
+      if (typeof processor.processByPublicId === 'function') {
+        await processor.processByPublicId(job.data.publicId)
+      } else {
+        await processor.processSingleEvent(job.data.event)
+      }
     } catch (error) {
       logger.error({ jobId: job.id, publicId: job.data.publicId, error }, 'Falha no processamento do evento de outbox')
       captureError(error, { jobId: job.id, publicId: job.data.publicId })

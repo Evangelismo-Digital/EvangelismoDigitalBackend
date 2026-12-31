@@ -9,4 +9,6 @@ export const EMAIL_LOGS = {
   SMTP_VERIFY_FAILED: 'transportador SMTP falhou na verificação',
   SMTP_CIRCUIT_OPENED:
     'Circuito do SMTP aberto após falhas consecutivas; envios falharão rápido e o transportador será recriado.',
+  BREVO_CIRCUIT_OPENED:
+    'Circuito da API Brevo aberto após falhas consecutivas; envios falharão rápido até meia-abertura.',
 } as const

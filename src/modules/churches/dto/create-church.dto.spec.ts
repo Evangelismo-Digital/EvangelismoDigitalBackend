@@ -34,12 +34,50 @@ describe('createChurchBodySchema coordinates', () => {
   })
 })
 
-describe('createChurchBodySchema name and address', () => {
-  it('stores them in lower case', () => {
-    expect(createChurchBodySchema.parse(church({ lat: -22.9, lon: -43.1 }))).toMatchObject({
-      name: 'igreja batista central',
-      address: 'rua da conceição, 100 - centro, niterói - rj',
+describe('createChurchBodySchema name, address, and metadata', () => {
+  it('preserves casing while trimming whitespace and defaults denomination to OTHER', () => {
+    expect(
+      createChurchBodySchema.parse({
+        name: '  Igreja Batista Central  ',
+        address: '  Rua da Conceição, 100 - Centro, Niterói - RJ  ',
+        lat: -22.9,
+        lon: -43.1,
+      }),
+    ).toMatchObject({
+      name: 'Igreja Batista Central',
+      address: 'Rua da Conceição, 100 - Centro, Niterói - RJ',
+      denomination: 'OTHER',
     })
+  })
+
+  it('accepts optional denomination, phone (normalized to digits), email, and website', () => {
+    expect(
+      createChurchBodySchema.parse({
+        ...church({ lat: -22.9, lon: -43.1 }),
+        denomination: 'ipb',
+        phone: '(21) 99999-1234',
+        email: 'Contato@IPB.org.br',
+        website: 'https://ipb.org.br',
+      }),
+    ).toMatchObject({
+      denomination: 'IPB',
+      phone: '21999991234',
+      email: 'contato@ipb.org.br',
+      website: 'https://ipb.org.br',
+    })
+  })
+
+  it('rejects invalid phone, email, or non-http website', () => {
+    expect(createChurchBodySchema.safeParse({ ...church({ lat: -22.9, lon: -43.1 }), phone: '123' }).success).toBe(
+      false,
+    )
+    expect(
+      createChurchBodySchema.safeParse({ ...church({ lat: -22.9, lon: -43.1 }), email: 'bad-email' }).success,
+    ).toBe(false)
+    expect(
+      createChurchBodySchema.safeParse({ ...church({ lat: -22.9, lon: -43.1 }), website: 'javascript:alert(1)' })
+        .success,
+    ).toBe(false)
   })
 })
 

@@ -1,5 +1,4 @@
 export function contactUserSubjectTextTemplate(name: string) {
-  return `
-            Graça e paz, ${name}. Ficamos felizes com o seu contato!
-        `
+  const trimmed = name.trim()
+  return trimmed ? `Boas-vindas ao ApologetIA, ${trimmed}!` : 'Boas-vindas ao ApologetIA'
 }

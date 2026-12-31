@@ -338,6 +338,20 @@ describe('createMailJobProcessor', () => {
       expect(job.updateData).toHaveBeenCalledWith({ ...job.data, emails: [emailUser] })
     })
 
+    it('falha parcial no envio de staff (Brevo 429): re-tenta apenas o e-mail da equipe sem reenviar ao visitante', async () => {
+      const staffEmail = { ...emailStaff, to: 'equipe@apologetia.com.br' }
+      const brevoTransientError = new SmtpDispatchError(new Error('Brevo API HTTP 429: Rate limited'))
+
+      mockSendEmailExecute.mockResolvedValueOnce(ok({})).mockResolvedValueOnce(err(brevoTransientError))
+
+      const job = makeJob({ emails: [emailUser, staffEmail] })
+
+      await expect(processor(job)).rejects.toBe(brevoTransientError)
+
+      expect(repository.updatePendingRecipients).toHaveBeenCalledWith(PUBLIC_ID, ['equipe@apologetia.com.br'])
+      expect(job.updateData).toHaveBeenCalledWith({ ...job.data, emails: [staffEmail] })
+    })
+
     it('falha total: não persiste destinatários pendentes (gate de falha parcial)', async () => {
       mockSendEmailExecute.mockResolvedValue(err(new SmtpDispatchError(new Error('smtp caiu'))))
       const job = makeJob()
@@ -721,20 +735,20 @@ describe('createJobFailureHandler', () => {
     )
   })
 
-  it('UnrecoverableError é tratado como definitivo mesmo com tentativas restantes (reverte outbox e captura Sentry)', async () => {
+  it('UnrecoverableError é tratado como definitivo mesmo com tentativas restantes (marca FAILED e captura Sentry)', async () => {
     const unrecoverable = new UnrecoverableError('550 Recipient address rejected')
 
     await handleJobFailure(makeJob({ attemptsMade: 1, attempts: 3 }), unrecoverable)
 
-    expect(repository.updateStatus).toHaveBeenCalledWith(PUBLIC_ID, IOutboxEventStatus.PENDING)
+    expect(repository.updateStatus).toHaveBeenCalledWith(PUBLIC_ID, IOutboxEventStatus.FAILED)
     expect(mockCaptureError).toHaveBeenCalledWith(unrecoverable, { jobId: 'job-1', publicId: PUBLIC_ID })
   })
 
-  it('trata erro duck-typed com name === UnrecoverableError como definitivo', async () => {
+  it('trata erro duck-typed com name === UnrecoverableError como definitivo (marca FAILED)', async () => {
     const duckTyped = Object.assign(new Error('fatal error'), { name: 'UnrecoverableError' })
     await handleJobFailure(makeJob({ attemptsMade: 1 }), duckTyped)
 
-    expect(repository.updateStatus).toHaveBeenCalledWith(PUBLIC_ID, IOutboxEventStatus.PENDING)
+    expect(repository.updateStatus).toHaveBeenCalledWith(PUBLIC_ID, IOutboxEventStatus.FAILED)
     expect(mockCaptureError).toHaveBeenCalledWith(duckTyped, { jobId: 'job-1', publicId: PUBLIC_ID })
   })
 

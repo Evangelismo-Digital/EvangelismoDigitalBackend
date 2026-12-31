@@ -30,3 +30,9 @@ build
 
 # Local security scanner credentials (SNYK_TOKEN), 0600
 .env.security
+
+# Local ETL raw scrapes, geocode cache, and review reports
+.cache/churches-etl/
+
+# Local Cloudflare Wrangler state
+.wrangler/

@@ -54,7 +54,7 @@ describe('schedules after Redis restarts under a running worker', () => {
 
     connection.disconnect(true)
 
-    await vi.waitFor(async () => expect(await queue.getJobSchedulersCount()).toBe(5), { timeout: 5_000 })
+    await vi.waitFor(async () => expect(await queue.getJobSchedulersCount()).toBe(4), { timeout: 5_000 })
   })
 
   // Counterweight: reconnecting without losing anything must not pile schedules up.
@@ -67,8 +67,8 @@ describe('schedules after Redis restarts under a running worker', () => {
 
     await vi.waitFor(() => expect(restored).toHaveBeenCalledTimes(1), { timeout: 5_000 })
     await restored.mock.results[0]?.value
-    expect(await queue.getJobSchedulersCount()).toBe(5)
-    expect(await queue.getDelayedCount()).toBe(5)
+    expect(await queue.getJobSchedulersCount()).toBe(4)
+    expect(await queue.getDelayedCount()).toBe(4)
     expect(logger.error).not.toHaveBeenCalled()
   })
 })

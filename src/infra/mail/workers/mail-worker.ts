@@ -5,17 +5,36 @@ import { logWorkerErrors } from '@infra/redis/connections/log-worker-errors'
 import { logger } from '@infra/logger'
 import { createWorkerConnection, getRedisCache } from '@infra/redis/clients/clients'
 import { IOutboxRepository, IOutboxEventStatus } from '@infra/outbox/repositories/outbox-repository.interface'
+import { IMailChannelControlRepository } from '@infra/mail/repositories/mail-channel-control-repository.interface'
+import { PrismaMailChannelControlRepository } from '@infra/mail/repositories/prisma-mail-channel-control.repository'
+import { IEmailSuppressionRepository } from '@infra/mail/repositories/email-suppression-repository.interface'
+import { PrismaEmailSuppressionRepository } from '@infra/mail/repositories/prisma-email-suppression.repository'
+import { createPermanentMailError } from '@infra/mail/http-mail-helpers'
 import { isErr } from '@common/utils/result'
 import { JobAlreadyProcessingError } from '@infra/mail/errors/job-already-processing-error'
 import { SmtpDispatchError } from '@infra/mail/errors/smtp-dispatch-error'
 import { InfrastructureError } from '@common/errors/infrastructure-error'
 import { IOutboxDispatchData } from '@infra/outbox/interfaces/outbox-dispatch-data.interface'
+import { IMailJobData } from '@infra/mail/interfaces/mail-job-data.interface'
 import { QUEUE } from '@common/messages/constants/queue/queue'
 import { REDIS_CONSTANTS } from '@common/messages/constants/redis/redis'
 import { WORKER_CONSTANTS } from '@common/messages/constants/workers/workers'
+import { OUTBOX_CONSTANTS } from '@common/messages/constants/outbox/outbox'
 import { WORKER_LOGS } from '@common/messages/constants/logs/worker'
 import { captureError } from '@infra/sentry/capture'
 import { env } from '@config/env/index'
+import { computeOutboxNextAttemptAt, OUTBOX_ERROR_CODES } from '@infra/outbox/policies/outbox-retry-policy'
+import {
+  BatchPartition,
+  RecipientSendAttempt,
+  classifySendFailure,
+  deleteEventSafely,
+  markTerminalFailedSafely,
+  partitionBatchAttempts,
+  resolveMailChannel,
+  resolveRecipientKey,
+  revertToPendingSafely,
+} from './mail-batch-outcome'
 import {
   collectMetricsEmailsSent,
   collectMetricsEmailsFailed,
@@ -28,36 +47,49 @@ type JobLogger = typeof logger
 type MailJob = Job<IOutboxDispatchData>
 type RedisCache = ReturnType<typeof getRedisCache>
 
-export function createMailJobProcessor(outboxRepository: IOutboxRepository) {
+interface MailBatchContext {
+  job: MailJob
+  outboxRepository: IOutboxRepository
+  childLogger: JobLogger
+  redisCache: RedisCache
+  idempotencyKey: string
+  channelControl?: IMailChannelControlRepository
+  suppressionRepo?: IEmailSuppressionRepository
+}
+
+export function createMailJobProcessor(
+  outboxRepository: IOutboxRepository,
+  channelControl?: IMailChannelControlRepository,
+  suppressionRepo?: IEmailSuppressionRepository,
+) {
   return async (job: MailJob): Promise<void> => {
-    const { publicId } = job.data
+    const { publicId, dispatchVersion } = job.data
     const childLogger = logger.child({ jobId: job.id, publicId })
     const redisCache = getRedisCache()
     const idempotencyKey = `${REDIS_CONSTANTS.KEYS.IDEMPOTENCY_EMAIL_PREFIX}${publicId}`
+    const ctx: MailBatchContext = {
+      job,
+      outboxRepository,
+      childLogger,
+      redisCache,
+      idempotencyKey,
+      channelControl,
+      suppressionRepo,
+    }
 
     if (await discardIfExpired(job, outboxRepository, childLogger)) return
     if (await alreadyHandled(job, outboxRepository, childLogger, redisCache, idempotencyKey)) return
 
-    await sendBatch(job, outboxRepository, childLogger, redisCache, idempotencyKey)
+    const completedBatch = await sendBatch(ctx)
+    if (!completedBatch) return
 
-    // Fase 2: limpeza do outbox. NUNCA remove a chave de idempotência aqui: com
-    // 'completed' já gravado, o retry do BullMQ cai no branch de deduplicação
-    // acima e apenas re-deleta a linha — sem reenviar e-mails.
-    const deleteResult = await outboxRepository.delete(publicId)
-
-    if (isErr(deleteResult)) {
-      throw deleteResult.error
-    }
+    const deleteResult = await deleteEventSafely(outboxRepository, publicId, dispatchVersion)
+    if (isErr(deleteResult)) throw deleteResult.error
 
     childLogger.info('OutboxEvent deletado com sucesso do banco de dados')
   }
 }
 
-/**
- * Gate de expiração — ANTES da chave de idempotência: um link morto nunca é
- * enviado (ex.: o backoff do retry cruzou a janela do token na fila). Sucesso
- * sem envio; só a falha do delete dispara retry (que re-tenta só o delete).
- */
 async function discardIfExpired(
   job: MailJob,
   outboxRepository: IOutboxRepository,
@@ -68,24 +100,13 @@ async function discardIfExpired(
   }
 
   childLogger.warn(WORKER_LOGS.EXPIRED_JOB_SKIPPED)
-
   const deleteResult = await outboxRepository.delete(job.data.publicId)
+  if (isErr(deleteResult)) throw deleteResult.error
 
-  if (isErr(deleteResult)) {
-    throw deleteResult.error
-  }
-
-  // Contabiliza só após o delete: se o delete falhar e o BullMQ re-tentar, o
-  // skip não é contado em duplicidade (o job continua expirado no retry).
   collectMetricsEmailsSkipped?.inc({ reason: 'expired' })
-
   return true
 }
 
-/**
- * Reivindica a chave de idempotência. Se outra execução já a detém, decide entre
- * re-deletar a linha (lote já enviado) e devolver o job à fila (em processamento).
- */
 async function alreadyHandled(
   job: MailJob,
   outboxRepository: IOutboxRepository,
@@ -100,159 +121,285 @@ async function alreadyHandled(
     WORKER_CONSTANTS.IDEMPOTENCY_TTL.PROCESSING_SECONDS,
     'NX',
   )
-
-  if (acquired) {
-    return false
-  }
+  if (acquired) return false
 
   const status = await redisCache.get(idempotencyKey)
-
   if (status !== 'completed') {
     collectMetricsEmailsSkipped?.inc({ reason: 'processing' })
     throw new JobAlreadyProcessingError()
   }
 
   childLogger.warn(WORKER_LOGS.BATCH_ALREADY_SENT)
+  const deleteResult = await deleteEventSafely(outboxRepository, job.data.publicId, job.data.dispatchVersion)
+  if (isErr(deleteResult)) throw deleteResult.error
 
-  const deleteResult = await outboxRepository.delete(job.data.publicId)
-
-  if (isErr(deleteResult)) {
-    // Lançamos a falha do BD para o BullMQ tentar deletar no próximo ciclo
-    throw deleteResult.error
-  }
-
-  // Contabiliza só após o delete (mesma razão do gate de expiração).
   collectMetricsEmailsSkipped?.inc({ reason: 'already_sent' })
-
   return true
 }
 
-/**
- * Fase 1: envio dos e-mails. O catch cobre APENAS esta fase — aqui a chave de
- * idempotência ainda vale 'processing', então removê-la para liberar o retry é
- * seguro.
- */
-async function sendBatch(
-  job: MailJob,
-  outboxRepository: IOutboxRepository,
-  childLogger: JobLogger,
-  redisCache: RedisCache,
-  idempotencyKey: string,
-): Promise<void> {
+async function sendBatch(ctx: MailBatchContext): Promise<boolean> {
   try {
-    await dispatchAndEvaluate(job, outboxRepository, childLogger)
-
-    childLogger.info('Lote de e-mails processado com sucesso.')
-
-    await redisCache.set(idempotencyKey, 'completed', 'EX', WORKER_CONSTANTS.IDEMPOTENCY_TTL.COMPLETED_SECONDS)
-  } catch (err) {
-    await redisCache.del(idempotencyKey)
-
-    if (err instanceof InfrastructureError || isUnrecoverable(err)) {
-      throw err
+    const outcome = await dispatchAndEvaluate(ctx)
+    if (outcome === 'deferred') {
+      await ctx.redisCache.del(ctx.idempotencyKey)
+      return false
     }
 
+    ctx.childLogger.info('Lote de e-mails processado com sucesso.')
+    await ctx.redisCache.set(ctx.idempotencyKey, 'completed', 'EX', WORKER_CONSTANTS.IDEMPOTENCY_TTL.COMPLETED_SECONDS)
+    return true
+  } catch (err) {
+    await ctx.redisCache.del(ctx.idempotencyKey)
+    if (err instanceof InfrastructureError || isUnrecoverable(err)) throw err
     throw new SmtpDispatchError(err)
   }
 }
 
-/** Dispara o lote e traduz o resultado em métricas, retry seletivo ou exceção. */
-async function dispatchAndEvaluate(
+async function dispatchAndEvaluate(ctx: MailBatchContext): Promise<'completed' | 'deferred'> {
+  const { emails } = ctx.job.data
+  ctx.childLogger.info(`Processando lote de ${emails.length} e-mails...`)
+
+  const end = collectMetricsEmailBatchDuration?.startTimer()
+  const attempts = await Promise.all(emails.map((email) => sendSingleRecipient(ctx, email)))
+  end?.()
+
+  const partition = partitionBatchAttempts(attempts)
+  recordPartitionMetrics(partition)
+
+  return finalizePartition(ctx.job, ctx.outboxRepository, ctx.childLogger, partition)
+}
+
+async function isAlreadySentRecipient(
+  email: IMailJobData,
+  recipientIdemKey: string,
+  redisCache: RedisCache,
+): Promise<boolean> {
+  if (!email.recipientKey) return false
+  return (await redisCache.get(recipientIdemKey)) === 'completed'
+}
+
+function makeSuppressedAttempt(
+  email: IMailJobData,
+  recipientKey: string,
+  channel: 'brevo' | 'cloudflare-worker',
+): RecipientSendAttempt {
+  collectMetricsEmailsSkipped?.inc({ reason: 'suppressed' })
+  return {
+    email,
+    recipientKey,
+    channel,
+    kind: 'permanent',
+    error: createPermanentMailError(`Suppressed recipient skipped before Brevo call: ${email.to}`),
+  }
+}
+
+async function sendSingleRecipient(ctx: MailBatchContext, email: IMailJobData): Promise<RecipientSendAttempt> {
+  const recipientKey = resolveRecipientKey(email)
+  const channel = resolveMailChannel(email)
+  const recipientIdemKey = `${REDIS_CONSTANTS.KEYS.IDEMPOTENCY_EMAIL_PREFIX}${ctx.job.data.publicId}:${recipientKey}`
+
+  if (await isAlreadySentRecipient(email, recipientIdemKey, ctx.redisCache)) {
+    return { email, recipientKey, channel, kind: 'skipped' }
+  }
+  if (channel === 'brevo' && (await isRecipientSuppressed(email.to, ctx.suppressionRepo))) {
+    return makeSuppressedAttempt(email, recipientKey, channel)
+  }
+  const pausedUntil = await checkChannelPaused(channel, ctx.channelControl)
+  if (pausedUntil) {
+    return { email, recipientKey, channel, kind: 'quota_paused', resumeAt: pausedUntil }
+  }
+
+  return executeRecipientSend(ctx, email, recipientKey, channel, recipientIdemKey)
+}
+
+async function isRecipientSuppressed(email: string, suppressionRepo?: IEmailSuppressionRepository): Promise<boolean> {
+  if (!suppressionRepo) return false
+  const res = await suppressionRepo.isSuppressed(email)
+  return !isErr(res) && res.value
+}
+
+async function checkChannelPaused(
+  channel: 'brevo' | 'cloudflare-worker',
+  channelControl?: IMailChannelControlRepository,
+): Promise<Date | null> {
+  if (!channelControl) return null
+  const stateResult = await channelControl.getChannelState(channel)
+  if (!isErr(stateResult) && stateResult.value.paused && stateResult.value.pausedUntil) {
+    return stateResult.value.pausedUntil
+  }
+  return null
+}
+
+async function executeRecipientSend(
+  ctx: MailBatchContext,
+  email: IMailJobData,
+  recipientKey: string,
+  channel: 'brevo' | 'cloudflare-worker',
+  recipientIdemKey: string,
+): Promise<RecipientSendAttempt> {
+  try {
+    const result = await makeSendEmailUseCase().execute(email)
+    if (!isErr(result)) {
+      if (email.recipientKey) {
+        await ctx.redisCache.set(
+          recipientIdemKey,
+          'completed',
+          'EX',
+          WORKER_CONSTANTS.IDEMPOTENCY_TTL.COMPLETED_SECONDS,
+        )
+      }
+      await ctx.channelControl?.recordSuccess(channel)
+      return { email, recipientKey, channel, kind: 'sent' }
+    }
+    return await handleRecipientFailure(email, result.error, ctx.channelControl)
+  } catch (thrown) {
+    return handleRecipientFailure(email, thrown, ctx.channelControl)
+  }
+}
+
+async function handleRecipientFailure(
+  email: IMailJobData,
+  error: unknown,
+  channelControl?: IMailChannelControlRepository,
+): Promise<RecipientSendAttempt> {
+  const attempt = classifySendFailure(email, error, isPermanentSmtpError)
+  if (attempt.kind === 'quota_paused' && attempt.resumeAt) {
+    await channelControl?.pauseChannel(attempt.channel, attempt.resumeAt, OUTBOX_ERROR_CODES.BREVO_QUOTA_EXCEEDED)
+  }
+  return attempt
+}
+
+function recordFailedAttemptMetrics(failures: readonly RecipientSendAttempt[]): void {
+  for (const failure of failures) {
+    collectMetricsEmailsFailed?.inc({
+      error_type: failure.error instanceof InfrastructureError ? 'infra' : 'smtp',
+    })
+  }
+}
+
+function recordPartitionMetrics(partition: BatchPartition): void {
+  const sentCount = partition.succeeded.filter((item) => item.kind === 'sent').length
+  if (sentCount > 0) collectMetricsEmailsSent?.inc(sentCount)
+
+  recordFailedAttemptMetrics([...partition.permanent, ...partition.transient, ...partition.quotaPaused])
+  if (partition.permanent.length > 0) collectMetricsEmailsPermanentRejections?.inc(partition.permanent.length)
+}
+
+async function finalizePartition(
   job: MailJob,
   outboxRepository: IOutboxRepository,
   childLogger: JobLogger,
+  partition: BatchPartition,
+): Promise<'completed' | 'deferred'> {
+  const failedCount = partition.permanent.length + partition.transient.length + partition.quotaPaused.length
+  if (failedCount === 0) return 'completed'
+
+  if (partition.transient.length === 0 && partition.quotaPaused.length > 0) {
+    await deferQuotaPausedBatch(job, outboxRepository, partition)
+    return 'deferred'
+  }
+
+  if (partition.transient.length === 0 && partition.permanent.length > 0) {
+    await failPermanentBatch(job, outboxRepository, partition)
+  }
+
+  await persistSelectiveRetry(job, outboxRepository, childLogger, partition)
+  throw partition.transient[0].error
+}
+
+async function deferQuotaPausedBatch(
+  job: MailJob,
+  outboxRepository: IOutboxRepository,
+  partition: BatchPartition,
 ): Promise<void> {
-  const { emails } = job.data
-
-  childLogger.info(`Processando lote de ${emails.length} e-mails...`)
-
-  const sendEmailUseCase = makeSendEmailUseCase()
-  const end = collectMetricsEmailBatchDuration?.startTimer()
-  const results = await Promise.allSettled(emails.map((email) => sendEmailUseCase.execute(email)))
-  end?.()
-
-  const failures = results.filter((r) => r.status === 'rejected' || isErr(r.value))
-
-  recordSendOutcome(results, failures)
-
-  if (failures.length === 0) {
-    return
-  }
-
-  if (failures.length < results.length) {
-    await persistSelectiveRetry(job, outboxRepository, childLogger, results, failures.length)
-  }
-
-  throwFirstFailure(failures)
+  const pendingKeys = partition.quotaPaused.map((item) => item.recipientKey)
+  const permanentKeys = partition.permanent.map((item) => item.recipientKey)
+  const revertRes = await revertToPendingSafely(
+    outboxRepository,
+    {
+      publicId: job.data.publicId,
+      dispatchVersion: job.data.dispatchVersion,
+      nextAttemptAt: partition.earliestResumeAt,
+      lastErrorCode: OUTBOX_ERROR_CODES.BREVO_QUOTA_EXCEEDED,
+      decrementAttempt: true,
+      pendingRecipients: pendingKeys,
+      ...(permanentKeys.length > 0 ? { permanentRecipientKeys: permanentKeys } : {}),
+    },
+    IOutboxEventStatus.PENDING,
+  )
+  if (isErr(revertRes)) throw revertRes.error
 }
 
-type SendResults = PromiseSettledResult<Awaited<ReturnType<ReturnType<typeof makeSendEmailUseCase>['execute']>>>[]
-
-/**
- * Envios bem-sucedidos desta tentativa. O retry seletivo garante que quem já
- * recebeu não é reenviado, então contabilizar por tentativa não duplica —
- * exceto no caminho degradado (updatePendingRecipients falha → lote inteiro
- * re-tentado), onde o reenvio é real e o re-incremento reflete a realidade.
- */
-function recordSendOutcome(results: SendResults, failures: SendResults): void {
-  const successCount = results.length - failures.length
-
-  if (successCount > 0) {
-    collectMetricsEmailsSent?.inc(successCount)
-  }
-
-  // Cada destinatário que falhou é contado com seu próprio tipo (smtp/infra).
-  for (const failure of failures) {
-    collectMetricsEmailsFailed?.inc({ error_type: causeOf(failure) instanceof InfrastructureError ? 'infra' : 'smtp' })
-  }
+async function failPermanentBatch(
+  job: MailJob,
+  outboxRepository: IOutboxRepository,
+  partition: BatchPartition,
+): Promise<never> {
+  const permanentKeys = partition.permanent.map((item) => item.recipientKey)
+  await markTerminalFailedSafely(
+    outboxRepository,
+    {
+      publicId: job.data.publicId,
+      dispatchVersion: job.data.dispatchVersion,
+      fromStatus: IOutboxEventStatus.SENDING,
+      lastErrorCode: OUTBOX_ERROR_CODES.PROVIDER_PERMANENT,
+      permanentRecipientKeys: permanentKeys,
+      pendingRecipients: [],
+    },
+    IOutboxEventStatus.FAILED,
+  )
+  const firstError = partition.permanent[0].error
+  const message = firstError instanceof Error ? firstError.message : String(firstError)
+  throw new UnrecoverableError(message)
 }
 
-function causeOf(failure: SendResults[number]): unknown {
-  if (failure.status === 'rejected') {
-    return failure.reason
+async function saveRecipientProgress(
+  outboxRepository: IOutboxRepository,
+  job: MailJob,
+  pendingKeys: string[],
+  permanentKeys: string[],
+): Promise<boolean> {
+  const { publicId, dispatchVersion } = job.data
+  if (dispatchVersion !== undefined && outboxRepository.updateRecipientProgress) {
+    const res = await outboxRepository.updateRecipientProgress({
+      publicId,
+      expectedVersion: dispatchVersion,
+      pendingRecipients: pendingKeys,
+      ...(permanentKeys.length > 0 ? { permanentRecipientKeys: permanentKeys } : {}),
+    })
+    return !isErr(res)
   }
-
-  return isErr(failure.value) ? failure.value.error : undefined
+  const res = await outboxRepository.updatePendingRecipients(publicId, pendingKeys)
+  return !isErr(res)
 }
 
-/**
- * Falha parcial: parte do lote foi enviada. Retry seletivo — persiste apenas os
- * destinatários que falharam para que tanto as re-tentativas internas do BullMQ
- * quanto o re-despacho do Outbox não reenviem quem já recebeu.
- *
- * Best-effort: DB primeiro (fonte de verdade do re-despacho do Outbox). Se o DB
- * falhar, mantém o BullMQ com o lote completo para não deixar as camadas
- * inconsistentes — ambas re-tentam o lote inteiro nesse caso.
- */
 async function persistSelectiveRetry(
   job: MailJob,
   outboxRepository: IOutboxRepository,
   childLogger: JobLogger,
-  results: SendResults,
-  failureCount: number,
+  partition: BatchPartition,
 ): Promise<void> {
-  const { publicId, emails } = job.data
+  if (partition.succeeded.length === 0 && partition.permanent.length === 0) return
 
-  // `failures` perde o alinhamento com `emails`; recupera os e-mails que
-  // falharam re-filtrando por índice (Promise.allSettled preserva a ordem).
-  const failedEmails = emails.filter((_, i) => results[i].status === 'rejected' || isErr(results[i].value))
+  const remaining = [...partition.transient, ...partition.quotaPaused]
+  const pendingKeys = remaining.map((item) => item.recipientKey)
+  const permanentKeys = partition.permanent.map((item) => item.recipientKey)
 
-  childLogger.warn({ successCount: results.length - failureCount, failureCount }, WORKER_LOGS.PARTIAL_BATCH_FAILURE)
-
-  const dbResult = await outboxRepository.updatePendingRecipients(
-    publicId,
-    failedEmails.map((e) => e.to),
+  childLogger.warn(
+    { successCount: partition.succeeded.length, failureCount: remaining.length + partition.permanent.length },
+    WORKER_LOGS.PARTIAL_BATCH_FAILURE,
   )
 
-  if (isErr(dbResult)) {
-    childLogger.error({ publicId }, WORKER_LOGS.PENDING_RECIPIENTS_UPDATE_FAILED)
+  const saved = await saveRecipientProgress(outboxRepository, job, pendingKeys, permanentKeys)
+  if (!saved) {
+    childLogger.error({ publicId: job.data.publicId }, WORKER_LOGS.PENDING_RECIPIENTS_UPDATE_FAILED)
     return
   }
 
   try {
-    await job.updateData({ ...job.data, emails: failedEmails })
+    await job.updateData({ ...job.data, emails: remaining.map((item) => item.email) })
   } catch {
-    childLogger.error({ publicId }, WORKER_LOGS.JOB_DATA_UPDATE_FAILED)
+    childLogger.error({ publicId: job.data.publicId }, WORKER_LOGS.JOB_DATA_UPDATE_FAILED)
   }
 }
 
@@ -284,43 +431,16 @@ function isObject(val: unknown): val is Record<string, unknown> {
 }
 
 export function extractCandidates(error: unknown): SmtpErrorLike[] {
-  if (!isObject(error)) {
-    return []
-  }
-
+  if (!isObject(error)) return []
   const err = error as SmtpErrorLike
   const candidates: SmtpErrorLike[] = [err]
-
-  if (isObject(err.cause)) {
-    candidates.push(err.cause)
-  }
-
-  if (isObject(err.originalError)) {
-    candidates.push(err.originalError)
-  }
-
+  if (isObject(err.cause)) candidates.push(err.cause)
+  if (isObject(err.originalError)) candidates.push(err.originalError)
   return candidates
 }
 
 export function isPermanentSmtpError(error: unknown): boolean {
   return extractCandidates(error).some(matchesPermanentCriteria)
-}
-
-function throwFirstFailure(failures: SendResults): void {
-  const firstFailure = failures[0]
-  const firstError = causeOf(firstFailure)
-
-  if (failures.every((f) => isPermanentSmtpError(causeOf(f)))) {
-    collectMetricsEmailsPermanentRejections?.inc(failures.length)
-    const message = firstError instanceof Error ? firstError.message : String(firstError)
-    throw new UnrecoverableError(message)
-  }
-
-  if (firstFailure.status === 'rejected') {
-    throw firstFailure.reason
-  }
-
-  throw (firstFailure.value as { error: unknown }).error
 }
 
 export function createJobFailureHandler(outboxRepository: IOutboxRepository) {
@@ -329,9 +449,13 @@ export function createJobFailureHandler(outboxRepository: IOutboxRepository) {
   }
 }
 
-/** Identificadores do job, resolvidos uma vez — o job pode não existir. */
-function jobContext(job: MailJob | undefined): { jobId: string | undefined; publicId: string | undefined } {
-  return { jobId: job?.id, publicId: job?.data.publicId }
+function jobContext(job: MailJob | undefined) {
+  return {
+    jobId: job?.id,
+    publicId: job?.data.publicId,
+    dispatchVersion: job?.data.dispatchVersion,
+    attemptNumber: job?.data.attemptNumber,
+  }
 }
 
 async function handleJobFailure(
@@ -340,120 +464,147 @@ async function handleJobFailure(
   outboxRepository: IOutboxRepository,
 ): Promise<void> {
   const context = jobContext(job)
-
   try {
     if (isTransientBullMQGlitch(err)) {
       logger.warn({ jobId: context.jobId }, WORKER_LOGS.BULLMQ_NETWORK_GLITCH)
       return
     }
-
     logFailure(job, err)
-
-    // Sentry só recebe falhas terminais (job esgotou tentativas): retries
-    // transitórios não devem poluir o Sentry (política "terminal/critical only").
     if (!isFinalFailure(job, err)) return
 
-    captureError(err, context)
+    captureError(err, { jobId: context.jobId, publicId: context.publicId })
 
-    await revertForRedispatch(context, outboxRepository)
+    if (isUnrecoverable(err)) {
+      await markPermanentFromFailureHandler(context, outboxRepository)
+      return
+    }
+
+    await scheduleNextCycleOrFail(context, outboxRepository)
   } catch (handlerError) {
-    // Nunca propaga: uma rejeição aqui viraria unhandledRejection e derrubaria o worker
     logger.error({ jobId: context.jobId, err: handlerError }, WORKER_LOGS.FAILURE_HANDLER_ERROR)
     captureError(handlerError, { jobId: context.jobId })
   }
 }
 
-function isFinalFailure(job: MailJob | undefined, err: Error): boolean {
-  if (job == null) return false
-
-  return isUnrecoverable(err) || isStalledFinal(err) || job.attemptsMade >= (job.opts.attempts ?? 1)
-}
-
-export function isUnrecoverable(err: unknown): boolean {
-  if (err instanceof UnrecoverableError) return true
-  if (typeof err !== 'object' || err === null) return false
-
-  return 'name' in err && err.name === 'UnrecoverableError'
-}
-
-/** "job stalled more than allowable limit" é falha definitiva mesmo com tentativas restantes. */
-function isStalledFinal(err: Error): boolean {
-  return err.message.includes('job stalled more than allowable limit')
-}
-
-function isTransientBullMQGlitch(err: Error): boolean {
-  const message = err.message
-
-  return !isStalledFinal(err) && (message.includes('Missing lock') || message.includes('job stalled'))
-}
-
-function logFailure(job: MailJob | undefined, err: Error): void {
-  const isInfrastructureError = 'body' in err && 'statusCode' in err
-
-  if (!isInfrastructureError) {
-    logger.error({ jobId: job?.id, err: err.message }, WORKER_LOGS.GENERIC_WORKER_FAILURE)
-    return
-  }
-
-  const infraError = err as unknown as InfrastructureError
-
-  logger.error(
+async function markPermanentFromFailureHandler(
+  context: ReturnType<typeof jobContext>,
+  outboxRepository: IOutboxRepository,
+): Promise<void> {
+  if (!context.publicId) return
+  await markTerminalFailedSafely(
+    outboxRepository,
     {
-      jobId: job?.id,
-      code: infraError.body.code,
-      cause: infraError.cause,
+      publicId: context.publicId,
+      dispatchVersion: context.dispatchVersion,
+      fromStatus: IOutboxEventStatus.SENDING,
+      lastErrorCode: OUTBOX_ERROR_CODES.PROVIDER_PERMANENT,
     },
-    `Falha de Infraestrutura: ${infraError.message}`,
+    IOutboxEventStatus.FAILED,
   )
 }
 
-/**
- * Falha definitiva: reverte para PENDING para que o próximo ciclo da Outbox
- * re-despache. O limite MAX_DISPATCH_ATTEMPTS (processor) impede loop infinito.
- */
-async function revertForRedispatch(
-  context: { jobId: string | undefined; publicId: string | undefined },
+async function markExhaustedTerminal(
+  publicId: string,
+  dispatchVersion: number | undefined,
   outboxRepository: IOutboxRepository,
 ): Promise<void> {
-  const { jobId, publicId } = context
+  await markTerminalFailedSafely(
+    outboxRepository,
+    {
+      publicId,
+      dispatchVersion,
+      fromStatus: IOutboxEventStatus.SENDING,
+      lastErrorCode: OUTBOX_ERROR_CODES.TRANSIENT_EXHAUSTED,
+    },
+    IOutboxEventStatus.FAILED,
+  )
+}
 
+async function scheduleNextCycleOrFail(
+  context: ReturnType<typeof jobContext>,
+  outboxRepository: IOutboxRepository,
+): Promise<void> {
+  const { jobId, publicId, dispatchVersion, attemptNumber } = context
   if (!publicId) return
 
-  const revertResult = await outboxRepository.updateStatus(publicId, IOutboxEventStatus.PENDING)
+  if (attemptNumber !== undefined && attemptNumber >= OUTBOX_CONSTANTS.THRESHOLDS.MAX_DISPATCH_ATTEMPTS) {
+    await markExhaustedTerminal(publicId, dispatchVersion, outboxRepository)
+    return
+  }
+
+  const nextAttemptAt = attemptNumber !== undefined ? computeOutboxNextAttemptAt(attemptNumber) : null
+  const revertResult = await revertToPendingSafely(
+    outboxRepository,
+    { publicId, dispatchVersion, nextAttemptAt, lastErrorCode: OUTBOX_ERROR_CODES.TRANSIENT_RETRY },
+    IOutboxEventStatus.PENDING,
+  )
 
   if (isErr(revertResult)) {
     logger.warn({ jobId, publicId, error: revertResult.error }, WORKER_LOGS.OUTBOX_REVERT_AFTER_FINAL_FAILURE_ERROR)
     captureError(revertResult.error, { jobId, publicId })
     return
   }
-
   logger.warn({ jobId, publicId }, WORKER_LOGS.OUTBOX_REVERTED_AFTER_FINAL_FAILURE)
 }
 
-// Not async: it builds a Worker and returns it. `await startMailWorker(...)`
-// at the call site still reads fine and costs one tick.
-export function startMailWorker(outboxRepository: IOutboxRepository) {
+function isFinalFailure(job: MailJob | undefined, err: Error): boolean {
+  if (job == null) return false
+  return isUnrecoverable(err) || isStalledFinal(err) || job.attemptsMade >= (job.opts.attempts ?? 1)
+}
+
+export function isUnrecoverable(err: unknown): boolean {
+  if (err instanceof UnrecoverableError) return true
+  if (typeof err !== 'object' || err === null) return false
+  return 'name' in err && err.name === 'UnrecoverableError'
+}
+
+function isStalledFinal(err: Error): boolean {
+  return err.message.includes('job stalled more than allowable limit')
+}
+
+function isTransientBullMQGlitch(err: Error): boolean {
+  const message = err.message
+  return !isStalledFinal(err) && (message.includes('Missing lock') || message.includes('job stalled'))
+}
+
+function logFailure(job: MailJob | undefined, err: Error): void {
+  const isInfrastructureError = 'body' in err && 'statusCode' in err
+  if (!isInfrastructureError) {
+    logger.error({ jobId: job?.id, err: err.message }, WORKER_LOGS.GENERIC_WORKER_FAILURE)
+    return
+  }
+  const infraError = err as unknown as InfrastructureError
+  logger.error(
+    { jobId: job?.id, code: infraError.body.code, cause: infraError.cause },
+    `Falha de Infraestrutura: ${infraError.message}`,
+  )
+}
+
+export function startMailWorker(
+  outboxRepository: IOutboxRepository,
+  channelControl: IMailChannelControlRepository = new PrismaMailChannelControlRepository(),
+  suppressionRepo: IEmailSuppressionRepository = new PrismaEmailSuppressionRepository(),
+) {
   const workerConnection = createWorkerConnection()
   attachRedisLogger(workerConnection, 'MailWorker')
 
-  const worker = new Worker<IOutboxDispatchData>(QUEUE.NAMES.MAIL, createMailJobProcessor(outboxRepository), {
-    connection: workerConnection,
-    concurrency: WORKER_CONSTANTS.MAIL.CONCURRENCY_LIMIT,
-    lockDuration: WORKER_CONSTANTS.MAIL.LOCK_DURATION_MS,
-    stalledInterval: WORKER_CONSTANTS.MAIL.STALLED_INTERVAL_MS,
-    limiter: {
-      max: env.MAIL_RATE_LIMIT_MAX,
-      duration: env.MAIL_RATE_LIMIT_DURATION_MS,
+  const worker = new Worker<IOutboxDispatchData>(
+    QUEUE.NAMES.MAIL,
+    createMailJobProcessor(outboxRepository, channelControl, suppressionRepo),
+    {
+      connection: workerConnection,
+      concurrency: WORKER_CONSTANTS.MAIL.CONCURRENCY_LIMIT,
+      lockDuration: WORKER_CONSTANTS.MAIL.LOCK_DURATION_MS,
+      stalledInterval: WORKER_CONSTANTS.MAIL.STALLED_INTERVAL_MS,
+      limiter: {
+        max: env.MAIL_RATE_LIMIT_MAX,
+        duration: env.MAIL_RATE_LIMIT_DURATION_MS,
+      },
     },
-  })
+  )
 
   logWorkerErrors(worker, 'MailWorker')
-
-  // Named `onJobFailed`, not `handleJobFailure`: the module already declares a
-  // function by that name, and shadowing it here made the two indistinguishable
-  // at a glance in stack traces and in review.
   const onJobFailed = createJobFailureHandler(outboxRepository)
-
   worker.on('failed', (job, err) => {
     void onJobFailed(job, err)
   })

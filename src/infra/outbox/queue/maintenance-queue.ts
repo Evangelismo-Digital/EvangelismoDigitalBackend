@@ -22,6 +22,7 @@ export function getMaintenanceQueue(): Queue<IMaintenanceJobData> {
         backoff: {
           type: WORKER_CONSTANTS.QUEUE.BACKOFF_TYPE,
           delay: WORKER_CONSTANTS.QUEUE.BACKOFF_DELAY_MS,
+          jitter: WORKER_CONSTANTS.QUEUE.BACKOFF_JITTER,
         },
         removeOnComplete: true,
         removeOnFail: true,
@@ -34,4 +35,14 @@ export function getMaintenanceQueue(): Queue<IMaintenanceJobData> {
   }
 
   return maintenanceQueueInstance
+}
+
+export async function enqueueMaintenanceContinuation(
+  jobName: string,
+  jobId: string,
+  data: IMaintenanceJobData,
+  delayMs: number,
+  queue: Queue<IMaintenanceJobData> = getMaintenanceQueue(),
+): Promise<void> {
+  await queue.add(jobName, data, { jobId, delay: delayMs })
 }

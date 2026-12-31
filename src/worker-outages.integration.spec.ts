@@ -16,16 +16,17 @@ import { prisma } from '@infra/database/prisma'
 import { getMailQueue } from '@infra/mail/queue/mail-queue'
 import type { IOutboxEvent } from '@infra/outbox/repositories/outbox-repository.interface'
 import { getMaintenanceQueue } from '@infra/outbox/queue/maintenance-queue'
+import { closeOutboxRecoveryQueue, getOutboxRecoveryQueue } from '@infra/outbox/queue/outbox-recovery-queue'
 import { closeOutboxDispatchQueue, enqueueOutboxDispatch } from '@infra/outbox/queue/outbox-dispatch-queue'
 import { closeAllRedisConnections, getRedisCache } from '@infra/redis/clients/clients'
 import { startCuttableProxy } from './testing/cuttable-proxy'
-import { startFakeSmtpServer } from './testing/fake-smtp-server'
+import { startFakeBrevoServer } from './testing/fake-brevo-server'
 
 const MARIA = 'maria@example.com'
-/** Five minutes, 60 times faster. */
-const SWEEP_EVERY_MS = 5_000
+/** Intervalo acelerado para disparar ciclos de recuperação durante os testes de falha. */
+const RECOVERY_TRIGGER_MS = 1_000
 
-let smtp: Awaited<ReturnType<typeof startFakeSmtpServer>>
+let brevo: Awaited<ReturnType<typeof startFakeBrevoServer>>
 let redis: Awaited<ReturnType<typeof startCuttableProxy>>
 let database: Awaited<ReturnType<typeof startCuttableProxy>>
 let running: ChildProcess[] = []
@@ -45,9 +46,11 @@ async function startWorker(): Promise<ChildProcess> {
         DATABASE_URL_LOCAL: url.href,
         REDIS_HOST: '127.0.0.1',
         REDIS_PORT: String(redis.port),
-        SMTP_HOST: '127.0.0.1',
-        SMTP_PORT: String(smtp.port),
-        SMTP_POOL_RATE_LIMIT: '1000',
+        BREVO_API_BASE_URL: `http://127.0.0.1:${brevo.port}`,
+        BREVO_TIMEOUT_MS: '15000',
+        CLOUDFLARE_EMAIL_NOTIFY_URL: `http://127.0.0.1:${brevo.port}/send`,
+        CLOUDFLARE_EMAIL_NOTIFY_SECRET: 'worker-outage-test-secret',
+        SMTP_CIRCUIT_BREAKER_ENABLED: 'false',
       },
     },
   )
@@ -62,7 +65,7 @@ async function startWorker(): Promise<ChildProcess> {
 
 const until = (check: () => unknown, timeout = 20_000) => vi.waitFor(check, { timeout, interval: 50 })
 const isAlive = (worker: ChildProcess) => worker.exitCode === null && worker.signalCode === null
-const sentToMaria = () => smtp.accepted.filter((to) => to.includes(MARIA)).length
+const sentToMaria = () => brevo.accepted.filter((to) => to.includes(MARIA)).length
 const eventsLeft = () => prisma.outboxEvent.count()
 
 const newForm = () =>
@@ -78,11 +81,11 @@ async function submitForm(): Promise<void> {
   await enqueueOutboxDispatch((await newForm()) as unknown as IOutboxEvent)
 }
 
-const sweep = () => getMaintenanceQueue().add(QUEUE.JOBS.FIVE_MIN_SWEEP, { schedulerId: 'test' })
+const sweep = () => getOutboxRecoveryQueue().add(QUEUE.JOBS.OUTBOX_RECOVERY, {})
 
 async function untilDeliveredBySweeps(): Promise<void> {
   await sweep()
-  const timer = setInterval(() => void sweep(), SWEEP_EVERY_MS)
+  const timer = setInterval(() => void sweep(), RECOVERY_TRIGGER_MS)
   try {
     await until(async () => expect(await eventsLeft()).toBe(0), 30_000)
   } finally {
@@ -91,7 +94,7 @@ async function untilDeliveredBySweeps(): Promise<void> {
 }
 
 beforeAll(async () => {
-  smtp = await startFakeSmtpServer()
+  brevo = await startFakeBrevoServer()
   redis = await startCuttableProxy({ host: env.REDIS_HOST, port: env.REDIS_PORT })
   const { hostname, port } = new URL(env.DATABASE_URL)
   database = await startCuttableProxy({ host: hostname, port: Number(port || 5432) })
@@ -100,11 +103,11 @@ beforeAll(async () => {
 beforeEach(async () => {
   await getRedisCache().flushdb()
   await prisma.outboxEvent.deleteMany()
-  smtp.accepted.length = 0
+  brevo.accepted.length = 0
 })
 
 afterEach(async () => {
-  smtp.release()
+  brevo.release()
   redis.restore()
   database.restore()
   const alive = running.filter(isAlive)
@@ -118,12 +121,13 @@ afterEach(async () => {
 })
 
 afterAll(async () => {
-  smtp.stop()
+  brevo.stop()
   redis.stop()
   database.stop()
   await getRedisCache().flushdb()
   await prisma.outboxEvent.deleteMany()
   await closeOutboxDispatchQueue()
+  await closeOutboxRecoveryQueue()
   await getMaintenanceQueue().close()
   await getMailQueue().close()
   await closeAllRedisConnections()
@@ -142,12 +146,12 @@ describe('the worker process', { timeout: 60_000 }, () => {
 
   it('killed while sending: the next worker sends the message', async () => {
     const first = await startWorker()
-    smtp.hold()
+    brevo.hold()
     await submitForm()
-    await until(() => expect(smtp.held.length).toBeGreaterThan(0))
+    await until(() => expect(brevo.held.length).toBeGreaterThan(0))
     first.kill('SIGKILL')
     await once(first, 'exit')
-    smtp.dropHeld()
+    brevo.dropHeld()
     expect(sentToMaria()).toBe(0)
 
     await startWorker()
@@ -158,15 +162,15 @@ describe('the worker process', { timeout: 60_000 }, () => {
 
   it('asked to stop while sending: finishes the message first, then ends without error', async () => {
     const worker = await startWorker()
-    smtp.hold()
+    brevo.hold()
     await submitForm()
-    await until(() => expect(smtp.held.length).toBeGreaterThan(0))
+    await until(() => expect(brevo.held.length).toBeGreaterThan(0))
 
     worker.kill('SIGTERM')
     const ended = once(worker, 'exit')
     await new Promise((resolve) => setTimeout(resolve, 300))
     expect(isAlive(worker)).toBe(true)
-    smtp.release()
+    brevo.release()
 
     expect(await ended).toEqual([0, null])
     expect(sentToMaria()).toBe(1)
@@ -185,7 +189,7 @@ describe('the worker process', { timeout: 60_000 }, () => {
     redis.restore()
 
     await until(async () => expect(await schedules()).toEqual(before))
-    expect(before).toHaveLength(5)
+    expect(before).toHaveLength(4)
     await untilDeliveredBySweeps()
     expect(sentToMaria()).toBe(1)
     expect(isAlive(worker)).toBe(true)
