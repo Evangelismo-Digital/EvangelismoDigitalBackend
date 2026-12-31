@@ -252,8 +252,8 @@ async function executeRecipientSend(
       return { email, recipientKey, channel, kind: 'sent' }
     }
     return await handleRecipientFailure(email, result.error, ctx.channelControl)
-  } catch (thrown) {
-    return handleRecipientFailure(email, thrown, ctx.channelControl)
+  } catch (error_) {
+    return handleRecipientFailure(email, error_, ctx.channelControl)
   }
 }
 

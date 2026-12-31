@@ -54,11 +54,11 @@ async function enqueueReopenedEvent(
 export async function retryFailedOutboxEvent(
   outboxRepository: IOutboxRepository,
   publicId: string,
-  options: { enqueueImmediately?: boolean } = { enqueueImmediately: true },
+  options?: { enqueueImmediately?: boolean },
 ): Promise<Result<boolean, AppError>> {
   const retryResult = await outboxRepository.retryFailed(publicId)
   if (isErr(retryResult) || !retryResult.value) return retryResult
-  if (options.enqueueImmediately === false) return ok(true)
+  if (options?.enqueueImmediately === false) return ok(true)
   return enqueueReopenedEvent(outboxRepository, publicId)
 }
 

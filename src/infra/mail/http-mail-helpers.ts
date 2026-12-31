@@ -16,7 +16,7 @@ export interface HttpMailDispatchError extends Error {
 }
 
 export function sanitizeMailSubject(subject: string): string {
-  return subject.split('\r').join(' ').split('\n').join(' ').trim()
+  return subject.replaceAll('\r', ' ').replaceAll('\n', ' ').trim()
 }
 
 export function isPermanentHttpStatus(status: number): boolean {

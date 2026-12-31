@@ -45,7 +45,7 @@ export class OutboxProcessor {
     const found = await this.outboxRepository.findByPublicId(publicId)
     if (isErr(found)) throw found.error
     const event = found.value
-    if (!event || event.status !== IOutboxEventStatus.PENDING) return 'not_found'
+    if (event?.status !== IOutboxEventStatus.PENDING) return 'not_found'
     return this.processEventWithOutcome(event)
   }
 
