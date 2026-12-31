@@ -174,8 +174,10 @@ test('syncMailbox retroactively labels matched ApologetIA/system messages and ar
     'ApologetIA/Sistema': 'L4',
   })
   const sistema = filterSpecs.find((f) => f.labelName === 'ApologetIA/Sistema')
-  assert.ok(sistema?.criteria.from?.includes('brevo.com'))
-  assert.ok(sistema?.criteria.from?.includes('notify.cloudflare.com'))
-  assert.ok(sistema?.criteria.from?.includes('registro.br'))
-  assert.ok(sistema?.criteria.from?.includes('constantcontact.com'))
+  assert.deepEqual(sistema?.criteria.from?.split(' OR '), [
+    'brevo.com',
+    'notify.cloudflare.com',
+    'registro.br',
+    'constantcontact.com',
+  ])
 })

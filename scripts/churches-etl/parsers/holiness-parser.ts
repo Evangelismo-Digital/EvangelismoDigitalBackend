@@ -29,19 +29,23 @@ function normalizeLookup(value: string): string {
     .trim()
 }
 
+const HTML_NAMED_ENTITIES: Record<string, string> = {
+  nbsp: ' ',
+  amp: '&',
+  quot: '"',
+  apos: "'",
+  lt: '<',
+  gt: '>',
+  ndash: '–',
+  mdash: '—',
+}
+
 function decodeHtmlEntities(input: string): string {
-  return input
-    .replaceAll(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
-    .replaceAll(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
-    .replaceAll('&nbsp;', ' ')
-    .replaceAll('&amp;', '&')
-    .replaceAll('&quot;', '"')
-    .replaceAll('&apos;', "'")
-    .replaceAll('&#039;', "'")
-    .replaceAll('&lt;', '<')
-    .replaceAll('&gt;', '>')
-    .replaceAll('&ndash;', '–')
-    .replaceAll('&mdash;', '—')
+  return input.replaceAll(/&(?:#x([0-9a-f]+)|#(\d+)|([a-z]+));/gi, (match, hex?: string, dec?: string, named?: string) => {
+    if (hex) return String.fromCodePoint(Number.parseInt(hex, 16))
+    if (dec) return String.fromCodePoint(Number.parseInt(dec, 10))
+    return (named ? HTML_NAMED_ENTITIES[named.toLowerCase()] : undefined) ?? match
+  })
 }
 
 function stripTags(html: string): string {

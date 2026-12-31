@@ -20,14 +20,17 @@ export interface CbnGridPage {
   isLastPage: boolean
 }
 
+const XML_ENTITIES: Record<string, string> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  '#39': "'",
+  apos: "'",
+}
+
 function decodeXmlEntities(input: string): string {
-  return input
-    .replaceAll('&amp;', '&')
-    .replaceAll('&lt;', '<')
-    .replaceAll('&gt;', '>')
-    .replaceAll('&quot;', '"')
-    .replaceAll('&#39;', "'")
-    .replaceAll('&apos;', "'")
+  return input.replaceAll(/&(amp|lt|gt|quot|#39|apos);/g, (match, key: string) => XML_ENTITIES[key] ?? match)
 }
 
 export function parseCbnStatesXml(xml: string): CbnStateOption[] {

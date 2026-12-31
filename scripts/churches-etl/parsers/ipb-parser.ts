@@ -14,17 +14,21 @@ export const IPB_CHURCH_TYPES: ReadonlyArray<{ code: string; label: string }> = 
   { code: '4', label: 'Ponto de Pregação' },
 ]
 
+const HTML_NAMED_ENTITIES: Record<string, string> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: ' ',
+}
+
 function decodeHtmlEntities(input: string): string {
-  return input
-    .replaceAll('&amp;', '&')
-    .replaceAll('&lt;', '<')
-    .replaceAll('&gt;', '>')
-    .replaceAll('&quot;', '"')
-    .replaceAll('&#39;', "'")
-    .replaceAll('&apos;', "'")
-    .replaceAll('&nbsp;', ' ')
-    .replaceAll(/&#(\d+);/g, (_, num) => String.fromCodePoint(Number(num)))
-    .replaceAll(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(Number.parseInt(hex, 16)))
+  return input.replaceAll(/&(?:#x([0-9a-f]+)|#(\d+)|([a-z]+));/gi, (match, hex?: string, dec?: string, named?: string) => {
+    if (hex) return String.fromCodePoint(Number.parseInt(hex, 16))
+    if (dec) return String.fromCodePoint(Number.parseInt(dec, 10))
+    return (named ? HTML_NAMED_ENTITIES[named.toLowerCase()] : undefined) ?? match
+  })
 }
 
 function stripTags(html: string): string {
