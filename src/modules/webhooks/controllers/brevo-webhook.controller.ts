@@ -36,6 +36,10 @@ function resolveSourceEventId(body: BrevoWebhookBody): string | undefined {
   return body.id !== undefined ? String(body.id) : undefined
 }
 
+function normalizeWebhookEvent(value: unknown): string {
+  return typeof value === 'string' ? value.toLowerCase() : ''
+}
+
 export async function brevoWebhookController(request: FastifyRequest<{ Body: BrevoWebhookBody }>, reply: FastifyReply) {
   const headerVal = request.headers['x-brevo-webhook-secret']
   const provided = typeof headerVal === 'string' ? headerVal : undefined
@@ -44,7 +48,7 @@ export async function brevoWebhookController(request: FastifyRequest<{ Body: Bre
     return reply.status(HTTP_STATUS.UNAUTHORIZED).send({ ok: false, message: 'Unauthorized webhook request' })
   }
 
-  const reason = EVENT_TO_REASON.get(request.body.event.toLowerCase())
+  const reason = EVENT_TO_REASON.get(normalizeWebhookEvent(request.body.event))
   if (!reason) {
     return reply.status(HTTP_STATUS.OK).send({ ok: true, suppressed: false })
   }

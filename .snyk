@@ -31,3 +31,5 @@ exclude:
     # The security regression suite's attack toolkit (test code: the fixed login
     # secret of its throwaway test accounts).
     - src/security/**
+    # Documentation and local email preview helpers (never shipped in the runtime image).
+    - docs/**
