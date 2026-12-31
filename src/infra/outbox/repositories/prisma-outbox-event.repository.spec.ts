@@ -32,6 +32,9 @@ describe('PrismaOutboxRepository', () => {
   const updateMock = vi.fn()
   const updateManyMock = vi.fn()
   const findManyMock = vi.fn()
+  const findFirstMock = vi.fn()
+  const findUniqueMock = vi.fn()
+  const countMock = vi.fn()
 
   const dbContext = {
     client: {
@@ -42,6 +45,9 @@ describe('PrismaOutboxRepository', () => {
         update: updateMock,
         updateMany: updateManyMock,
         findMany: findManyMock,
+        findFirst: findFirstMock,
+        findUnique: findUniqueMock,
+        count: countMock,
       },
     },
   } as unknown as DatabaseContext
@@ -589,6 +595,122 @@ describe('PrismaOutboxRepository', () => {
 
       expect(isErr(result)).toBe(true)
       expect(map).toHaveBeenCalledOnce()
+    })
+  })
+
+  describe('operações versionadas, cursores e métricas de backlog', () => {
+    const rawRow = {
+      id: 10,
+      publicId: 'ev-v1',
+      type: 'FormSubmissionCreated',
+      status: IOutboxEventStatus.PENDING,
+      payload: { email: 'a@b.com' },
+      attempts: 1,
+      dispatchVersion: 2,
+      occurredAt: new Date('2026-12-30T10:00:00.000Z'),
+      sendingAt: null,
+      nextAttemptAt: null,
+      failedAt: null,
+      expiresAt: null,
+      lastErrorCode: null,
+      pendingRecipients: ['user'],
+      permanentRecipientKeys: [],
+    }
+
+    it('findByPublicId retorna entidade, null ou err', async () => {
+      findUniqueMock.mockResolvedValueOnce(rawRow).mockResolvedValueOnce(null).mockRejectedValueOnce(new Error('db'))
+      const found = await repository.findByPublicId('ev-v1')
+      expect(isOk(found) && found.value?.dispatchVersion).toBe(2)
+      const missing = await repository.findByPublicId('ev-none')
+      expect(isOk(missing) && missing.value).toBeNull()
+      expect(isErr(await repository.findByPublicId('ev-err'))).toBe(true)
+    })
+
+    it('findPendingDue e findStuckCursor aplicam cursor e retornam entidades ou err', async () => {
+      const now = new Date('2026-12-30T12:00:00.000Z')
+      findManyMock.mockResolvedValueOnce([rawRow]).mockRejectedValueOnce(new Error('db'))
+      const due = await repository.findPendingDue({
+        now,
+        occurredBefore: new Date('2026-12-30T11:59:00.000Z'),
+        limit: 10,
+        afterId: 5,
+        onlyExpiring: true,
+      })
+      expect(isOk(due) && due.value).toHaveLength(1)
+      expect(isErr(await repository.findPendingDue({ now, limit: 10 }))).toBe(true)
+
+      findManyMock.mockResolvedValueOnce([rawRow]).mockRejectedValueOnce(new Error('db'))
+      const stuck = await repository.findStuckCursor({ stuckBefore: now, limit: 10, afterId: 5, onlyExpiring: true })
+      expect(isOk(stuck) && stuck.value).toHaveLength(1)
+      expect(isErr(await repository.findStuckCursor({ stuckBefore: now, limit: 10 }))).toBe(true)
+    })
+
+    it('revertSendingToPending, markTerminalFailed, deleteByVersion e updateRecipientProgress tratam sucesso e erro', async () => {
+      const now = new Date('2026-12-30T12:00:00.000Z')
+      updateManyMock.mockResolvedValueOnce({ count: 1 }).mockRejectedValueOnce(new Error('db'))
+      const rev = await repository.revertSendingToPending({
+        publicId: 'ev-v1',
+        expectedVersion: 1,
+        nextAttemptAt: now,
+        lastErrorCode: 'TRANSIENT_RETRY',
+        decrementAttempt: true,
+        pendingRecipients: ['user'],
+        permanentRecipientKeys: ['staff'],
+      })
+      expect(isOk(rev) && rev.value).toBe(true)
+      expect(
+        isErr(await repository.revertSendingToPending({ publicId: 'ev-v1', expectedVersion: 1, nextAttemptAt: null })),
+      ).toBe(true)
+
+      updateManyMock.mockResolvedValueOnce({ count: 1 }).mockRejectedValueOnce(new Error('db'))
+      const failed = await repository.markTerminalFailed({
+        publicId: 'ev-v1',
+        expectedVersion: 1,
+        fromStatus: IOutboxEventStatus.SENDING,
+        lastErrorCode: 'PROVIDER_PERMANENT',
+        pendingRecipients: [],
+        permanentRecipientKeys: ['user'],
+      })
+      expect(isOk(failed) && failed.value).toBe(true)
+      expect(isErr(await repository.markTerminalFailed({ publicId: 'ev-v1', lastErrorCode: 'X' }))).toBe(true)
+
+      deleteManyMock.mockResolvedValueOnce({ count: 1 }).mockRejectedValueOnce(new Error('db'))
+      expect(isOk(await repository.deleteByVersion('ev-v1', 2))).toBe(true)
+      expect(isErr(await repository.deleteByVersion('ev-v1', 2))).toBe(true)
+
+      updateManyMock.mockResolvedValueOnce({ count: 1 }).mockRejectedValueOnce(new Error('db'))
+      const prog = await repository.updateRecipientProgress({
+        publicId: 'ev-v1',
+        expectedVersion: 2,
+        pendingRecipients: ['user'],
+        permanentRecipientKeys: ['staff'],
+      })
+      expect(isOk(prog) && prog.value).toBe(true)
+      expect(
+        isErr(
+          await repository.updateRecipientProgress({ publicId: 'ev-v1', expectedVersion: 2, pendingRecipients: [] }),
+        ),
+      ).toBe(true)
+    })
+
+    it('countValidOlderThan e getBacklogMetrics agregam contagens e tratam erro', async () => {
+      const now = new Date('2026-12-30T12:00:00.000Z')
+      countMock.mockResolvedValueOnce(3).mockResolvedValueOnce(2)
+      const aged = await repository.countValidOlderThan(now)
+      expect(isOk(aged) && aged.value).toEqual({ pending: 3, sending: 2 })
+      countMock.mockRejectedValueOnce(new Error('db'))
+      expect(isErr(await repository.countValidOlderThan(now))).toBe(true)
+
+      findFirstMock.mockResolvedValueOnce({ occurredAt: new Date('2026-12-30T11:50:00.000Z') }).mockResolvedValueOnce({
+        occurredAt: new Date('2026-12-30T11:52:00.000Z'),
+        nextAttemptAt: new Date('2026-12-30T11:55:00.000Z'),
+      })
+      countMock.mockResolvedValueOnce(4)
+      const metrics = await repository.getBacklogMetrics(now, 300_000)
+      expect(isOk(metrics) && metrics.value.stuckSendingCount).toBe(4)
+
+      findFirstMock.mockRejectedValueOnce(new Error('db'))
+      expect(isErr(await repository.getBacklogMetrics(now, 300_000))).toBe(true)
     })
   })
 })

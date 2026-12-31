@@ -246,4 +246,43 @@ describe('OutboxRecoveryService (Seam 2A: T01, T02, T03, T04, T06, T15 + Dual-Ch
     expect(report.dispatchedPending).toBe(1)
     expect(vi.mocked(deps.processor.processEventWithOutcome).mock.calls[0][0].publicId).toBe(church.value.publicId)
   })
+
+  it('handles processing idempotency, unknown queue reads, pacing busy->acquired, and pacing error gracefully', async () => {
+    const now = new Date('2026-12-30T12:00:00.000Z')
+    const e1 = await repo.create({
+      status: IOutboxEventStatus.PENDING,
+      type: OUTBOX_EVENT_TYPES.FORM_SUBMISSION_CREATED,
+      payload: { name: 'Ana', email: 'ana@example.com', decisaoPorCristo: false },
+    })
+    const e2 = await repo.create({
+      status: IOutboxEventStatus.PENDING,
+      type: OUTBOX_EVENT_TYPES.FORM_SUBMISSION_CREATED,
+      payload: { name: 'Bia', email: 'bia@example.com', decisaoPorCristo: false },
+    })
+    if (!isOk(e1) || !isOk(e2)) throw new Error('setup')
+    await repo.claim({ publicId: e1.value.publicId, fromStatus: IOutboxEventStatus.PENDING, expectedVersion: 0 })
+    repo.items[0].sendingAt = new Date(now.getTime() - 400_000)
+    repo.items[1].occurredAt = new Date(now.getTime() - 120_000)
+
+    const deps = makeBaseDeps(repo, { now: () => now })
+    vi.mocked(deps.queueInspector.getIdempotencyStatus).mockResolvedValueOnce('processing')
+    vi.mocked(deps.pacing.tryAcquireSlot).mockResolvedValueOnce('busy').mockResolvedValueOnce('acquired')
+
+    const service = new OutboxRecoveryService(deps)
+    const report = await service.runCycle()
+    expect(report.skippedLive).toBe(1)
+    expect(report.dispatchedPending).toBe(1)
+
+    // Unknown hasLiveJob aborts cycle safely
+    const deps2 = makeBaseDeps(repo, { now: () => now })
+    vi.mocked(deps2.queueInspector.hasLiveJob).mockResolvedValueOnce('unknown')
+    const r2 = await new OutboxRecoveryService(deps2).runCycle()
+    expect(r2.admittedTotal).toBe(0)
+
+    // Pacing error aborts admission cleanly
+    const deps3 = makeBaseDeps(repo, { now: () => now })
+    vi.mocked(deps3.pacing.tryAcquireSlot).mockResolvedValueOnce('error')
+    const r3 = await new OutboxRecoveryService(deps3).runCycle()
+    expect(r3.admittedTotal).toBe(0)
+  })
 })
