@@ -90,11 +90,10 @@ describe('regressão: execução agendada duplicada entre pods', () => {
     await startMaintenanceScheduler(makePod())
     await startMaintenanceScheduler(makePod())
 
-    expect(schedulers.size).toBe(5)
+    expect(schedulers.size).toBe(4)
     expect([...schedulers.keys()].sort()).toEqual(
       [
         QUEUE.SCHEDULER_IDS.FIVE_MIN_SWEEP,
-        QUEUE.SCHEDULER_IDS.MIDNIGHT_SCAN,
         QUEUE.SCHEDULER_IDS.RETENTION_PURGE,
         QUEUE.SCHEDULER_IDS.ANALYTICS_RETENTION,
         QUEUE.SCHEDULER_IDS.FAILED_JOBS_CLEANUP,
@@ -141,6 +140,6 @@ describe('regressão: execução agendada duplicada entre pods', () => {
     await process(job)
 
     expect(deps.maintenance.sweepExpiredEvents).toHaveBeenCalledOnce()
-    expect(deps.processor.processPendingEvents).toHaveBeenCalledOnce()
+    expect(deps.processor.processPendingEvents).not.toHaveBeenCalled()
   })
 })

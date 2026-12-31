@@ -183,7 +183,7 @@ stage_done 'Security findings'
 stage 'Build verification — tsup (mirrors job: build)'
 # dist/ is tracked in git; build into a gitignored scratch dir so a
 # verification build never dirties the working tree mid-push.
-npx tsup --entry.server src/server.ts --entry.worker src/worker.ts --entry.marketing-queue src/marketing-queue.ts --entry.outbox-triage scripts/outbox-triage.ts --format cjs --clean --out-dir .ci-local/dist
+npx tsup --entry.server src/server.ts --entry.worker src/worker.ts --entry.marketing-queue src/marketing-queue.ts --entry.outbox-triage scripts/outbox-triage.ts --entry.seed src/seed.ts --format cjs --clean --out-dir .ci-local/dist
 stage_done 'Build verification'
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -197,6 +197,15 @@ if curl -sf http://localhost:3333/health/ >/dev/null 2>&1; then
 fi
 
 docker build -t evangelismo-digital-backend:local-ci .
+
+# Production seed smoke test: runs ONLY with NODE_ENV=production + DATABASE_URL
+# inside the pruned runner image (no devDependencies, no src/, no unrelated env vars).
+SEED_TEST_DB_URL="$(grep -E '^DATABASE_URL_LOCAL=' .env.test | head -n 1 | cut -d= -f2-)"
+docker run --rm --network host \
+  -e NODE_ENV=production \
+  -e DATABASE_URL="$SEED_TEST_DB_URL" \
+  evangelismo-digital-backend:local-ci \
+  node dist/seed.js
 
 docker run -d --name app-smoke-local --network host --env-file .env.test \
   evangelismo-digital-backend:local-ci

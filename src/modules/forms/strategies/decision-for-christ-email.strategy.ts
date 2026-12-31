@@ -1,14 +1,16 @@
 import { IFormEmailStrategy } from '@modules/forms/strategies/email-strategy.interface'
 import { decisionForChristUserSubjectText } from '@infra/mail/templates/decision-for-christ-user/decision-for-christ-user-subject-text'
 import { decisionForChristUserTextTemplate } from '@infra/mail/templates/decision-for-christ-user/decision-for-christ-user-text'
-import { DecisionForChristUserEmail } from '@infra/mail/templates/react/decision-for-christ-user'
 import { decisionForChristStaffSubjectText } from '@infra/mail/templates/decision-for-christ-staff/decision-for-christ-staff-subject-text'
 import { decisionForChristStaffTextTemplate } from '@infra/mail/templates/decision-for-christ-staff/decision-for-christ-staff-text'
-import { DecisionForChristStaffEmail } from '@infra/mail/templates/react/decision-for-christ-staff'
+import { formatPersonDisplayName } from '@infra/mail/staff-subject'
+import { ApologetiaWelcomeEmail } from '@infra/mail/templates/react/apologetia-welcome'
+import { ApologetiaStaffNotificationEmail } from '@infra/mail/templates/react/apologetia-staff-notification'
 import { FormPayload } from '@modules/forms/dto/form-payload.type'
 import { IMailJobData } from '@infra/mail/interfaces/mail-job-data.interface'
 import { Result, ok, isErr } from '@common/utils/result'
 import { AppError } from '@common/errors/app-error'
+import { env } from '@config/env/index'
 import {
   buildStaffMailJob,
   buildUserMailJob,
@@ -27,37 +29,58 @@ export class DecisionForChristEmailStrategy implements IFormEmailStrategy {
       type: 'decision-for-Christ',
       subject: decisionForChristUserSubjectText(),
       message: decisionForChristUserTextTemplate(name),
-      html: await render(React.createElement(DecisionForChristUserEmail, { name })),
+      html: await render(
+        React.createElement(ApologetiaWelcomeEmail, {
+          name,
+          decisaoPorCristo: true,
+          assetsBaseUrl: env.EMAIL_ASSETS_BASE_URL,
+          replyToEmail: env.BREVO_REPLY_TO_EMAIL,
+        }),
+      ),
     }))
   }
 
-  async buildStaffEmail(form: FormPayload): Promise<Result<IMailJobData, AppError>> {
+  async buildStaffEmail(form: FormPayload, eventPublicId?: string): Promise<Result<IMailJobData, AppError>> {
     const identityResult = requireSubmitterIdentity(form)
     if (isErr(identityResult)) return identityResult
-
-    // Required here, unlike the contact form: the staff notification for a
-    // decision names the person in full.
     const lastNameResult = requireStringField(form.lastName, 'form.lastName')
     if (isErr(lastNameResult)) return lastNameResult
-
     const locationResult = optionalStringField(form.location, 'form.location')
     if (isErr(locationResult)) return locationResult
 
     const { email, name } = identityResult.value
-    const lastName = lastNameResult.value
-    const location = locationResult.value
+    const displayName = formatPersonDisplayName(name, lastNameResult.value)
     const ipAddress = optionalIpAddress(form)
     const phone = optionalPhone(form)
+    const html = await renderDecisionStaffHtml({
+      name,
+      lastName: lastNameResult.value,
+      email,
+      phone,
+      location: locationResult.value || undefined,
+      ipAddress,
+    })
 
     return ok(
       buildStaffMailJob({
         type: 'decision-for-Christ',
-        subject: decisionForChristStaffSubjectText(),
+        replyTo: email,
+        subject: decisionForChristStaffSubjectText(displayName, eventPublicId),
         message: decisionForChristStaffTextTemplate(name, email, ipAddress, phone),
-        html: await render(
-          React.createElement(DecisionForChristStaffEmail, { name, lastName, email, phone, location, ipAddress }),
-        ),
+        html,
       }),
     )
   }
+}
+
+function renderDecisionStaffHtml(
+  props: Omit<React.ComponentProps<typeof ApologetiaStaffNotificationEmail>, 'decisaoPorCristo' | 'assetsBaseUrl'>,
+): Promise<string> {
+  return render(
+    React.createElement(ApologetiaStaffNotificationEmail, {
+      ...props,
+      decisaoPorCristo: true,
+      assetsBaseUrl: env.EMAIL_ASSETS_BASE_URL,
+    }),
+  )
 }

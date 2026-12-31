@@ -34,12 +34,80 @@ describe('createChurchBodySchema coordinates', () => {
   })
 })
 
-describe('createChurchBodySchema name and address', () => {
-  it('stores them in lower case', () => {
-    expect(createChurchBodySchema.parse(church({ lat: -22.9, lon: -43.1 }))).toMatchObject({
-      name: 'igreja batista central',
-      address: 'rua da conceição, 100 - centro, niterói - rj',
+describe('createChurchBodySchema name, address, and metadata', () => {
+  it('preserves casing while trimming whitespace and defaults denomination to OTHER', () => {
+    expect(
+      createChurchBodySchema.parse({
+        name: '  Igreja Batista Central  ',
+        address: '  Rua da Conceição, 100 - Centro, Niterói - RJ  ',
+        lat: -22.9,
+        lon: -43.1,
+      }),
+    ).toMatchObject({
+      name: 'Igreja Batista Central',
+      address: 'Rua da Conceição, 100 - Centro, Niterói - RJ',
+      denomination: 'OTHER',
     })
+  })
+
+  it('accepts optional denomination, phone (normalized to digits), email, and website', () => {
+    expect(
+      createChurchBodySchema.parse({
+        ...church({ lat: -22.9, lon: -43.1 }),
+        denomination: '  ipb  ',
+        phone: '  (21) 3333-4444  ',
+        email: 'Contato@IPB.org.br',
+        website: '  http://ipb.org.br  ',
+      }),
+    ).toMatchObject({
+      denomination: 'IPB',
+      phone: '2133334444',
+      email: 'contato@ipb.org.br',
+      website: 'http://ipb.org.br',
+    })
+
+    expect(
+      createChurchBodySchema.parse({
+        ...church({ lat: -22.9, lon: -43.1 }),
+        phone: '(21) 99999-1234',
+        website: 'https://ipb.org.br',
+      }),
+    ).toMatchObject({
+      phone: '21999991234',
+      website: 'https://ipb.org.br',
+    })
+  })
+
+  it('rejects invalid phone, email, denomination, or non-http/malformed website with Portuguese messages', () => {
+    const shortPhone = createChurchBodySchema.safeParse({ ...church({ lat: -22.9, lon: -43.1 }), phone: '123456789' })
+    expect(shortPhone.success).toBe(false)
+    expect(shortPhone.error?.issues[0]?.message).toBe('O telefone deve conter entre 10 e 11 dígitos')
+
+    const longPhone = createChurchBodySchema.safeParse({ ...church({ lat: -22.9, lon: -43.1 }), phone: '219999912345' })
+    expect(longPhone.success).toBe(false)
+    expect(longPhone.error?.issues[0]?.message).toBe('O telefone deve conter entre 10 e 11 dígitos')
+
+    const badEmail = createChurchBodySchema.safeParse({ ...church({ lat: -22.9, lon: -43.1 }), email: 'bad-email' })
+    expect(badEmail.success).toBe(false)
+    expect(badEmail.error?.issues[0]?.message).toBe('E-mail inválido')
+
+    const jsWebsite = createChurchBodySchema.safeParse({
+      ...church({ lat: -22.9, lon: -43.1 }),
+      website: 'javascript:alert(1)',
+    })
+    expect(jsWebsite.success).toBe(false)
+    expect(jsWebsite.error?.issues[0]?.message).toBe('O website deve ser uma URL http(s) válida')
+
+    const malformedWebsite = createChurchBodySchema.safeParse({
+      ...church({ lat: -22.9, lon: -43.1 }),
+      website: 'not a url',
+    })
+    expect(malformedWebsite.success).toBe(false)
+    expect(malformedWebsite.error?.issues[0]?.message).toBe('O website deve ser uma URL http(s) válida')
+
+    expect(
+      createChurchBodySchema.safeParse({ ...church({ lat: -22.9, lon: -43.1 }), denomination: '   ' }).success,
+    ).toBe(false)
   })
 })
 

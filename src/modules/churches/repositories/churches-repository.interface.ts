@@ -3,15 +3,18 @@ import { AppError } from '@common/errors/app-error'
 
 export interface ChurchAlreadyExists {
   name: string
-  lat: number
-  lon: number
+  address: string
 }
 
 export interface NearbyChurch {
   id: number
   publicId: string
   name: string
+  denomination: string
   address: string | null
+  phone: string | null
+  email: string | null
+  website: string | null
   lat: number
   lon: number
   distanceKm: number
@@ -36,7 +39,13 @@ export interface Church {
   id: number
   publicId: string
   name: string
+  denomination: string
   address: string
+  phone: string | null
+  email: string | null
+  website: string | null
+  sourceUrl: string | null
+  sourceId: string | null
   lat: number
   lon: number
   geog?: unknown
@@ -44,12 +53,23 @@ export interface Church {
   updatedAt: Date
 }
 
+export interface CreateChurchInput {
+  name: string
+  denomination?: string
+  address: string
+  phone?: string | null
+  email?: string | null
+  website?: string | null
+  sourceUrl?: string | null
+  sourceId?: string | null
+  lat: number
+  lon: number
+}
+
 export interface ChurchesRepository {
   findNearest(params: FindNearbyParams): Promise<Result<NearbyChurch[], AppError>>
   findByParams(params: ChurchAlreadyExists): Promise<Result<Church | null, AppError>>
   findByName(name: string): Promise<Result<Church | null, AppError>>
-  createChurch(
-    data: Omit<Church, 'id' | 'publicId' | 'createdAt' | 'updatedAt' | 'geog'>,
-  ): Promise<Result<Church, AppError>>
+  createChurch(data: CreateChurchInput): Promise<Result<Church, AppError>>
   deleteChurchByPublicId(publicId: string): Promise<Result<Church, AppError>>
 }

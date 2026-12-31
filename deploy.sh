@@ -37,10 +37,13 @@ echo "🗄️  Starting database and redis..."
 docker compose -f docker-compose.prod.yml up -d db redis
 
 # ---------------------------------------------------------------------------
-# 5. Run migrator (ONE-SHOT)
+# 5. Run migrator & idempotent seeder (ONE-SHOT)
 # ---------------------------------------------------------------------------
 echo "🧬 Running Prisma migrator..."
 docker compose -f docker-compose.prod.yml up --abort-on-container-exit migrator
+
+echo "🌱 Running idempotent production database seeder..."
+docker compose -f docker-compose.prod.yml up --abort-on-container-exit seeder
 
 # ---------------------------------------------------------------------------
 # 6. Start application services

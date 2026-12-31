@@ -308,6 +308,53 @@ groups:
           summary: 'Varredura de manutenção de 5 minutos parou de rodar'
           description: 'Nenhuma execução da varredura de 5 min em 30 minutos. O Job Scheduler do BullMQ pode ter sido removido do Redis ou nenhum worker está consumindo a fila de manutenção.'
 
+      - alert: OutboxRecoveryStalled
+        expr: time() - max(outbox_recovery_last_success_timestamp_seconds) > 120
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'Recuperação dedicada da outbox parada há {{ $value | humanizeDuration }}'
+          description: 'O ciclo de recuperação de 30s não registra sucesso há mais de 120s. Verifique o OutboxRecoveryWorker, a conexão com Redis/Postgres e a concorrência global.'
+
+      - alert: OutboxPendingOverdue
+        expr: max(outbox_oldest_due_age_seconds) > 300
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Eventos pendentes da outbox atrasados há {{ $value | humanizeDuration }}'
+          description: 'Há eventos PENDING já elegíveis aguardando há mais de 5 minutos. Verifique pressão na Mail Queue, pausa de canal ou falhas de publicação.'
+
+      - alert: OutboxStuckSendingBacklog
+        expr: max(outbox_stuck_sending_events) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Acúmulo de {{ $value }} evento(s) SENDING acima do limiar de 5 minutos'
+          description: 'Separe jobs ainda ativos na Mail Queue de abandonos reais antes de intervir.'
+
+      - alert: OutboxRecoverySlow
+        expr: |
+          histogram_quantile(0.95, sum by (le, class) (rate(outbox_recovery_delay_seconds_bucket[15m]))) > 120
+          and sum by (class) (increase(outbox_recovery_delay_seconds_count[15m])) >= 5
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Recuperação lenta da outbox ({{ $labels.class }}): p95 acima de 120s'
+          description: 'O atraso p95 até a republicação na classe {{ $labels.class }} excedeu 120s nos últimos 15 minutos.'
+
+      - alert: MailChannelPaused
+        expr: max by (channel) (mail_channel_paused) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Canal de e-mail "{{ $labels.channel }}" pausado por cota ou indisponibilidade'
+          description: 'O canal {{ $labels.channel }} está pausado em MailChannelControl; envios válidos aguardam a retomada automática sem queimar tentativas.'
+
   # ---------------------------------------------------------------------------
   - name: providers
     rules:

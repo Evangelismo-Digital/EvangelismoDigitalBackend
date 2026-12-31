@@ -66,6 +66,33 @@ services:
         max-size: '10m'
         max-file: '3'
 
+  # One-shot production seeder. Runs the compiled `dist/seed.js` bundle inside
+  # the pruned `runner` image (needs only DATABASE_URL + prisma/seed-data/*.json;
+  # skips dev admin in NODE_ENV=production; transactional + pg_advisory_xact_lock).
+  seeder:
+    build:
+      context: .
+      target: runner
+    image: evangelismodigital-app:latest
+    command: ['node', 'dist/seed.js']
+    env_file: .env
+    environment:
+      NODE_ENV: production
+      DATABASE_URL_LOCAL: ${DATABASE_URL}
+    depends_on:
+      db:
+        condition: service_healthy
+      migrator:
+        condition: service_completed_successfully
+    restart: on-failure:3
+    networks:
+      - evangelismo-network
+    logging:
+      driver: 'json-file'
+      options:
+        max-size: '10m'
+        max-file: '3'
+
   fastify-backend:
     build:
       context: .
@@ -98,6 +125,8 @@ services:
       redis:
         condition: service_healthy
       migrator:
+        condition: service_completed_successfully
+      seeder:
         condition: service_completed_successfully
     healthcheck:
       test:
@@ -138,6 +167,8 @@ services:
       redis:
         condition: service_healthy
       migrator:
+        condition: service_completed_successfully
+      seeder:
         condition: service_completed_successfully
     # Relies on METRICS_ENABLED=true: the worker's only HTTP surface is the metrics
     # server's /health on :9092.

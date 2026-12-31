@@ -101,6 +101,7 @@ export default defineConfig(({ mode }) => {
               // Request schemas (DTOs) of every module.
               'modules/*/dto/**/*.spec.ts',
               'modules/churches/factories/**/*.spec.ts',
+              'modules/churches/strategies/**/*.spec.ts',
               'modules/churches/seed/**/*.spec.ts',
               'infra/outbox/services/**/*.spec.ts',
             ],
@@ -216,6 +217,7 @@ export default defineConfig(({ mode }) => {
               'modules/analytics/presenters/**/*.spec.ts',
               'modules/churches/controllers/**/*.spec.ts',
               'modules/churches/presenters/**/*.spec.ts',
+              'modules/webhooks/controllers/**/*.spec.ts',
             ],
             exclude: ['**/*.e2e.spec.ts', '**/*.acceptance.spec.mts', '**/*.integration.spec.ts'],
           },

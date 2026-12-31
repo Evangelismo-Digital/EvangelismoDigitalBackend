@@ -1,0 +1,21 @@
+{
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  "name": "apologetia-email-router",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-30",
+  "routes": [
+    {
+      "pattern": "notify.apologetia.com.br",
+      "custom_domain": true
+    }
+  ],
+  "send_email": [
+    {
+      "name": "EMAIL",
+      "allowed_sender_addresses": ["equipe@apologetia.com.br"]
+    }
+  ],
+  "vars": {
+    "STAFF_DESTINATIONS": "apologeticabrasiladmin@gmail.com,peritomoacir1@gmail.com"
+  }
+}

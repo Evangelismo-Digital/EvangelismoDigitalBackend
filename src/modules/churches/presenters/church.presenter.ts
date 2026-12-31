@@ -4,7 +4,11 @@ import { PublicNearbyChurch, toPublicNearbyChurch } from '@modules/churches/pres
 type HTTPChurch = {
   publicId: string
   name: string
+  denomination: string
   address: string
+  phone: string | null
+  email: string | null
+  website: string | null
   lat: number
   lon: number
   geog: unknown
@@ -46,7 +50,11 @@ function toHTTPChurch(input: Church): HTTPChurch {
   return {
     publicId: input.publicId,
     name: input.name,
+    denomination: input.denomination,
     address: input.address,
+    phone: input.phone,
+    email: input.email,
+    website: input.website,
     lat: input.lat,
     lon: input.lon,
     geog: input.geog,

@@ -9,7 +9,7 @@
   "scripts": {
     "prepare": "husky || true",
     "dev": "tsx watch --env-file=.env src/server.ts",
-    "build": "tsup --entry.server src/server.ts --entry.worker src/worker.ts --entry.marketing-queue src/marketing-queue.ts --entry.outbox-triage scripts/outbox-triage.ts --format cjs --clean",
+    "build": "tsup --entry.server src/server.ts --entry.worker src/worker.ts --entry.marketing-queue src/marketing-queue.ts --entry.outbox-triage scripts/outbox-triage.ts --entry.seed src/seed.ts --format cjs --clean",
     "start:dev": "npm run dev",
     "start:prod": "node dist/server.js",
     "start:worker": "tsx watch --env-file=.env src/worker.ts",
@@ -25,6 +25,7 @@
     "db:migrate:dev:default": "prisma migrate dev --name creating_database_models",
     "db:migrate:reset": "prisma migrate reset --force",
     "db:seed": "prisma db seed",
+    "db:seed:prod": "node dist/seed.js",
     "db:reset": "run-s db:generate db:migrate:reset db:seed",
     "db:migrate-deploy": "prisma migrate deploy",
     "db:deploy": "run-s db:migrate-deploy db:generate db:seed",
@@ -81,11 +82,17 @@
     "security:audit": "npm audit",
     "test:integration:repositories": "vitest run --project integration-repositories",
     "outbox:triage": "tsx scripts/outbox-triage.ts",
+    "mail:smoke": "tsx --env-file=.env scripts/mail-smoke.ts",
     "check:duplication": "jscpd src",
     "check:type-coverage": "type-coverage --strict --ignore-catch --at-least 98.3 -p tsconfig.json",
     "check:lockfile": "lockfile-lint --path package-lock.json --type npm --allowed-hosts npm --validate-https --validate-integrity --validate-package-names",
     "lint:infra": "bash scripts/lint-infra.sh",
-    "snyk": "bash scripts/snyk.sh"
+    "snyk": "bash scripts/snyk.sh",
+    "churches:etl:test": "vitest run -c scripts/churches-etl/vitest.config.mts",
+    "churches:etl:test:live": "vitest run -c scripts/churches-etl/vitest.live.config.mts",
+    "churches:etl:collect": "tsx scripts/churches-etl/run-collect.ts",
+    "churches:etl:geocode": "tsx scripts/churches-etl/run-geocode.ts",
+    "churches:etl:verify": "tsx scripts/churches-etl/run-verify.ts"
   },
   "prisma": {
     "seed": "npm run prisma:seed"
@@ -112,7 +119,7 @@
     "@scalar/fastify-api-reference": "1.67.0",
     "@sentry/node": "10.73.0",
     "@sentry/profiling-node": "10.73.0",
-    "axios": "1.22.0",
+    "axios": "1.23.0",
     "bcryptjs": "3.0.3",
     "bullmq": "6.4.2",
     "close-with-grace": "2.5.0",
@@ -126,7 +133,7 @@
     "ioredis": "6.0.0",
     "ipaddr.js": "2.2.0",
     "ms": "2.1.3",
-    "nodemailer": "10.6.3",
+    "nodemailer": "11.4.1",
     "pg": "8.23.0",
     "pino": "9.14.0",
     "prom-client": "15.1.3",
@@ -201,12 +208,15 @@
       "domutils": "4.1.0"
     },
     "glob": {
-      ".": "14.0.6",
+      ".": "15.0.20",
       "minimatch": {
-        ".": "11.0.10",
+        ".": "11.0.31",
         "brace-expansion": "5.0.12"
       }
     },
+    "@isaacs/nonrecursive-glob-match": "1.1.14",
+    "js-yaml@4": "4.3.3",
+    "pg-protocol": "1.16.1",
     "fastify": {
       "find-my-way": "9.10.0"
     },

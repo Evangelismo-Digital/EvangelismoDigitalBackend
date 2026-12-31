@@ -41,6 +41,34 @@ afterAll(async () => {
 })
 
 describe('church administration (create, find by name, delete)', () => {
+  it('creates a church with denomination and optional contact metadata while preserving casing', async () => {
+    const admin = await createUser('ADMIN')
+    const church = {
+      ...uniqueChurch(),
+      denomination: 'ipb',
+      phone: '(21) 3333-4444',
+      email: 'Contato@Igreja.org.br',
+      website: 'https://igreja.org.br',
+    }
+
+    const created = await request(app.server)
+      .post('/churches/create')
+      .set('Authorization', `Bearer ${tokenFor(admin)}`)
+      .send(church)
+
+    expect(created.status).toBe(201)
+    expect(created.body.church).toMatchObject({
+      name: church.name,
+      denomination: 'IPB',
+      address: church.address,
+      phone: '2133334444',
+      email: 'contato@igreja.org.br',
+      website: 'https://igreja.org.br',
+    })
+    expect(created.body.church).not.toHaveProperty('sourceUrl')
+    expect(created.body.church).not.toHaveProperty('sourceId')
+  })
+
   it('lets any signed-in member find a church’s public id by its name, case-insensitively', async () => {
     const admin = await createUser('ADMIN')
     const member = await createUser('DEFAULT')

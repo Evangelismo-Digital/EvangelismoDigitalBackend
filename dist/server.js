@@ -56,11 +56,15 @@ var envSchema = import_zod2.z.object({
   DB_POOL_MAX: import_zod2.z.coerce.number().int().positive().default(10),
   DB_POOL_MIN: import_zod2.z.coerce.number().int().positive().default(2),
   DB_CONNECTION_TIMEOUT: import_zod2.z.coerce.number().int().positive().default((0, import_ms.default)("10s")),
+  /** Without it, a database that stops answering holds each request, and /health, forever. */
+  DB_QUERY_TIMEOUT: import_zod2.z.coerce.number().int().positive().default((0, import_ms.default)("10s")),
   DB_IDLE_TIMEOUT: import_zod2.z.coerce.number().int().positive().default((0, import_ms.default)("30s")),
   // Redis
   REDIS_HOST: import_zod2.z.string().default("localhost"),
   REDIS_PORT: import_zod2.z.coerce.number().default(6379),
   REDIS_PASSWORD: optionalEnv(import_zod2.z.string()),
+  // Logical database. The suites use their own (.env.test), so they never touch development keys.
+  REDIS_DB: import_zod2.z.coerce.number().int().min(0).max(15).default(0),
   REDIS_LOG_OUTAGE_INTERVAL_MS: import_zod2.z.coerce.number().int().positive().default((0, import_ms.default)("30s")),
   // Health probe for ingress rate limiting. Bounded on both ends deliberately:
   // below a second it becomes traffic against Redis for no extra fidelity, and
@@ -99,6 +103,8 @@ var envSchema = import_zod2.z.object({
   HTTP_RATE_LIMIT_USERS_DELETE_TIME_WINDOW: import_zod2.z.string().default("1 hour"),
   HTTP_RATE_LIMIT_CHURCHES_NEAREST_MAX: import_zod2.z.coerce.number().int().positive().default(3e4),
   HTTP_RATE_LIMIT_CHURCHES_NEAREST_TIME_WINDOW: import_zod2.z.string().default("1 minute"),
+  HTTP_RATE_LIMIT_CHURCHES_SEARCH_LEADS_MAX: import_zod2.z.coerce.number().int().positive().default(30),
+  HTTP_RATE_LIMIT_CHURCHES_SEARCH_LEADS_TIME_WINDOW: import_zod2.z.string().default("1 minute"),
   HTTP_RATE_LIMIT_FORMS_SUBMIT_MAX: import_zod2.z.coerce.number().int().positive().default(60),
   HTTP_RATE_LIMIT_FORMS_SUBMIT_TIME_WINDOW: import_zod2.z.string().default("1 minute"),
   HTTP_RATE_LIMIT_HEALTH_CHECK_MAX: import_zod2.z.coerce.number().int().positive().default(120),
@@ -163,8 +169,24 @@ var envSchema = import_zod2.z.object({
   SMTP_CONNECTION_TIMEOUT_MS: import_zod2.z.coerce.number().int().positive().default(5e3),
   SMTP_GREETING_TIMEOUT_MS: import_zod2.z.coerce.number().int().positive().default(5e3),
   SMTP_SOCKET_TIMEOUT_MS: import_zod2.z.coerce.number().int().positive().default(1e4),
-  // ADMIN EMAIL
+  // Brevo transactional e-mail (v3 REST API — único provedor ativo, sem fallback para Nodemailer)
+  BREVO_API_KEY: import_zod2.z.string().min(1, "BREVO_API_KEY is required"),
+  BREVO_SENDER_EMAIL: import_zod2.z.email("BREVO_SENDER_EMAIL is required"),
+  BREVO_SENDER_NAME: import_zod2.z.string().min(1).default("ApologetIA"),
+  BREVO_REPLY_TO_EMAIL: optionalEnv(import_zod2.z.email()),
+  BREVO_API_BASE_URL: import_zod2.z.url().default("https://api.brevo.com"),
+  BREVO_TIMEOUT_MS: import_zod2.z.coerce.number().int().positive().default(1e4),
+  BREVO_WEBHOOK_SECRET: optionalEnv(import_zod2.z.string().min(16)),
+  EMAIL_ASSETS_BASE_URL: import_zod2.z.url().default("https://evangelismo-digital-sage.vercel.app"),
+  // Cloudflare Email Worker relay (notificações internas de busca de igrejas, 0 créditos Brevo)
+  CLOUDFLARE_EMAIL_NOTIFY_URL: import_zod2.z.url().default("https://notify.apologetia.com.br/send"),
+  CLOUDFLARE_EMAIL_NOTIFY_SECRET: optionalEnv(import_zod2.z.string().min(16)),
+  CLOUDFLARE_EMAIL_NOTIFY_TIMEOUT_MS: import_zod2.z.coerce.number().int().positive().default(1e4),
+  // ADMIN EMAIL (also used by Alertmanager; kept as single email)
   ADMIN_EMAIL: import_zod2.z.email(),
+  // Optional single staff routing address (e.g. Cloudflare Email Routing group).
+  // Falls back to ADMIN_EMAIL when empty/unset.
+  STAFF_EMAIL: optionalEnv(import_zod2.z.email()),
   // Seed data (dev/local only — override for anything beyond a throwaway local DB)
   SEED_ADMIN_PASSWORD: import_zod2.z.string().min(8).default("ChangeMe123!SeedAdmin"),
   // Address Providers
@@ -219,7 +241,32 @@ var envSchema = import_zod2.z.object({
   ANALYTICS_RETENTION_SESSIONS_DAYS: import_zod2.z.coerce.number().int().positive().default(425),
   ANALYTICS_RETENTION_VISITORS_DAYS: import_zod2.z.coerce.number().int().positive().default(395),
   ANALYTICS_BACKFILL_IDENTITY: import_zod2.z.enum(["true", "false"]).transform((v) => v === "true").default(false),
-  COOKIE_SECRET_PREVIOUS: optionalEnv(import_zod2.z.string().min(32, "Previous cookie secret must be at least 32 characters long"))
+  COOKIE_SECRET_PREVIOUS: optionalEnv(import_zod2.z.string().min(32, "Previous cookie secret must be at least 32 characters long")),
+  // Whether POST /forms/submit-form queues its own confirmation + staff e-mails.
+  // Off by default: the frontend's Web3Forms submission already notifies both,
+  // and the route is now called alongside it. The form row is written either way.
+  FORMS_NOTIFICATION_EMAILS_ENABLED: import_zod2.z.enum(["true", "false"]).transform((v) => v === "true").default(false),
+  // Constant Contact (consent-gated signup to the marketing list). Every value is
+  // a raw optional string ON PURPOSE: a misconfigured marketing integration must
+  // disable itself with one warning (resolveConstantContactConfig), never stop
+  // the API from booting. See docs/constant-contact.md.
+  CTCT_ENABLED: optionalEnv(import_zod2.z.string()),
+  CTCT_CLIENT_ID: optionalEnv(import_zod2.z.string()),
+  CTCT_CLIENT_SECRET: optionalEnv(import_zod2.z.string()),
+  CTCT_REFRESH_TOKEN: optionalEnv(import_zod2.z.string()),
+  CTCT_LIST_ID: optionalEnv(import_zod2.z.string()),
+  CTCT_TOKEN_ENCRYPTION_KEY: optionalEnv(import_zod2.z.string()),
+  // Only read by scripts/ctct-auth.ts (one-time OAuth bootstrap).
+  CTCT_REDIRECT_URI: optionalEnv(import_zod2.z.string()),
+  // Test gate for the live read-only check; never read by the runtime.
+  CTCT_INTEGRATION: optionalEnv(import_zod2.z.string()),
+  // Load ceiling for ALL workers together (BullMQ global limits), not per worker.
+  MARKETING_SIGNUP_GLOBAL_CONCURRENCY: import_zod2.z.coerce.number().int().positive().default(1),
+  MARKETING_SIGNUP_MAX_PER_SECOND: import_zod2.z.coerce.number().int().positive().default(1),
+  // Stub endpoints for the end-to-end suite only (a local mock server). Unset in
+  // every real deployment: the defaults are Constant Contact's own hosts.
+  CTCT_API_BASE_URL: optionalEnv(import_zod2.z.url()),
+  CTCT_AUTH_TOKEN_URL: optionalEnv(import_zod2.z.url())
 });
 var _env = envSchema.safeParse(process.env);
 if (!_env.success) {
@@ -254,10 +301,10 @@ var FIXED = /* @__PURE__ */ new Map([
   ["true", true]
 ]);
 function parseTrustProxy(value) {
-  const trimmed = value?.trim() ?? "";
-  const fixed = FIXED.get(trimmed);
+  const trimmed2 = value?.trim() ?? "";
+  const fixed = FIXED.get(trimmed2);
   if (fixed !== void 0) return fixed;
-  return trimmed.split(",").map((entry) => entry.trim());
+  return trimmed2.split(",").map((entry) => entry.trim());
 }
 
 // src/config/env/api-docs.ts
@@ -419,6 +466,7 @@ var pool = new import_pg.Pool({
   max: env.DB_POOL_MAX,
   min: env.DB_POOL_MIN,
   connectionTimeoutMillis: env.DB_CONNECTION_TIMEOUT,
+  query_timeout: env.DB_QUERY_TIMEOUT,
   idleTimeoutMillis: env.DB_IDLE_TIMEOUT
 });
 var adapter = new import_adapter_pg.PrismaPg(pool);
@@ -550,6 +598,16 @@ var PrismaUsersRepository = class {
         }
       });
       return ok(user);
+    } catch (error) {
+      return err(this.errorMapper.map(error));
+    }
+  }
+  async clearExpiredResetTokens(now) {
+    try {
+      const cleared = await this.dbContext.client.$executeRaw`
+        UPDATE users SET token = NULL, token_expires_at = NULL
+         WHERE token IS NOT NULL AND token_expires_at <= ${now.toISOString()}::timestamptz AT TIME ZONE 'UTC'`;
+      return ok(cleared);
     } catch (error) {
       return err(this.errorMapper.map(error));
     }
@@ -844,10 +902,30 @@ var AuthenticateUserUseCase = class {
 
 // src/modules/auth/repositories/prisma-authentication-audit.repository.ts
 var PrismaAuthenticationAuditRepository = class {
+  constructor(dbContext = new DatabaseContext()) {
+    this.dbContext = dbContext;
+  }
+  dbContext;
   async create(data) {
     try {
-      const audit = await prisma.authenticationAudit.create({ data: toAuditRow(data) });
+      const audit = await this.dbContext.client.authenticationAudit.create({ data: toAuditRow(data) });
       return ok(audit);
+    } catch (error) {
+      return err(new DatabaseQueryError(error));
+    }
+  }
+  async deleteOlderThan(cutoff, batchSize) {
+    try {
+      const old = await this.dbContext.client.authenticationAudit.findMany({
+        where: { createdAt: { lt: cutoff } },
+        select: { id: true },
+        orderBy: { createdAt: "asc" },
+        take: batchSize
+      });
+      const { count } = await this.dbContext.client.authenticationAudit.deleteMany({
+        where: { id: { in: old.map(({ id }) => id) } }
+      });
+      return ok(count);
     } catch (error) {
       return err(new DatabaseQueryError(error));
     }
@@ -932,6 +1010,7 @@ var UserPresenter = class {
 var HTTP_STATUS = {
   OK: 200,
   CREATED: 201,
+  ACCEPTED: 202,
   NO_CONTENT: 204,
   BAD_REQUEST: 400,
   UNAUTHORIZED: 401,
@@ -1009,6 +1088,68 @@ async function authenticateUser(request, reply) {
 
 // src/infra/outbox/repositories/prisma-outbox-event.repository.ts
 var import_client4 = require("@prisma/client");
+function buildNotExpiredAndDueClauses(now, includeDue) {
+  const clauses = [{ OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] }];
+  if (includeDue) {
+    clauses.push({ OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: now } }] });
+  }
+  return clauses;
+}
+function buildOptionalClaimFilters(filter) {
+  const extra = {};
+  if (filter.expectedVersion !== void 0) extra.dispatchVersion = filter.expectedVersion;
+  if (filter.stuckBefore) extra.sendingAt = { lte: filter.stuckBefore };
+  if (filter.maxAttempts !== void 0) extra.attempts = { lt: filter.maxAttempts };
+  return extra;
+}
+function buildClaimWhere(filter) {
+  const includeDue = filter.fromStatus === "PENDING" /* PENDING */ && !filter.allowFutureAttempt;
+  const andClauses = filter.now ? buildNotExpiredAndDueClauses(filter.now, includeDue) : [];
+  return {
+    publicId: filter.publicId,
+    status: filter.fromStatus,
+    ...buildOptionalClaimFilters(filter),
+    ...andClauses.length > 0 ? { AND: andClauses } : {}
+  };
+}
+function buildTerminalFailWhere(params) {
+  const where = { publicId: params.publicId };
+  if (params.expectedVersion !== void 0) where.dispatchVersion = params.expectedVersion;
+  if (params.fromStatus !== void 0) where.status = params.fromStatus;
+  return where;
+}
+function buildTerminalFailData(params) {
+  const data = {
+    status: "FAILED" /* FAILED */,
+    sendingAt: null,
+    nextAttemptAt: null,
+    failedAt: params.failedAt ?? /* @__PURE__ */ new Date(),
+    lastErrorCode: params.lastErrorCode
+  };
+  if (params.pendingRecipients !== void 0) data.pendingRecipients = params.pendingRecipients;
+  if (params.permanentRecipientKeys !== void 0) data.permanentRecipientKeys = params.permanentRecipientKeys;
+  return data;
+}
+function resolveOldestDueDate(row) {
+  if (!row) return null;
+  return new Date(Math.max(row.occurredAt.getTime(), row.nextAttemptAt?.getTime() ?? 0));
+}
+function mapOptionalDates(raw) {
+  return {
+    sendingAt: raw.sendingAt ?? void 0,
+    nextAttemptAt: raw.nextAttemptAt ?? void 0,
+    failedAt: raw.failedAt ?? void 0,
+    expiresAt: raw.expiresAt ?? void 0
+  };
+}
+function mapOptionalOutboxFields(raw) {
+  return {
+    ...mapOptionalDates(raw),
+    dispatchVersion: raw.dispatchVersion ?? 0,
+    lastErrorCode: raw.lastErrorCode ?? void 0,
+    permanentRecipientKeys: raw.permanentRecipientKeys ?? []
+  };
+}
 var PrismaOutboxRepository = class {
   constructor(dbContext, domainErrorMapper, infraErrorMapper) {
     this.dbContext = dbContext;
@@ -1045,15 +1186,47 @@ var PrismaOutboxRepository = class {
       return err(this.infraErrorMapper.map(error));
     }
   }
+  async findPendingDue(query) {
+    try {
+      const events = await this.dbContext.client.outboxEvent.findMany({
+        where: {
+          status: "PENDING" /* PENDING */,
+          ...query.afterId !== void 0 ? { id: { gt: query.afterId } } : {},
+          ...query.occurredBefore ? { occurredAt: { lte: query.occurredBefore } } : {},
+          ...query.onlyExpiring ? { expiresAt: { not: null } } : {},
+          AND: buildNotExpiredAndDueClauses(query.now, true)
+        },
+        orderBy: [{ id: "asc" }],
+        take: query.limit
+      });
+      return ok(events.map((e) => this.toEntity(e)));
+    } catch (error) {
+      return err(this.infraErrorMapper.map(error));
+    }
+  }
   async findStuck(stuckBefore, limit) {
+    try {
+      const events = await this.dbContext.client.outboxEvent.findMany({
+        where: { status: "SENDING" /* SENDING */, sendingAt: { lte: stuckBefore } },
+        orderBy: { sendingAt: "asc" },
+        take: limit
+      });
+      return ok(events.map((e) => this.toEntity(e)));
+    } catch (error) {
+      return err(this.infraErrorMapper.map(error));
+    }
+  }
+  async findStuckCursor(query) {
     try {
       const events = await this.dbContext.client.outboxEvent.findMany({
         where: {
           status: "SENDING" /* SENDING */,
-          sendingAt: { lte: stuckBefore }
+          sendingAt: { lte: query.stuckBefore },
+          ...query.afterId !== void 0 ? { id: { gt: query.afterId } } : {},
+          ...query.onlyExpiring ? { expiresAt: { not: null } } : {}
         },
-        orderBy: { sendingAt: "asc" },
-        take: limit
+        orderBy: [{ id: "asc" }],
+        take: query.limit
       });
       return ok(events.map((e) => this.toEntity(e)));
     } catch (error) {
@@ -1075,14 +1248,15 @@ var PrismaOutboxRepository = class {
   async retryFailed(publicId) {
     try {
       const result = await this.dbContext.client.outboxEvent.updateMany({
-        where: {
-          publicId,
-          status: "FAILED" /* FAILED */
-        },
+        where: { publicId, status: "FAILED" /* FAILED */ },
         data: {
           status: "PENDING" /* PENDING */,
           sendingAt: null,
-          attempts: 0
+          nextAttemptAt: null,
+          failedAt: null,
+          lastErrorCode: null,
+          attempts: 0,
+          dispatchVersion: { increment: 1 }
         }
       });
       return ok(result.count === 1);
@@ -1092,9 +1266,7 @@ var PrismaOutboxRepository = class {
   }
   async findByPublicId(publicId) {
     try {
-      const event = await this.dbContext.client.outboxEvent.findUnique({
-        where: { publicId }
-      });
+      const event = await this.dbContext.client.outboxEvent.findUnique({ where: { publicId } });
       return ok(event ? this.toEntity(event) : null);
     } catch (error) {
       return err(this.infraErrorMapper.map(error));
@@ -1103,15 +1275,75 @@ var PrismaOutboxRepository = class {
   async claim(filter) {
     try {
       const result = await this.dbContext.client.outboxEvent.updateMany({
-        where: {
-          publicId: filter.publicId,
-          status: filter.fromStatus,
-          ...filter.stuckBefore ? { sendingAt: { lte: filter.stuckBefore } } : {}
-        },
+        where: buildClaimWhere(filter),
         data: {
           status: "SENDING" /* SENDING */,
-          sendingAt: /* @__PURE__ */ new Date(),
-          attempts: { increment: 1 }
+          sendingAt: filter.now ?? /* @__PURE__ */ new Date(),
+          nextAttemptAt: null,
+          attempts: { increment: 1 },
+          dispatchVersion: { increment: 1 }
+        }
+      });
+      return ok(result.count === 1);
+    } catch (error) {
+      return err(this.infraErrorMapper.map(error));
+    }
+  }
+  async revertSendingToPending(params) {
+    try {
+      const result = await this.dbContext.client.outboxEvent.updateMany({
+        where: {
+          publicId: params.publicId,
+          status: "SENDING" /* SENDING */,
+          dispatchVersion: params.expectedVersion
+        },
+        data: {
+          status: "PENDING" /* PENDING */,
+          sendingAt: null,
+          nextAttemptAt: params.nextAttemptAt,
+          ...params.lastErrorCode !== void 0 ? { lastErrorCode: params.lastErrorCode } : {},
+          ...params.decrementAttempt ? { attempts: { decrement: 1 } } : {},
+          ...params.pendingRecipients !== void 0 ? { pendingRecipients: params.pendingRecipients } : {},
+          ...params.permanentRecipientKeys !== void 0 ? { permanentRecipientKeys: params.permanentRecipientKeys } : {}
+        }
+      });
+      return ok(result.count === 1);
+    } catch (error) {
+      return err(this.infraErrorMapper.map(error));
+    }
+  }
+  async markTerminalFailed(params) {
+    try {
+      const result = await this.dbContext.client.outboxEvent.updateMany({
+        where: buildTerminalFailWhere(params),
+        data: buildTerminalFailData(params)
+      });
+      return ok(result.count === 1);
+    } catch (error) {
+      return err(this.infraErrorMapper.map(error));
+    }
+  }
+  async deleteByVersion(publicId, expectedVersion) {
+    try {
+      const result = await this.dbContext.client.outboxEvent.deleteMany({
+        where: { publicId, status: "SENDING" /* SENDING */, dispatchVersion: expectedVersion }
+      });
+      return ok(result.count === 1);
+    } catch (error) {
+      return err(this.infraErrorMapper.map(error));
+    }
+  }
+  async updateRecipientProgress(params) {
+    try {
+      const result = await this.dbContext.client.outboxEvent.updateMany({
+        where: {
+          publicId: params.publicId,
+          status: "SENDING" /* SENDING */,
+          dispatchVersion: params.expectedVersion
+        },
+        data: {
+          pendingRecipients: params.pendingRecipients,
+          ...params.permanentRecipientKeys !== void 0 ? { permanentRecipientKeys: params.permanentRecipientKeys } : {}
         }
       });
       return ok(result.count === 1);
@@ -1125,8 +1357,7 @@ var PrismaOutboxRepository = class {
         where: { publicId },
         data: {
           status,
-          // SENDING marca o início do ciclo de despacho; demais status limpam o marcador
-          ...status === "SENDING" /* SENDING */ ? { sendingAt: /* @__PURE__ */ new Date(), attempts: { increment: 1 } } : { sendingAt: null }
+          ...status === "SENDING" /* SENDING */ ? { sendingAt: /* @__PURE__ */ new Date(), attempts: { increment: 1 } } : { sendingAt: null, ...status === "FAILED" /* FAILED */ ? { failedAt: /* @__PURE__ */ new Date() } : {} }
         }
       });
       return ok(void 0);
@@ -1147,9 +1378,7 @@ var PrismaOutboxRepository = class {
   }
   async delete(publicId) {
     try {
-      await this.dbContext.client.outboxEvent.delete({
-        where: { publicId }
-      });
+      await this.dbContext.client.outboxEvent.delete({ where: { publicId } });
       return ok(void 0);
     } catch (error) {
       if (error instanceof import_client4.Prisma.PrismaClientKnownRequestError && error.code === "P2025") {
@@ -1163,14 +1392,12 @@ var PrismaOutboxRepository = class {
       const batch = await this.dbContext.client.outboxEvent.findMany({
         where: { expiresAt: { lte: now } },
         select: { id: true },
-        orderBy: { expiresAt: "asc" },
+        orderBy: [{ expiresAt: "asc" }, { id: "asc" }],
         take: batchSize
       });
-      if (batch.length === 0) {
-        return ok(0);
-      }
+      if (batch.length === 0) return ok(0);
       const result = await this.dbContext.client.outboxEvent.deleteMany({
-        where: { id: { in: batch.map((e) => e.id) } }
+        where: { id: { in: batch.map((e) => e.id) }, expiresAt: { lte: now } }
       });
       return ok(result.count);
     } catch (error) {
@@ -1185,9 +1412,7 @@ var PrismaOutboxRepository = class {
         orderBy: { occurredAt: "asc" },
         take: batchSize
       });
-      if (batch.length === 0) {
-        return ok({ deleted: 0, byStatus: {} });
-      }
+      if (batch.length === 0) return ok({ deleted: 0, byStatus: {} });
       const result = await this.dbContext.client.outboxEvent.deleteMany({
         where: { id: { in: batch.map((e) => e.id) } }
       });
@@ -1204,26 +1429,66 @@ var PrismaOutboxRepository = class {
   async deleteFailedOlderThan(cutoff, batchSize) {
     try {
       const batch = await this.dbContext.client.outboxEvent.findMany({
-        where: {
-          status: "FAILED" /* FAILED */,
-          occurredAt: { lt: cutoff }
-        },
+        where: { status: "FAILED" /* FAILED */, failedAt: { lte: cutoff } },
         select: { id: true },
-        orderBy: { occurredAt: "asc" },
+        orderBy: [{ failedAt: "asc" }, { id: "asc" }],
         take: batchSize
       });
-      if (batch.length === 0) {
-        return ok(0);
-      }
+      if (batch.length === 0) return ok(0);
       const result = await this.dbContext.client.outboxEvent.deleteMany({
-        where: { id: { in: batch.map((e) => e.id) } }
+        where: { id: { in: batch.map((e) => e.id) }, status: "FAILED" /* FAILED */, failedAt: { lte: cutoff } }
       });
       return ok(result.count);
     } catch (error) {
       return err(this.infraErrorMapper.map(error));
     }
   }
-  // ─── Mapper ──────────────────────────────────────────────────────────────────
+  async countValidOlderThan(cutoff) {
+    try {
+      const [pending, sending] = await Promise.all([
+        this.dbContext.client.outboxEvent.count({
+          where: { status: "PENDING" /* PENDING */, occurredAt: { lt: cutoff } }
+        }),
+        this.dbContext.client.outboxEvent.count({
+          where: { status: "SENDING" /* SENDING */, occurredAt: { lt: cutoff } }
+        })
+      ]);
+      return ok({ pending, sending });
+    } catch (error) {
+      return err(this.infraErrorMapper.map(error));
+    }
+  }
+  async getBacklogMetrics(now, stuckThresholdMs) {
+    try {
+      const [oldestPending, oldestDue, stuckSendingCount] = await this.fetchBacklogSnapshots(now, stuckThresholdMs);
+      return ok({
+        oldestPendingOccurredAt: oldestPending?.occurredAt ?? null,
+        oldestDueAt: resolveOldestDueDate(oldestDue),
+        stuckSendingCount
+      });
+    } catch (error) {
+      return err(this.infraErrorMapper.map(error));
+    }
+  }
+  fetchBacklogSnapshots(now, stuckThresholdMs) {
+    const stuckBefore = new Date(now.getTime() - stuckThresholdMs);
+    const notExpired = buildNotExpiredAndDueClauses(now, false);
+    return Promise.all([
+      this.dbContext.client.outboxEvent.findFirst({
+        where: { status: "PENDING" /* PENDING */, AND: notExpired },
+        orderBy: { occurredAt: "asc" },
+        select: { occurredAt: true }
+      }),
+      this.dbContext.client.outboxEvent.findFirst({
+        where: { status: "PENDING" /* PENDING */, AND: buildNotExpiredAndDueClauses(now, true) },
+        orderBy: [{ nextAttemptAt: "asc" }, { occurredAt: "asc" }],
+        select: { occurredAt: true, nextAttemptAt: true }
+      }),
+      this.dbContext.client.outboxEvent.count({
+        where: { status: "SENDING" /* SENDING */, sendingAt: { lte: stuckBefore }, AND: notExpired }
+      })
+    ]);
+  }
   toEntity(raw) {
     return {
       id: raw.id,
@@ -1233,9 +1498,8 @@ var PrismaOutboxRepository = class {
       payload: raw.payload,
       attempts: raw.attempts,
       occurredAt: raw.occurredAt,
-      sendingAt: raw.sendingAt || void 0,
-      expiresAt: raw.expiresAt || void 0,
-      pendingRecipients: raw.pendingRecipients
+      pendingRecipients: raw.pendingRecipients,
+      ...mapOptionalOutboxFields(raw)
     };
   }
 };
@@ -1337,6 +1601,7 @@ var import_node_crypto2 = require("crypto");
 // src/infra/outbox/interfaces/outbox-event-input.ts
 var OUTBOX_EVENT_TYPES = {
   FORM_SUBMISSION_CREATED: "FormSubmissionCreated",
+  CHURCH_SEARCH_LEAD_CREATED: "ChurchSearchLeadCreated",
   // The name of an outbox EVENT TYPE, not a credential — the heuristic pairs
   // the word "password" with a string literal on the same line. The real reset
   // token lives only in the transient payload below.
@@ -1346,13 +1611,13 @@ var OUTBOX_EVENT_TYPES = {
 
 // src/common/messages/constants/auth/password-reset.ts
 var PASSWORD_RESET_CONSTANTS = {
-  /** Janela de validade do token — também impressa nos templates de e-mail. */
-  TOKEN_EXPIRES_IN_MINUTES: 15,
+  /** Janela fixa de validade do token (30 min desde a emissão, sem renovação no reenvio). */
+  TOKEN_EXPIRES_IN_MINUTES: 30,
   /** Bytes de entropia do token (64 hex chars). */
   TOKEN_LENGTH_BYTES: 32,
   /**
    * Orçamento de retry do job de e-mail: 3 tentativas × backoff fixo de 30s
-   * (~1 min no pior caso) cabe com folga na janela de 15 min do token.
+   * (~1 min no pior caso), sempre validando expiresAt antes de cada envio.
    */
   JOB_ATTEMPTS: 3,
   JOB_BACKOFF_DELAY_MS: 3e4
@@ -1437,23 +1702,24 @@ var QUEUE = {
   NAMES: {
     MAIL: "mail-queue",
     MAINTENANCE: "maintenance-queue",
-    OUTBOX_DISPATCH: "outbox-dispatch-queue"
+    OUTBOX_DISPATCH: "outbox-dispatch-queue",
+    OUTBOX_RECOVERY: "outbox-recovery-queue",
+    MARKETING_SIGNUP: "marketing-signup-queue"
   },
   JOBS: {
     OUTBOX_DISPATCH: "outbox-dispatch",
+    OUTBOX_RECOVERY: "recover-outbox-events",
     FIVE_MIN_SWEEP: "five-min-sweep",
     MIDNIGHT_SCAN: "midnight-scan",
     RETENTION_PURGE: "retention-purge",
     ANALYTICS_RETENTION: "analytics-retention",
-    FAILED_JOBS_CLEANUP: "failed-jobs-cleanup"
+    FAILED_JOBS_CLEANUP: "failed-jobs-cleanup",
+    FAILED_JOBS_CONTINUATION: "failed-jobs-cleanup-continuation",
+    EXPIRY_SWEEP_CONTINUATION: "expiry-sweep-continuation",
+    MARKETING_SIGNUP: "marketing-signup"
   },
-  /**
-   * Scheduler ids are the dedup key: every pod upserts the same id, so BullMQ
-   * keeps one scheduler and emits one job per tick regardless of pod count.
-   * Changing an id orphans the old scheduler in Redis — rename only alongside a
-   * `removeJobScheduler` for the previous id.
-   */
   SCHEDULER_IDS: {
+    OUTBOX_RECOVERY: "outbox-recovery",
     FIVE_MIN_SWEEP: "maintenance:five-min-sweep",
     MIDNIGHT_SCAN: "maintenance:midnight-scan",
     RETENTION_PURGE: "maintenance:retention-purge",
@@ -1620,6 +1886,7 @@ function createRedisBullMQConnection() {
     host: env.REDIS_HOST,
     port: env.REDIS_PORT,
     password: env.REDIS_PASSWORD || void 0,
+    db: env.REDIS_DB,
     protocol: REDIS_WIRE_PROTOCOL,
     maxRetriesPerRequest: null,
     // Obrigatório para BullMQ
@@ -1662,7 +1929,6 @@ function attachRedisLogger(redis, context) {
 
 // src/infra/redis/connections/redis-cache-connection.ts
 var import_ioredis2 = __toESM(require("ioredis"));
-var MAX_RECONNECT_ATTEMPTS = 2;
 var RECONNECT_BACKOFF_STEP_MS = 50;
 var RECONNECT_BACKOFF_MAX_MS = 500;
 function createRedisCacheConnection() {
@@ -1670,15 +1936,13 @@ function createRedisCacheConnection() {
     host: env.REDIS_HOST,
     port: env.REDIS_PORT,
     password: env.REDIS_PASSWORD || void 0,
+    db: env.REDIS_DB,
     protocol: REDIS_WIRE_PROTOCOL,
     commandTimeout: 1e3,
     connectTimeout: 2e3,
     enableOfflineQueue: true,
     maxRetriesPerRequest: 1,
-    retryStrategy: (times) => {
-      if (times > MAX_RECONNECT_ATTEMPTS) return null;
-      return Math.min(times * RECONNECT_BACKOFF_STEP_MS, RECONNECT_BACKOFF_MAX_MS);
-    }
+    retryStrategy: (times) => Math.min(times * RECONNECT_BACKOFF_STEP_MS, RECONNECT_BACKOFF_MAX_MS)
   });
   attachOutageLogging(redis, "cache", REDIS_LOGS.CACHE_UNEXPECTED_ERROR);
   return redis;
@@ -1691,6 +1955,7 @@ function createRedisRateLimiterConnection() {
     host: env.REDIS_HOST,
     port: env.REDIS_PORT,
     password: env.REDIS_PASSWORD || void 0,
+    db: env.REDIS_DB,
     protocol: REDIS_WIRE_PROTOCOL,
     // === DIFERENÇAS CHAVE PARA O RATE LIMITER ===
     // 1. Timeout agressivo. Rate Limit tem que ser instantâneo.
@@ -1716,6 +1981,7 @@ var baseConfig2 = {
   host: env.REDIS_HOST,
   port: env.REDIS_PORT,
   password: env.REDIS_PASSWORD || void 0,
+  db: env.REDIS_DB,
   protocol: REDIS_WIRE_PROTOCOL,
   lazyConnect: true,
   family: 4
@@ -1828,10 +2094,73 @@ var collectMetricsOutboxCronFailures = registry2 ? new import_prom_client2.Count
   labelNames: ["phase", "outcome"],
   registers: [registry2]
 }) : null;
+var collectMetricsMaintenanceLastSuccess = registry2 ? new import_prom_client2.Gauge({
+  name: "maintenance_phase_last_success_timestamp_seconds",
+  help: "When each maintenance phase last finished without error",
+  labelNames: ["phase"],
+  registers: [registry2]
+}) : null;
 var collectMetricsOutboxMaintenanceDeleted = registry2 ? new import_prom_client2.Counter({
   name: "outbox_maintenance_deleted_total",
   help: "Events deleted by maintenance sweeps, by operation",
   labelNames: ["operation"],
+  registers: [registry2]
+}) : null;
+var collectMetricsOutboxCleanupBatches = registry2 ? new import_prom_client2.Counter({
+  name: "outbox_cleanup_batches_total",
+  help: "Incremental cleanup batches executed by operation",
+  labelNames: ["operation"],
+  registers: [registry2]
+}) : null;
+var collectMetricsOutboxCleanupContinuations = registry2 ? new import_prom_client2.Counter({
+  name: "outbox_cleanup_continuations_total",
+  help: "Incremental cleanup continuation jobs scheduled by operation",
+  labelNames: ["operation"],
+  registers: [registry2]
+}) : null;
+var collectMetricsOutboxOldestPendingAge = registry2 ? new import_prom_client2.Gauge({
+  name: "outbox_oldest_pending_age_seconds",
+  help: "Age in seconds since the oldest valid PENDING outbox event occurred",
+  registers: [registry2]
+}) : null;
+var collectMetricsOutboxOldestDueAge = registry2 ? new import_prom_client2.Gauge({
+  name: "outbox_oldest_due_age_seconds",
+  help: "Age in seconds since the oldest due PENDING outbox event became eligible",
+  registers: [registry2]
+}) : null;
+var collectMetricsOutboxStuckSendingGauge = registry2 ? new import_prom_client2.Gauge({
+  name: "outbox_stuck_sending_events",
+  help: "Count of valid SENDING outbox events at or beyond the stuck threshold",
+  registers: [registry2]
+}) : null;
+var collectMetricsOutboxRecoveryDelay = registry2 ? new import_prom_client2.Histogram({
+  name: "outbox_recovery_delay_seconds",
+  help: "Seconds from recovery eligibility until confirmed republish by class (pending | stuck)",
+  labelNames: ["class"],
+  buckets: [5, 15, 30, 60, 120, 300, 600, 1500, 3600],
+  registers: [registry2]
+}) : null;
+var collectMetricsOutboxRecoveryCycleDuration = registry2 ? new import_prom_client2.Histogram({
+  name: "outbox_recovery_cycle_duration_seconds",
+  help: "Duration of each outbox recovery cycle in seconds",
+  buckets: [0.1, 0.5, 1, 2, 5, 10, 20, 30],
+  registers: [registry2]
+}) : null;
+var collectMetricsOutboxRecoveryEvents = registry2 ? new import_prom_client2.Counter({
+  name: "outbox_recovery_events_total",
+  help: "Outbox recovery outcomes by class and outcome",
+  labelNames: ["class", "outcome"],
+  registers: [registry2]
+}) : null;
+var collectMetricsOutboxRecoveryLastSuccess = registry2 ? new import_prom_client2.Gauge({
+  name: "outbox_recovery_last_success_timestamp_seconds",
+  help: "Timestamp of the last healthy outbox recovery cycle",
+  registers: [registry2]
+}) : null;
+var collectMetricsMailChannelPaused = registry2 ? new import_prom_client2.Gauge({
+  name: "mail_channel_paused",
+  help: "Whether a mail delivery channel is currently paused (1 = paused, 0 = active)",
+  labelNames: ["channel"],
   registers: [registry2]
 }) : null;
 var collectMetricsOutboxSignalPublished = registry2 ? new import_prom_client2.Counter({
@@ -2039,6 +2368,13 @@ var VALIDATION_LIMITS = {
   /** Matches the `varchar(255)` columns the values are stored in. */
   NAME_MIN: 4,
   NAME_MAX: 255,
+  /**
+   * The evangelism form only: the ApologetIA frontend accepts names from 2
+   * characters ("Ana", "Li"), and the route is called alongside it, so a stricter
+   * minimum silently dropped those people — and their marketing opt-in. Owner's
+   * decision (2026-12-21). User registration keeps NAME_MIN.
+   */
+  FORM_NAME_MIN: 2,
   CHURCH_NAME_MIN: 3,
   CHURCH_ADDRESS_MIN: 5,
   USERNAME_MIN: 3,
@@ -2160,6 +2496,10 @@ var HTTP_RATE_LIMIT_POLICIES = {
     nearest: {
       max: env.HTTP_RATE_LIMIT_CHURCHES_NEAREST_MAX,
       timeWindow: env.HTTP_RATE_LIMIT_CHURCHES_NEAREST_TIME_WINDOW
+    },
+    searchLeads: {
+      max: env.HTTP_RATE_LIMIT_CHURCHES_SEARCH_LEADS_MAX,
+      timeWindow: env.HTTP_RATE_LIMIT_CHURCHES_SEARCH_LEADS_TIME_WINDOW
     }
   },
   forms: {
@@ -2869,6 +3209,15 @@ function registerAdminRoutes(appInst) {
   );
 }
 
+// src/modules/forms/constants/religious-data-consent.ts
+var RELIGIOUS_DATA_CONSENT_TEXT_VERSION = "2026-12-v1";
+function religiousDataConsentProof(consented) {
+  return {
+    religiousDataConsentAt: consented ? /* @__PURE__ */ new Date() : null,
+    religiousDataConsentTextVersion: consented ? RELIGIOUS_DATA_CONSENT_TEXT_VERSION : null
+  };
+}
+
 // src/common/messages/errors/forms.ts
 var FORM_ERRORS = {
   SUBMISSION: {
@@ -2903,7 +3252,11 @@ var PrismaFormsRepository = class {
   async create(data) {
     try {
       const formSubmission2 = await this.dbContext.client.formSubmission.create({
-        data
+        data: {
+          ...data,
+          ...religiousDataConsentProof(data.religiousDataConsent),
+          marketingOptInAt: data.marketingOptIn ? /* @__PURE__ */ new Date() : null
+        }
       });
       return ok(formSubmission2);
     } catch (error) {
@@ -2925,45 +3278,96 @@ var PrismaFormsRepository = class {
       return err(this.errorMapper.map(error));
     }
   }
-};
-
-// src/modules/forms/errors/form-already-exists-error.ts
-var FormAlreadyExistsError = class extends DomainError {
-  constructor() {
-    super(FORM_ERRORS.ALREADY_EXISTS, "CONFLICT" /* CONFLICT */);
+  async recordMarketingOptIn(id) {
+    try {
+      await this.dbContext.client.formSubmission.update({
+        where: { id },
+        data: { marketingOptIn: true, marketingOptInAt: /* @__PURE__ */ new Date() }
+      });
+      return ok(void 0);
+    } catch (error) {
+      return err(this.errorMapper.map(error));
+    }
   }
 };
 
 // src/modules/forms/services/forms-submission.service.ts
+var DEFAULT_OPTIONS = { notificationEmailsEnabled: true, consentRecorder: null };
 var FormsSubmissionUseCase = class {
-  constructor(formsSubmissionRepository, eventRegistration) {
+  constructor(formsSubmissionRepository, eventRegistration, options = DEFAULT_OPTIONS) {
     this.formsSubmissionRepository = formsSubmissionRepository;
     this.eventRegistration = eventRegistration;
+    this.options = options;
   }
   formsSubmissionRepository;
   eventRegistration;
+  options;
   async execute(request) {
-    const findEmailResult = await this.formsSubmissionRepository.findByEmail(request.email);
-    if (isOk(findEmailResult)) {
-      return err(new FormAlreadyExistsError());
+    const existing = await this.formsSubmissionRepository.findByEmail(request.email);
+    if (isOk(existing)) {
+      return this.saveLaterOptIn(existing.value.id, request);
     }
-    if (findEmailResult.error.body.code !== "FORM_NOT_FOUND") {
-      return findEmailResult;
+    if (existing.error.body.code !== "FORM_NOT_FOUND") {
+      return existing;
     }
+    const religiousDataConsent = hasReligiousDataConsent(request);
     const formSubmissionResult = await this.formsSubmissionRepository.create({
       name: request.name,
       lastName: request.lastName,
       email: request.email,
       phone: request.phone,
-      decisaoPorCristo: request.decisaoPorCristo,
+      // Sensitive data: without the consent it is never stored, answered or e-mailed.
+      decisaoPorCristo: religiousDataConsent,
+      religiousDataConsent,
       location: request.location || void 0,
-      ipAddress: request.ipAddress || void 0
+      ipAddress: request.ipAddress || void 0,
+      marketingOptIn: hasOptedIn(request)
     });
     if (isErr(formSubmissionResult)) {
       return formSubmissionResult;
     }
-    const sanitizedFormSubmission = sanitize(formSubmissionResult.value);
-    return await this.registerNotification(sanitizedFormSubmission);
+    return this.registerSideEffects(formSubmissionResult.value, request);
+  }
+  /** The stored form stays as it was sent. An empty box is not an unsubscribe, so it changes nothing. */
+  async saveLaterOptIn(formSubmissionId, request) {
+    if (!hasOptedIn(request)) {
+      return ok({ kind: "already_submitted", marketingSignup: null });
+    }
+    const recorded = await this.formsSubmissionRepository.recordMarketingOptIn(formSubmissionId);
+    if (isErr(recorded)) {
+      return recorded;
+    }
+    const signup = await this.recordMarketingConsent(formSubmissionId, request);
+    return isErr(signup) ? signup : ok({ kind: "already_submitted", marketingSignup: signup.value });
+  }
+  /** Same transaction as the form: the consent and the outbox event exist if, and only if, the form does. */
+  async registerSideEffects(formSubmission2, request) {
+    const sanitizedFormSubmission = sanitize(formSubmission2);
+    const consentResult = await this.recordMarketingConsent(formSubmission2.id, request);
+    if (isErr(consentResult)) {
+      return consentResult;
+    }
+    const outboxEvent = await this.registerNotification(sanitizedFormSubmission);
+    if (isErr(outboxEvent)) {
+      return outboxEvent;
+    }
+    return ok({
+      kind: "created",
+      sanitizedFormSubmission,
+      outboxEvent: outboxEvent.value,
+      marketingSignup: consentResult.value
+    });
+  }
+  async recordMarketingConsent(formSubmissionId, request) {
+    if (!this.options.consentRecorder) {
+      return ok(null);
+    }
+    return this.options.consentRecorder.record(formSubmissionId, {
+      marketingOptIn: request.marketingOptIn,
+      email: request.email,
+      name: request.name,
+      lastName: request.lastName
+    });
   }
   /**
    * 3. Side-effect seguro (Outbox Pattern)
@@ -2973,7 +3377,10 @@ var FormsSubmissionUseCase = class {
    * para o e-mail.
    */
   async registerNotification(sanitizedFormSubmission) {
-    const outboxEvent = await this.eventRegistration.register({
+    if (!this.options.notificationEmailsEnabled) {
+      return ok(null);
+    }
+    return this.eventRegistration.register({
       type: OUTBOX_EVENT_TYPES.FORM_SUBMISSION_CREATED,
       payload: {
         name: sanitizedFormSubmission.name,
@@ -2984,15 +3391,14 @@ var FormsSubmissionUseCase = class {
         location: sanitizedFormSubmission.location
       }
     });
-    if (isErr(outboxEvent)) {
-      return outboxEvent;
-    }
-    return ok({
-      sanitizedFormSubmission,
-      outboxEvent: outboxEvent.value
-    });
   }
 };
+function hasReligiousDataConsent(request) {
+  return request.decisaoPorCristo && request.religiousDataConsent === true;
+}
+function hasOptedIn(request) {
+  return request.marketingOptIn === true;
+}
 function sanitize(formSubmission2) {
   return {
     name: formSubmission2.name,
@@ -3004,6 +3410,13 @@ function sanitize(formSubmission2) {
     ipAddress: formSubmission2.ipAddress ?? null
   };
 }
+
+// src/modules/forms/errors/form-already-exists-error.ts
+var FormAlreadyExistsError = class extends DomainError {
+  constructor() {
+    super(FORM_ERRORS.ALREADY_EXISTS, "CONFLICT" /* CONFLICT */);
+  }
+};
 
 // src/modules/forms/errors/form-submission-error.ts
 var FormSubmissionError = class extends DomainError {
@@ -3019,6 +3432,277 @@ var formsPrismaErrorMapping = {
   P2003: () => new FormSubmissionError()
 };
 
+// src/modules/marketing/repositories/prisma-marketing-consent.repository.ts
+var import_client6 = require("@prisma/client");
+
+// src/modules/marketing/repositories/marketing-consent-repository.interface.ts
+var LEASE_MS = 2 * 60 * 1e3;
+
+// src/modules/marketing/repositories/prisma-marketing-consent.repository.ts
+var NOW = import_client6.Prisma.sql`(clock_timestamp() AT TIME ZONE 'UTC')::timestamp(3)`;
+var milliseconds = (ms3) => import_client6.Prisma.sql`${ms3} * interval '1 millisecond'`;
+var IS_DUE = import_client6.Prisma.sql`status IN ('PENDING', 'PROCESSING') AND next_attempt_at <= ${NOW}`;
+var DUE_COLUMNS = import_client6.Prisma.sql`public_id AS "publicId", next_attempt_at AS "nextAttemptAt"`;
+var PrismaMarketingConsentRepository = class {
+  constructor(dbContext) {
+    this.dbContext = dbContext;
+  }
+  dbContext;
+  // Every failure here is infrastructure: a DatabaseQueryError.
+  errorMapper = new PrismaErrorMapper({});
+  async create(input) {
+    return this.run(async (db) => {
+      await db.$executeRaw`
+        UPDATE marketing_consents
+           SET status = 'SUPERSEDED', last_reason = 'newer_opt_in', finished_at = ${NOW}, updated_at = ${NOW}
+         WHERE status = 'PENDING' AND email = ${input.email} AND list_id = ${input.listId}`;
+      return db.marketingConsent.create({ data: input, select: { publicId: true, nextAttemptAt: true } });
+    });
+  }
+  async claim(publicId, crashWaitsMs) {
+    return this.run(async (db) => {
+      const lease = import_client6.Prisma.sql`${NOW} + ${milliseconds(LEASE_MS)}`;
+      const crashWait = import_client6.Prisma.sql`(${crashWaitsMs}::float8[])[LEAST(attempts + 1, ${crashWaitsMs.length})]`;
+      const claimed = await db.$queryRaw`
+        UPDATE marketing_consents
+           SET status = 'PROCESSING', attempts = attempts + 1, lease_until = ${lease},
+               next_attempt_at = ${lease} + ${milliseconds(crashWait)}, updated_at = ${NOW}
+         WHERE public_id = ${publicId} AND ${IS_DUE}
+        RETURNING public_id AS "publicId", lease_until AS lease, attempts AS tries, email,
+                  first_name AS "firstName", last_name AS "lastName", list_id AS "listId",
+                  consented_at AS "consentedAt"`;
+      const signup = claimed.at(0);
+      if (signup) return { claimed: true, signup };
+      const waiting = await db.marketingConsent.findFirst({
+        where: { publicId, status: { in: ["PENDING", "PROCESSING"] } },
+        select: { nextAttemptAt: true }
+      });
+      return waiting ? { claimed: false, reason: "not_due", nextAttemptAt: waiting.nextAttemptAt } : { claimed: false, reason: "nothing_to_do" };
+    });
+  }
+  async finish({ publicId, lease }, outcome) {
+    return this.run(async (db) => {
+      const updated = await db.$executeRaw`
+        UPDATE marketing_consents
+           SET status = ${outcome.status}::"MarketingConsentStatus", last_reason = ${outcome.reason},
+               last_http_status = ${outcome.httpStatus}, lease_until = NULL,
+               finished_at = ${NOW}, updated_at = ${NOW}
+         WHERE public_id = ${publicId} AND lease_until = ${lease}`;
+      return updated === 1;
+    });
+  }
+  async release({ publicId, lease }, wait) {
+    return this.run(async (db) => {
+      const released = await db.$queryRaw`
+        UPDATE marketing_consents
+           SET status = 'PENDING', lease_until = NULL, attempts = attempts - ${wait.countsAsTry ? 0 : 1},
+               next_attempt_at = ${NOW} + ${milliseconds(wait.delayMs)},
+               last_reason = ${wait.reason}, last_http_status = ${wait.httpStatus}, updated_at = ${NOW}
+         WHERE public_id = ${publicId} AND lease_until = ${lease}
+        RETURNING ${DUE_COLUMNS}`;
+      return released.at(0) ?? null;
+    });
+  }
+  async findDue(limit) {
+    return this.run(
+      (db) => db.$queryRaw`
+        SELECT ${DUE_COLUMNS} FROM marketing_consents WHERE ${IS_DUE} ORDER BY next_attempt_at LIMIT ${limit}`
+    );
+  }
+  async oldestDueMs() {
+    return this.run(async (db) => {
+      const [row] = await db.$queryRaw`
+        SELECT COALESCE(EXTRACT(EPOCH FROM ${NOW} - MIN(next_attempt_at)) * 1000, 0)::float8 AS waited
+          FROM marketing_consents WHERE ${IS_DUE}`;
+      return row.waited;
+    });
+  }
+  async list(filter) {
+    return this.run(async (db) => {
+      const rows = await db.marketingConsent.findMany({
+        where: { status: filter.status },
+        orderBy: { id: "asc" },
+        take: filter.limit,
+        select: {
+          publicId: true,
+          status: true,
+          attempts: true,
+          consentedAt: true,
+          nextAttemptAt: true,
+          lastReason: true,
+          lastHttpStatus: true
+        }
+      });
+      return rows.map(({ attempts, ...row }) => ({ ...row, tries: attempts }));
+    });
+  }
+  async revive(target, limit) {
+    const which = target === "all_dead" ? import_client6.Prisma.empty : import_client6.Prisma.sql`AND public_id = ${target.publicId}`;
+    return this.run(
+      (db) => db.$queryRaw`
+        UPDATE marketing_consents
+           SET status = 'PENDING', attempts = 0, next_attempt_at = ${NOW}, finished_at = NULL,
+               last_reason = 'manual_retry', updated_at = ${NOW}
+         WHERE id IN (SELECT id FROM marketing_consents WHERE status = 'DEAD' ${which} ORDER BY id LIMIT ${limit})
+        RETURNING ${DUE_COLUMNS}`
+    );
+  }
+  async eraseFinished(keepMs, limit) {
+    const expired = Object.entries(keepMs).map(
+      ([status, ms3]) => import_client6.Prisma.sql`(status = ${status}::"MarketingConsentStatus" AND finished_at < ${NOW} - ${milliseconds(ms3)})`
+    );
+    return this.run(
+      (db) => db.$executeRaw`
+        DELETE FROM marketing_consents
+         WHERE id IN (SELECT id FROM marketing_consents WHERE ${import_client6.Prisma.join(expired, " OR ")} ORDER BY id LIMIT ${limit})`
+    );
+  }
+  async run(operation) {
+    try {
+      return ok(await operation(this.dbContext.client));
+    } catch (error) {
+      return err(this.errorMapper.map(error));
+    }
+  }
+};
+
+// src/modules/marketing/domain/marketing-signup-eligibility.ts
+var MARKETING_EMAIL_MAX = 50;
+var MARKETING_NAME_MAX = 50;
+function evaluateMarketingSignup(input) {
+  if (input.marketingOptIn !== true) {
+    return { eligible: false, reason: "no_opt_in" };
+  }
+  const email = normalizeEmail(input.email);
+  if (typeof email !== "string") {
+    return { eligible: false, reason: email.reason };
+  }
+  const firstName = optionalName(input.name);
+  const lastName = optionalName(input.lastName);
+  return {
+    eligible: true,
+    candidate: { email, ...firstName && { firstName }, ...lastName && { lastName } }
+  };
+}
+function normalizeEmail(value) {
+  if (typeof value !== "string") {
+    return { reason: "invalid_email" };
+  }
+  const trimmed2 = value.trim().toLowerCase();
+  const parsed = emailSchema.safeParse(trimmed2);
+  if (!parsed.success) {
+    return { reason: "invalid_email" };
+  }
+  return parsed.data.length > MARKETING_EMAIL_MAX ? { reason: "email_too_long" } : parsed.data;
+}
+function optionalName(value) {
+  if (typeof value !== "string") {
+    return void 0;
+  }
+  const trimmed2 = value.trim();
+  return trimmed2.length > 0 && trimmed2.length <= MARKETING_NAME_MAX ? trimmed2 : void 0;
+}
+
+// src/modules/marketing/constants/consent.ts
+var MARKETING_CONSENT_TEXT_VERSION = "2026-12-v1";
+var MARKETING_CONSENT_SOURCE_FORMS = "forms.submit-form";
+
+// src/modules/marketing/services/marketing-consent-recorder.service.ts
+var MarketingConsentRecorder = class {
+  constructor(consents, listId) {
+    this.consents = consents;
+    this.listId = listId;
+  }
+  consents;
+  listId;
+  async record(formSubmissionId, input) {
+    const decision = evaluateMarketingSignup(input);
+    if (!decision.eligible) {
+      logger.debug({ reason: decision.reason }, "Opt-in de marketing n\xE3o registrado");
+      return ok(null);
+    }
+    if (!this.listId) {
+      logger.debug({ reason: "list_not_configured" }, "Opt-in de marketing n\xE3o registrado");
+      return ok(null);
+    }
+    return this.consents.create({
+      formSubmissionId,
+      ...decision.candidate,
+      listId: this.listId,
+      source: MARKETING_CONSENT_SOURCE_FORMS,
+      consentTextVersion: MARKETING_CONSENT_TEXT_VERSION
+    });
+  }
+};
+
+// src/infra/providers/constant-contact/constant-contact-config.ts
+var import_zod15 = require("zod");
+var ENCRYPTION_KEY_BYTES = 32;
+var uuid = import_zod15.z.uuid();
+function resolveConstantContactConfig(raw) {
+  if (raw.CTCT_ENABLED?.trim() !== "1") {
+    return { state: "disabled" };
+  }
+  const problems = [];
+  const required = {
+    clientId: requiredValue(raw.CTCT_CLIENT_ID, "CTCT_CLIENT_ID", problems),
+    clientSecret: requiredValue(raw.CTCT_CLIENT_SECRET, "CTCT_CLIENT_SECRET", problems),
+    listId: requiredListId(raw.CTCT_LIST_ID, problems),
+    encryptionKey: decodeKey(raw.CTCT_TOKEN_ENCRYPTION_KEY, problems)
+  };
+  if (!isComplete(required)) {
+    return { state: "misconfigured", problems };
+  }
+  return { state: "enabled", config: { ...required, refreshTokenSeed: trimmed(raw.CTCT_REFRESH_TOKEN) } };
+}
+function isComplete(values) {
+  return Object.values(values).every((value) => value !== void 0);
+}
+function resolveMarketingListId(raw) {
+  const value = trimmed(raw.CTCT_LIST_ID)?.toLowerCase();
+  return value && uuid.safeParse(value).success ? value : null;
+}
+function trimmed(value) {
+  return value?.trim() || void 0;
+}
+function requiredValue(value, name, problems) {
+  const result = trimmed(value);
+  if (!result) problems.push(`${name} is missing`);
+  return result;
+}
+function requiredListId(value, problems) {
+  const listId = resolveMarketingListId({ CTCT_LIST_ID: value });
+  if (!listId) problems.push(trimmed(value) ? "CTCT_LIST_ID is not a UUID" : "CTCT_LIST_ID is missing");
+  return listId ?? void 0;
+}
+function decodeKey(value, problems) {
+  const encoded = trimmed(value);
+  if (!encoded) {
+    problems.push("CTCT_TOKEN_ENCRYPTION_KEY is missing");
+    return void 0;
+  }
+  const key = Buffer.from(encoded, "base64");
+  if (key.length !== ENCRYPTION_KEY_BYTES) {
+    problems.push("CTCT_TOKEN_ENCRYPTION_KEY must be 32 bytes, base64-encoded");
+    return void 0;
+  }
+  return key;
+}
+function reportConstantContactConfig(resolution, log) {
+  if (resolution.state === "misconfigured") {
+    log.warn(
+      { problems: resolution.problems },
+      "Constant Contact desativada: corrija as vari\xE1veis listadas e reinicie. O formul\xE1rio continua funcionando e os opt-ins seguem gravados."
+    );
+    return;
+  }
+  if (resolution.state === "enabled") {
+    log.info({ listId: resolution.config.listId }, "Constant Contact ativa: sincroniza\xE7\xE3o de opt-ins pelo worker");
+    return;
+  }
+  log.info({}, "Constant Contact desligada (CTCT_ENABLED\u22601): nenhuma chamada ao provedor");
+}
+
 // src/modules/forms/factories/make-form-submission.service.ts
 function makeFormSubmissionUseCase() {
   const dbContext = new DatabaseContext();
@@ -3028,8 +3712,99 @@ function makeFormSubmissionUseCase() {
   const formsRepository = new PrismaFormsRepository(dbContext, formsErrorMapper);
   const outboxRepository = new PrismaOutboxRepository(dbContext, outboxDomainErrorMapper, outboxInfraErrorMapper);
   const notificationPublisher = new OutboxEventUseCase(outboxRepository);
-  const useCase = new FormsSubmissionUseCase(formsRepository, notificationPublisher);
+  const consentRepository = new PrismaMarketingConsentRepository(dbContext);
+  const consentRecorder = new MarketingConsentRecorder(consentRepository, resolveMarketingListId(env));
+  const useCase = new FormsSubmissionUseCase(formsRepository, notificationPublisher, {
+    notificationEmailsEnabled: env.FORMS_NOTIFICATION_EMAILS_ENABLED,
+    consentRecorder
+  });
   return new TransactionalUseCaseDecorator(useCase, dbContext);
+}
+
+// src/modules/marketing/jobs/marketing-signup-queue.ts
+var import_bullmq2 = require("bullmq");
+
+// src/infra/metrics/marketing-metrics.ts
+var import_prom_client3 = require("prom-client");
+var registry3 = getRegistry();
+var collectMetricsMarketingSignupOutcome = registry3 ? new import_prom_client3.Counter({
+  name: "marketing_signup_outcomes_total",
+  help: "Marketing signups finished, by outcome and safe reason code",
+  labelNames: ["outcome", "reason"],
+  registers: [registry3]
+}) : null;
+var collectMetricsMarketingSignupRetry = registry3 ? new import_prom_client3.Counter({
+  name: "marketing_signup_retries_total",
+  help: "Marketing signup tries put back to wait, by safe reason code",
+  labelNames: ["reason"],
+  registers: [registry3]
+}) : null;
+var collectMetricsMarketingSignupEnqueue = registry3 ? new import_prom_client3.Counter({
+  name: "marketing_signup_enqueue_total",
+  help: "Rings to the marketing-signup queue, by result",
+  labelNames: ["result"],
+  registers: [registry3]
+}) : null;
+var collectMetricsMarketingQueuePause = registry3 ? new import_prom_client3.Counter({
+  name: "marketing_queue_pauses_total",
+  help: "Automatic pauses of the marketing signup queue, by safe reason code",
+  labelNames: ["reason"],
+  registers: [registry3]
+}) : null;
+var STATE_LASTS_MS = 5 * 60 * 1e3;
+
+// src/modules/marketing/jobs/marketing-signup-queue.ts
+var RING_TIMEOUT_MS = 2e3;
+var queueInstance = null;
+function marketingSignupJobId({ publicId, nextAttemptAt }) {
+  return `${publicId}_${nextAttemptAt.getTime()}`;
+}
+function getMarketingSignupQueue() {
+  if (!queueInstance) {
+    const connection = getRedisForQueue();
+    attachRedisLogger(connection, QUEUE.NAMES.MARKETING_SIGNUP);
+    queueInstance = new import_bullmq2.Queue(QUEUE.NAMES.MARKETING_SIGNUP, {
+      connection,
+      // Failed jobs are removed too: BullMQ ignores an add whose id it still holds,
+      // so a kept one would stop the sweep from ever ringing for that signup again.
+      defaultJobOptions: { attempts: 1, removeOnComplete: true, removeOnFail: true }
+    });
+    queueInstance.on("error", (err2) => {
+      logger.error({ err: err2 }, "Erro na fila marketing-signup");
+    });
+  }
+  return queueInstance;
+}
+async function ringMarketingWorker(signup) {
+  const delay = Math.max(0, signup.nextAttemptAt.getTime() - Date.now());
+  try {
+    await withTimeout(
+      getMarketingSignupQueue().add(
+        QUEUE.JOBS.MARKETING_SIGNUP,
+        { publicId: signup.publicId },
+        { jobId: marketingSignupJobId(signup), delay }
+      )
+    );
+    collectMetricsMarketingSignupEnqueue?.inc({ result: "enqueued" });
+    return true;
+  } catch (err2) {
+    collectMetricsMarketingSignupEnqueue?.inc({ result: "failed" });
+    logger.warn({ err: err2, signupId: signup.publicId }, "Falha ao avisar o worker de marketing; a varredura recupera");
+    return false;
+  }
+}
+async function withTimeout(operation) {
+  let timer;
+  const timeout = new Promise((_resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error("marketing-signup ring timed out"));
+    }, RING_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([operation, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // src/modules/forms/controllers/form.controller.ts
@@ -3043,8 +3818,16 @@ async function formSubmission(request, reply) {
   if (isErr(result)) {
     return HttpErrorMapper.map(result.error, reply);
   }
+  if (result.value.marketingSignup) {
+    void ringMarketingWorker(result.value.marketingSignup);
+  }
+  if (result.value.kind === "already_submitted") {
+    return HttpErrorMapper.map(new FormAlreadyExistsError(), reply);
+  }
   const { sanitizedFormSubmission, outboxEvent } = result.value;
-  void enqueueOutboxDispatch(outboxEvent);
+  if (outboxEvent) {
+    void enqueueOutboxDispatch(outboxEvent);
+  }
   logger.info({ sanitizedFormSubmission }, "Formul\xE1rio recebido com sucesso");
   return reply.code(HTTP_STATUS.CREATED).send({
     sanitizedFormSubmission
@@ -3052,10 +3835,10 @@ async function formSubmission(request, reply) {
 }
 
 // src/modules/forms/dto/forms.dto.ts
-var import_zod16 = require("zod");
+var import_zod17 = require("zod");
 
 // src/common/utils/phone.ts
-var import_zod15 = __toESM(require("zod"));
+var import_zod16 = __toESM(require("zod"));
 var BRAZIL_AREA_CODES = new Set(
   [
     "11 12 13 14 15 16 17 18 19",
@@ -3078,16 +3861,24 @@ function normalizePhone(phone) {
 function isValidBrazilPhone(digits) {
   return BRAZIL_AREA_CODES.has(digits.slice(0, 2)) && (MOBILE.test(digits) || LANDLINE.test(digits));
 }
-var optionalPhoneSchema = import_zod15.default.string().transform(normalizePhone).refine((digits) => digits === "" || isValidBrazilPhone(digits), { message: INVALID_PHONE_MESSAGE }).transform((digits) => digits || void 0).optional();
+var optionalPhoneSchema = import_zod16.default.string().transform(normalizePhone).refine((digits) => digits === "" || isValidBrazilPhone(digits), { message: INVALID_PHONE_MESSAGE }).transform((digits) => digits || void 0).optional();
 
 // src/modules/forms/dto/forms.dto.ts
-var formsSchema = import_zod16.z.object({
-  name: import_zod16.z.string().trim().min(VALIDATION_LIMITS.NAME_MIN).max(VALIDATION_LIMITS.NAME_MAX),
-  lastName: import_zod16.z.string().trim().min(VALIDATION_LIMITS.NAME_MIN).max(VALIDATION_LIMITS.NAME_MAX),
+var formsSchema = import_zod17.z.object({
+  name: import_zod17.z.string().trim().min(VALIDATION_LIMITS.FORM_NAME_MIN).max(VALIDATION_LIMITS.NAME_MAX),
+  lastName: import_zod17.z.string().trim().min(VALIDATION_LIMITS.FORM_NAME_MIN).max(VALIDATION_LIMITS.NAME_MAX),
   email: emailSchema,
   phone: optionalPhoneSchema,
-  decisaoPorCristo: import_zod16.z.boolean(),
-  location: import_zod16.z.string().optional()
+  decisaoPorCristo: import_zod17.z.boolean(),
+  // Same leniency as the opt-in below: anything but `true` drops the decision, never the contact.
+  religiousDataConsent: import_zod17.z.unknown().optional().meta({
+    description: "Maior de 18 anos e autoriza o uso da informa\xE7\xE3o religiosa (LGPD, art. 11). Sem `true`, `decisaoPorCristo` \xE9 descartado."
+  }),
+  location: import_zod17.z.string().optional(),
+  // Explicit marketing e-mail opt-in. Deliberately lenient: any value is accepted
+  // here so a malformed opt-in can never fail the form; the server then treats
+  // ONLY the JSON boolean `true` as consent (evaluateMarketingSignup).
+  marketingOptIn: import_zod17.z.unknown().optional().meta({ description: "Opt-in expl\xEDcito para e-mails de marketing do ApologetIA. S\xF3 `true` inscreve." })
 });
 
 // src/modules/forms/forms.module.ts
@@ -3442,9 +4233,10 @@ var CACHE_CONFIG = {
      * otherwise be served for up to DEFAULT_TTL_SECONDS. v2: `totalFound` counts
      * the churches returned, walking routes avoid ferries, and the church
      * addresses were normalised (2026-10-25). v3: the response carries `origin`,
-     * the point the routes start from (2026-10-25). Old keys simply expire.
+     * the point the routes start from (2026-10-25). v4: nearby churches expose
+     * `denomination`, `phone`, `email`, and `website` (2026-12-29). Old keys simply expire.
      */
-    PREFIX: "cache:nearest-churches:v3:",
+    PREFIX: "cache:nearest-churches:v4:",
     DEFAULT_TTL_SECONDS: SECONDS_PER_DAY * DAYS_PER_WEEK,
     /**
      * The CEP could not be resolved to coordinates (NOT_FOUND). This is the
@@ -3682,44 +4474,44 @@ var CircuitOpenError = class extends InfrastructureError {
 var import_cockatiel = require("cockatiel");
 
 // src/infra/metrics/cache-metrics.ts
-var import_prom_client3 = require("prom-client");
-var registry3 = getRegistry();
-var collectMetricsCacheHits = registry3 ? new import_prom_client3.Counter({
+var import_prom_client4 = require("prom-client");
+var registry4 = getRegistry();
+var collectMetricsCacheHits = registry4 ? new import_prom_client4.Counter({
   name: "cache_hits_total",
   help: "Cache envelope found in Redis (hit)",
   labelNames: ["prefix"],
-  registers: [registry3]
+  registers: [registry4]
 }) : null;
-var collectMetricsCacheMisses = registry3 ? new import_prom_client3.Counter({
+var collectMetricsCacheMisses = registry4 ? new import_prom_client4.Counter({
   name: "cache_misses_total",
   help: "Cache miss, fetcher invoked",
   labelNames: ["prefix"],
-  registers: [registry3]
+  registers: [registry4]
 }) : null;
-var collectMetricsCacheErrors = registry3 ? new import_prom_client3.Counter({
+var collectMetricsCacheErrors = registry4 ? new import_prom_client4.Counter({
   name: "cache_errors_total",
   help: "Redis read/write errors, corrupted envelopes",
   labelNames: ["prefix", "error_type"],
-  registers: [registry3]
+  registers: [registry4]
 }) : null;
-var collectMetricsCachePendingFetches = registry3 ? new import_prom_client3.Gauge({
+var collectMetricsCachePendingFetches = registry4 ? new import_prom_client4.Gauge({
   name: "cache_pending_fetches",
   help: "Current pendingFetches.size (circuit-breaker gauge)",
   labelNames: ["prefix"],
-  registers: [registry3]
+  registers: [registry4]
 }) : null;
-var collectMetricsCacheFetchDuration = registry3 ? new import_prom_client3.Histogram({
+var collectMetricsCacheFetchDuration = registry4 ? new import_prom_client4.Histogram({
   name: "cache_fetch_duration_seconds",
   help: "Duration of the fetcher call",
   labelNames: ["prefix"],
   buckets: [0.01, 0.05, 0.1, 0.5, 1, 2, 5],
-  registers: [registry3]
+  registers: [registry4]
 }) : null;
-var collectMetricsCacheCircuitBreakerTrips = registry3 ? new import_prom_client3.Counter({
+var collectMetricsCacheCircuitBreakerTrips = registry4 ? new import_prom_client4.Counter({
   name: "cache_circuit_breaker_trips_total",
   help: "Times pendingFetches >= MAX_PENDING",
   labelNames: ["prefix"],
-  registers: [registry3]
+  registers: [registry4]
 }) : null;
 
 // src/common/utils/stable-order.ts
@@ -4080,7 +4872,11 @@ function toPublicNearbyChurch(church) {
   return {
     publicId: church.publicId,
     name: church.name,
+    denomination: church.denomination,
     address: church.address,
+    phone: church.phone,
+    email: church.email,
+    website: church.website,
     lat: church.lat,
     lon: church.lon,
     distanceKm: church.distanceKm,
@@ -4241,6 +5037,7 @@ var CreateChurchError = class extends SystemError {
 // src/modules/churches/repositories/prisma-churches.repository.ts
 var KNN_MIN_CANDIDATES = 100;
 var KNN_CANDIDATE_MULTIPLIER = 5;
+var DEFAULT_DENOMINATION = "OTHER";
 var KNN_SQL = `
         WITH knn_candidates AS (
           -- Phase 1: Fast KNN pre-filtering using bounding box approximations
@@ -4255,7 +5052,11 @@ var KNN_SQL = `
           c.id,
           c.public_id as "publicId",
           c.name,
+          c.denomination,
           c.address,
+          c.phone,
+          c.email,
+          c.website,
           c.lat,
           c.lon,
           ST_Distance(
@@ -4273,29 +5074,33 @@ var KNN_SQL = `
 function toStatementTimeout(timeoutMs) {
   return Math.max(1, Math.floor(timeoutMs));
 }
+function normalizeOptionalFields(data) {
+  return {
+    denomination: data.denomination ?? DEFAULT_DENOMINATION,
+    phone: data.phone ?? null,
+    email: data.email ?? null,
+    website: data.website ?? null
+  };
+}
 function insertChurch(data) {
+  const { denomination, phone, email, website } = normalizeOptionalFields(data);
+  const sourceUrl = data.sourceUrl ?? null;
+  const sourceId = data.sourceId ?? null;
   return prisma.$queryRaw`
-        INSERT INTO churches (public_id, name, address, lat, lon, created_at, updated_at)
-        VALUES (
-          gen_random_uuid()::text,
-          ${data.name},
-          ${data.address},
-          ${data.lat},
-          ${data.lon},
-          NOW(),
-          NOW()
-          )
-        RETURNING
-          id,
-          public_id AS "publicId",
-          name,
-          address,
-          lat,
-          lon,
-          geog::text AS geog,
-          created_at AS "createdAt",
-          updated_at AS "updatedAt"
-      `;
+    INSERT INTO churches (
+      public_id, name, denomination, address, phone, email, website,
+      source_url, source_id, lat, lon, created_at, updated_at
+    )
+    VALUES (
+      gen_random_uuid()::text, ${data.name}, ${denomination}, ${data.address},
+      ${phone}, ${email}, ${website}, ${sourceUrl}, ${sourceId},
+      ${data.lat}, ${data.lon}, NOW(), NOW()
+    )
+    RETURNING
+      id, public_id AS "publicId", name, denomination, address,
+      phone, email, website, source_url AS "sourceUrl", source_id AS "sourceId",
+      lat, lon, geog::text AS geog, created_at AS "createdAt", updated_at AS "updatedAt"
+  `;
 }
 function toNearbyChurch(church) {
   return {
@@ -4346,23 +5151,23 @@ var PrismaChurchesRepository = class {
       const results = await prisma.$queryRaw`
         SELECT
           id,
-          public_id as "publicId",
+          public_id AS "publicId",
           name,
+          denomination,
           address,
+          phone,
+          email,
+          website,
+          source_url AS "sourceUrl",
+          source_id AS "sourceId",
           lat,
           lon,
-          geog::text as geog,
-          created_at as "createdAt",
-          updated_at as "updatedAt"
+          geog::text AS geog,
+          created_at AS "createdAt",
+          updated_at AS "updatedAt"
         FROM churches
-        WHERE 
-          lower(trim(name)) = lower(trim(${params.name}))
-          OR
-          (
-            round(lat::numeric, 6) = round(${params.lat}::numeric, 6)
-            AND
-            round(lon::numeric, 6) = round(${params.lon}::numeric, 6)
-          )
+        WHERE lower(trim(name)) = lower(trim(${params.name}))
+          AND lower(trim(address)) = lower(trim(${params.address}))
         LIMIT 1
       `;
       return ok(results[0] ?? null);
@@ -4375,16 +5180,23 @@ var PrismaChurchesRepository = class {
       const results = await prisma.$queryRaw`
         SELECT
           id,
-          public_id as "publicId",
+          public_id AS "publicId",
           name,
+          denomination,
           address,
+          phone,
+          email,
+          website,
+          source_url AS "sourceUrl",
+          source_id AS "sourceId",
           lat,
           lon,
-          geog::text as geog,
-          created_at as "createdAt",
-          updated_at as "updatedAt"
+          geog::text AS geog,
+          created_at AS "createdAt",
+          updated_at AS "updatedAt"
         FROM churches
         WHERE lower(trim(name)) = lower(trim(${name}))
+        ORDER BY id ASC
         LIMIT 1
       `;
       return ok(results[0] ?? null);
@@ -4407,18 +5219,12 @@ var PrismaChurchesRepository = class {
   async deleteChurchByPublicId(publicId) {
     try {
       const rows = await prisma.$queryRaw`
-        DELETE FROM churches 
+        DELETE FROM churches
         WHERE public_id = ${publicId}
         RETURNING
-          id,
-          public_id AS "publicId",
-          name,
-          address,
-          lat,
-          lon,
-          geog::text AS geog,
-          created_at AS "createdAt",
-          updated_at AS "updatedAt"
+          id, public_id AS "publicId", name, denomination, address,
+          phone, email, website, source_url AS "sourceUrl", source_id AS "sourceId",
+          lat, lon, geog::text AS geog, created_at AS "createdAt", updated_at AS "updatedAt"
       `;
       const church = rows.at(0);
       if (!church) {
@@ -4478,32 +5284,32 @@ var NoAddressProviderError = class extends InfrastructureError {
 };
 
 // src/infra/metrics/provider-metrics.ts
-var import_prom_client4 = require("prom-client");
-var registry4 = getRegistry();
-var collectMetricsProviderRequest = registry4 ? new import_prom_client4.Counter({
+var import_prom_client5 = require("prom-client");
+var registry5 = getRegistry();
+var collectMetricsProviderRequest = registry5 ? new import_prom_client5.Counter({
   name: "provider_request_total",
   help: "Per-provider request outcomes",
   labelNames: ["provider", "layer", "result"],
-  registers: [registry4]
+  registers: [registry5]
 }) : null;
-var collectMetricsProviderFallback = registry4 ? new import_prom_client4.Counter({
+var collectMetricsProviderFallback = registry5 ? new import_prom_client5.Counter({
   name: "provider_fallback_total",
   help: "Fallback transitions between providers in a chain",
   labelNames: ["layer", "from_provider", "to_provider"],
-  registers: [registry4]
+  registers: [registry5]
 }) : null;
-var collectMetricsProviderChainExhausted = registry4 ? new import_prom_client4.Counter({
+var collectMetricsProviderChainExhausted = registry5 ? new import_prom_client5.Counter({
   name: "provider_chain_exhausted_total",
   help: "All providers in a chain failed with infrastructure errors",
   labelNames: ["layer"],
-  registers: [registry4]
+  registers: [registry5]
 }) : null;
-var collectMetricsProviderLatency = registry4 ? new import_prom_client4.Histogram({
+var collectMetricsProviderLatency = registry5 ? new import_prom_client5.Histogram({
   name: "provider_latency_seconds",
   help: "Individual provider response time",
   labelNames: ["provider", "layer"],
   buckets: [0.1, 0.5, 1, 2, 5, 10],
-  registers: [registry4]
+  registers: [registry5]
 }) : null;
 function recordProviderRequest(layer, provider, outcome) {
   let result;
@@ -4832,49 +5638,49 @@ function asLoggableError(error) {
 }
 
 // src/infra/metrics/rate-limiter-metrics.ts
-var import_prom_client5 = require("prom-client");
-var registry5 = getRegistry();
-var collectMetricsRateLimiterConsumed = registry5 ? new import_prom_client5.Counter({
+var import_prom_client6 = require("prom-client");
+var registry6 = getRegistry();
+var collectMetricsRateLimiterConsumed = registry6 ? new import_prom_client6.Counter({
   name: "rate_limiter_consumed_total",
   help: "Successful consume (point granted)",
   labelNames: ["provider"],
-  registers: [registry5]
+  registers: [registry6]
 }) : null;
-var collectMetricsRateLimiterRejected = registry5 ? new import_prom_client5.Counter({
+var collectMetricsRateLimiterRejected = registry6 ? new import_prom_client6.Counter({
   name: "rate_limiter_rejected_total",
   help: "Rate limit exceeded (no points remaining)",
   labelNames: ["provider"],
-  registers: [registry5]
+  registers: [registry6]
 }) : null;
-var collectMetricsRateLimiterInfraDegraded = registry5 ? new import_prom_client5.Counter({
+var collectMetricsRateLimiterInfraDegraded = registry6 ? new import_prom_client6.Counter({
   name: "rate_limiter_infra_degraded_total",
   help: "Fail-open events (Redis down, traffic allowed)",
   labelNames: ["provider"],
-  registers: [registry5]
+  registers: [registry6]
 }) : null;
-var collectMetricsRateLimiterInfraRecovered = registry5 ? new import_prom_client5.Counter({
+var collectMetricsRateLimiterInfraRecovered = registry6 ? new import_prom_client6.Counter({
   name: "rate_limiter_infra_recovered_total",
   help: "Recovery from degraded state",
   labelNames: ["provider"],
-  registers: [registry5]
+  registers: [registry6]
 }) : null;
-var collectMetricsHttpRateLimitRedisUp = registry5 ? new import_prom_client5.Gauge({
+var collectMetricsHttpRateLimitRedisUp = registry6 ? new import_prom_client6.Gauge({
   name: "http_rate_limit_redis_up",
   help: "1 when Redis can serve ingress rate limiting, 0 while the limit is being skipped",
   labelNames: ["subsystem"],
-  registers: [registry5]
+  registers: [registry6]
 }) : null;
-var collectMetricsHttpRateLimitDegraded = registry5 ? new import_prom_client5.Counter({
+var collectMetricsHttpRateLimitDegraded = registry6 ? new import_prom_client6.Counter({
   name: "http_rate_limit_infra_degraded_total",
   help: "Health-probe observations of a Redis that cannot serve ingress rate limiting",
   labelNames: ["subsystem"],
-  registers: [registry5]
+  registers: [registry6]
 }) : null;
-var collectMetricsHttpRateLimitRecovered = registry5 ? new import_prom_client5.Counter({
+var collectMetricsHttpRateLimitRecovered = registry6 ? new import_prom_client6.Counter({
   name: "http_rate_limit_infra_recovered_total",
   help: "Transitions of ingress rate limiting back to enforced",
   labelNames: ["subsystem"],
-  registers: [registry5]
+  registers: [registry6]
 }) : null;
 
 // src/infra/rate-limiter/redis-rate-limiter.ts
@@ -4939,6 +5745,12 @@ var RedisRateLimiter = class _RedisRateLimiter {
     // mirrored here — Geoapify answers 429 once it is spent, which is RETRYABLE.
     ["geoapifyRoutingProvider" /* GEOAPIFY_ROUTING */]: {
       points: 5,
+      windowSeconds: 1
+    },
+    // Constant Contact's documented default per API key: 4 requests/second, shared
+    // by every worker AND every other consumer of the key — hence global here.
+    ["constantContactApi" /* CONSTANT_CONTACT_API */]: {
+      points: 4,
       windowSeconds: 1
     }
   };
@@ -5444,8 +6256,15 @@ function acceptsMatrixStatus(status) {
 function allUnreachable(destinationCount) {
   return Array.from({ length: destinationCount }, () => ({ distance: null, status: UPSTREAM_STATUS.NOT_FOUND }));
 }
-function readDistanceRow(distances, destinationCount) {
-  return Array.from({ length: destinationCount }, (_, index) => ({ distance: distances?.[index] ?? null, status: 0 }));
+function readMatrixRow(status, row, destinationCount) {
+  if (status === UPSTREAM_STATUS.NOT_FOUND) return allUnreachable(destinationCount);
+  if (!Array.isArray(row)) throw new ProviderFailureError(new Error("Matrix answer without a distance row"));
+  return Array.from({ length: destinationCount }, (_, index) => ({ distance: readDistance(row[index]), status: 0 }));
+}
+function readDistance(value) {
+  if (value === null || value === void 0) return null;
+  if (typeof value !== "number") throw new ProviderFailureError(new Error("Matrix answer with an unreadable distance"));
+  return value;
 }
 
 // src/infra/providers/church-routing-provider/openrouteservice-church-routing-provider.ts
@@ -5503,11 +6322,7 @@ var OpenRouteServiceChurchRoutingProvider = class {
   }
   async fetchRawDistances(origin, destinations, profile, signal) {
     const response = await this.postMatrix(origin, destinations, profile, signal);
-    const row = response.data?.distances?.at(0);
-    if (response.status === UPSTREAM_STATUS.NOT_FOUND || !row) {
-      return allUnreachable(destinations.length);
-    }
-    return readDistanceRow(row, destinations.length);
+    return readMatrixRow(response.status, response.data?.distances?.[0], destinations.length);
   }
 };
 
@@ -5536,7 +6351,7 @@ function toWaypoint(point) {
   return { location: [point.lon, point.lat] };
 }
 function toKm(meters) {
-  return meters == null ? meters : meters / GEOAPIFY_CONFIG.METERS_PER_KM;
+  return meters === null ? null : meters / GEOAPIFY_CONFIG.METERS_PER_KM;
 }
 var GeoapifyChurchRoutingProvider = class {
   constructor(config) {
@@ -5593,14 +6408,12 @@ var GeoapifyChurchRoutingProvider = class {
   }
   async fetchRawDistances(origin, destinations, profile, signal) {
     const response = await this.postMatrix(origin, destinations, profile, signal);
-    const row = response.data?.sources_to_targets?.at(0);
-    if (response.status === UPSTREAM_STATUS.NOT_FOUND || !row) {
-      return allUnreachable(destinations.length);
-    }
-    return readDistanceRow(
-      row.map((entry) => toKm(entry?.distance)),
-      destinations.length
-    );
+    const row = response.data?.sources_to_targets?.[0];
+    const distances = Array.isArray(row) ? row.map((entry) => entry?.distance) : row;
+    return readMatrixRow(response.status, distances, destinations.length).map(({ distance, status }) => ({
+      distance: toKm(distance),
+      status
+    }));
   }
 };
 
@@ -5660,7 +6473,7 @@ var ResilientChurchRoutingProvider = class {
 
 // src/infra/providers/helpers/provider-error-mapper.ts
 var import_axios5 = require("axios");
-var import_client6 = require("@prisma/client");
+var import_client7 = require("@prisma/client");
 
 // src/common/errors/infrastructure/provider-rate-limit-error.ts
 var ProviderRateLimitError = class extends InfrastructureError {
@@ -5714,7 +6527,7 @@ var ProviderErrorMapper = class _ProviderErrorMapper {
     if (_ProviderErrorMapper.isAxiosError(error)) {
       return _ProviderErrorMapper.mapAxiosError(error);
     }
-    if (error instanceof import_client6.Prisma.PrismaClientKnownRequestError || error instanceof import_client6.Prisma.PrismaClientUnknownRequestError) {
+    if (error instanceof import_client7.Prisma.PrismaClientKnownRequestError || error instanceof import_client7.Prisma.PrismaClientUnknownRequestError) {
       return new DatabaseQueryError(error);
     }
     return _ProviderErrorMapper.mapUnrecognized(error);
@@ -6202,7 +7015,11 @@ function toHTTPChurch(input) {
   return {
     publicId: input.publicId,
     name: input.name,
+    denomination: input.denomination,
     address: input.address,
+    phone: input.phone,
+    email: input.email,
+    website: input.website,
     lat: input.lat,
     lon: input.lon,
     geog: input.geog,
@@ -6236,6 +7053,54 @@ async function findNearestChurches(request, reply) {
   });
 }
 
+// src/modules/churches/services/register-church-search-lead.service.ts
+var RegisterChurchSearchLeadUseCase = class {
+  constructor(eventRegistration) {
+    this.eventRegistration = eventRegistration;
+  }
+  eventRegistration;
+  async execute(input) {
+    const result = await this.eventRegistration.register({
+      type: OUTBOX_EVENT_TYPES.CHURCH_SEARCH_LEAD_CREATED,
+      payload: {
+        email: input.email,
+        ...input.phone ? { phone: input.phone } : {},
+        cep: input.cep,
+        mode: input.mode,
+        nearestChurchName: input.nearestChurchName,
+        searchedAt: (/* @__PURE__ */ new Date()).toISOString()
+      }
+    });
+    if (isErr(result)) {
+      return result;
+    }
+    return ok(result.value);
+  }
+};
+
+// src/modules/churches/factories/make-register-church-search-lead.service.ts
+function makeRegisterChurchSearchLeadUseCase() {
+  const dbContext = new DatabaseContext();
+  const outboxRepository = new PrismaOutboxRepository(
+    dbContext,
+    new PrismaErrorMapper(outboxDomainPrismaErrorMapping),
+    new PrismaErrorMapper(outboxInfraPrismaErrorMapping)
+  );
+  const outboxEventUseCase = new OutboxEventUseCase(outboxRepository);
+  return new RegisterChurchSearchLeadUseCase(outboxEventUseCase);
+}
+
+// src/modules/churches/controllers/register-church-search-lead.controller.ts
+async function registerChurchSearchLead(request, reply) {
+  const useCase = makeRegisterChurchSearchLeadUseCase();
+  const result = await useCase.execute(request.body);
+  if (isErr(result)) {
+    return HttpErrorMapper.map(result.error, reply);
+  }
+  void enqueueOutboxDispatch(result.value);
+  return reply.code(HTTP_STATUS.ACCEPTED).send({ ok: true });
+}
+
 // src/modules/churches/errors/no-address-error.ts
 var NoAddressError = class extends DomainError {
   constructor() {
@@ -6249,43 +7114,26 @@ var CreateChurchUseCase = class {
     this.churchesRepository = churchesRepository;
   }
   churchesRepository;
-  async execute({
-    name,
-    address,
-    lat,
-    lon
-  }) {
-    if (!address || address.trim() === "") {
+  async execute(input) {
+    if (!input.address || input.address.trim() === "") {
       return err(new NoAddressError());
     }
-    const duplicate = await this.findDuplicate({ name, lat, lon });
+    const duplicate = await this.findDuplicate({ name: input.name, address: input.address });
     if (duplicate) {
       return duplicate;
     }
-    const createResult = await this.churchesRepository.createChurch({
-      name,
-      address,
-      lat,
-      lon
-    });
+    const createResult = await this.churchesRepository.createChurch(input);
     if (isErr(createResult)) {
       return createResult;
     }
     return ok(createResult.value);
   }
   /**
-   * A church is a duplicate if the name is taken, or if the name-and-coordinates
-   * pair already exists. Both checks answer with the same error, so they are
-   * asked in one place.
+   * A church is a duplicate when both its name and address already exist.
+   * Identically named churches in different cities (or distinct congregations
+   * sharing a building) are allowed.
    */
   async findDuplicate(params) {
-    const nameResult = await this.churchesRepository.findByName(params.name);
-    if (isErr(nameResult)) {
-      return nameResult;
-    }
-    if (nameResult.value !== null) {
-      return err(new ChurchAlreadyExistsError());
-    }
     const paramsResult = await this.churchesRepository.findByParams(params);
     if (isErr(paramsResult)) {
       return paramsResult;
@@ -6303,14 +7151,18 @@ function makeCreateChurchUseCase() {
 
 // src/modules/churches/controllers/create-church.controller.ts
 async function createChurch(request, reply) {
-  const { name, address, lat, lon } = request.body;
+  const { name, denomination, address, phone, email, website, lat, lon } = request.body;
   logger.info({
     msg: "Criando uma nova igreja"
   });
   const createChurchUseCase = makeCreateChurchUseCase();
   const result = await createChurchUseCase.execute({
     name,
+    denomination,
     address,
+    phone,
+    email,
+    website,
     lat,
     lon
   });
@@ -6326,7 +7178,7 @@ async function createChurch(request, reply) {
 }
 
 // src/modules/churches/churches.module.ts
-var import_client7 = require("@prisma/client");
+var import_client8 = require("@prisma/client");
 
 // src/modules/churches/services/delete-church.service.ts
 var DeleteChurchUseCase = class {
@@ -6429,55 +7281,91 @@ var HTTP_DEADLINE_POLICIES = {
 };
 
 // src/modules/churches/dto/create-church.dto.ts
-var import_zod17 = __toESM(require("zod"));
-var coordinate = import_zod17.default.union([
-  import_zod17.default.number(),
-  import_zod17.default.string().trim().min(1).refine((text) => Number.isFinite(Number(text)))
-]).pipe(import_zod17.default.coerce.number());
-var createChurchBodySchema = import_zod17.default.object({
-  name: import_zod17.default.string().min(VALIDATION_LIMITS.CHURCH_NAME_MIN, `O nome deve ter no m\xEDnimo ${VALIDATION_LIMITS.CHURCH_NAME_MIN} caracteres`).transform((val) => val.toLowerCase()),
-  address: import_zod17.default.string().min(
+var import_zod18 = __toESM(require("zod"));
+var DEFAULT_DENOMINATION2 = "OTHER";
+var DENOMINATION_MAX_LENGTH = 32;
+var PHONE_MIN_DIGITS = 10;
+var PHONE_MAX_DIGITS = 11;
+function isHttpUrl(value) {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+var coordinate = import_zod18.default.union([
+  import_zod18.default.number(),
+  import_zod18.default.string().trim().min(1).refine((text) => Number.isFinite(Number(text)))
+]).pipe(import_zod18.default.coerce.number());
+var optionalPhone = import_zod18.default.string().trim().transform((val) => val.replaceAll(/\D/g, "")).refine(
+  (digits) => digits.length >= PHONE_MIN_DIGITS && digits.length <= PHONE_MAX_DIGITS,
+  `O telefone deve conter entre ${PHONE_MIN_DIGITS} e ${PHONE_MAX_DIGITS} d\xEDgitos`
+).nullable().optional();
+var optionalEmail = import_zod18.default.email("E-mail inv\xE1lido").transform((val) => val.trim().toLowerCase()).nullable().optional();
+var optionalWebsite = import_zod18.default.string().trim().refine(isHttpUrl, "O website deve ser uma URL http(s) v\xE1lida").nullable().optional();
+var createChurchBodySchema = import_zod18.default.object({
+  name: import_zod18.default.string().trim().min(
+    VALIDATION_LIMITS.CHURCH_NAME_MIN,
+    `O nome deve ter no m\xEDnimo ${VALIDATION_LIMITS.CHURCH_NAME_MIN} caracteres`
+  ),
+  denomination: import_zod18.default.string().trim().min(1).max(DENOMINATION_MAX_LENGTH).transform((val) => val.toUpperCase()).optional().default(DEFAULT_DENOMINATION2),
+  address: import_zod18.default.string().trim().min(
     VALIDATION_LIMITS.CHURCH_ADDRESS_MIN,
     `O endere\xE7o deve ter no m\xEDnimo ${VALIDATION_LIMITS.CHURCH_ADDRESS_MIN} caracteres`
-  ).transform((val) => val.toLowerCase()),
+  ),
+  phone: optionalPhone,
+  email: optionalEmail,
+  website: optionalWebsite,
   lat: coordinate.pipe(
-    import_zod17.default.number().min(MIN_LATITUDE, `Latitude deve ser >= ${MIN_LATITUDE}`).max(MAX_LATITUDE, `Latitude deve ser <= ${MAX_LATITUDE}`)
+    import_zod18.default.number().min(MIN_LATITUDE, `Latitude deve ser >= ${MIN_LATITUDE}`).max(MAX_LATITUDE, `Latitude deve ser <= ${MAX_LATITUDE}`)
   ),
   lon: coordinate.pipe(
-    import_zod17.default.number().min(MIN_LONGITUDE, `Longitude deve ser >= ${MIN_LONGITUDE}`).max(MAX_LONGITUDE, `Longitude deve ser <= ${MAX_LONGITUDE}`)
+    import_zod18.default.number().min(MIN_LONGITUDE, `Longitude deve ser >= ${MIN_LONGITUDE}`).max(MAX_LONGITUDE, `Longitude deve ser <= ${MAX_LONGITUDE}`)
   )
 });
 
 // src/modules/churches/dto/delete-church.dto.ts
-var import_zod18 = __toESM(require("zod"));
-var publicIdDeleteChurchSchema = import_zod18.default.uuid();
-var deleteChurchBodySchema = import_zod18.default.object({
+var import_zod19 = __toESM(require("zod"));
+var publicIdDeleteChurchSchema = import_zod19.default.uuid();
+var deleteChurchBodySchema = import_zod19.default.object({
   publicId: publicIdDeleteChurchSchema
 });
 
 // src/modules/churches/dto/find-church-by-name.dto.ts
-var import_zod19 = __toESM(require("zod"));
-var findChurchByNameSchema = import_zod19.default.object({
-  name: import_zod19.default.string().min(
+var import_zod20 = __toESM(require("zod"));
+var findChurchByNameSchema = import_zod20.default.object({
+  name: import_zod20.default.string().min(
     VALIDATION_LIMITS.CHURCH_NAME_MIN,
     `O nome deve ter no m\xEDnimo ${VALIDATION_LIMITS.CHURCH_NAME_MIN} caracteres`
   )
 });
 
 // src/modules/churches/dto/find-nearest-churches.dto.ts
-var import_zod21 = __toESM(require("zod"));
+var import_zod22 = __toESM(require("zod"));
 
 // src/common/dto/utils/cep.dto.ts
-var import_zod20 = require("zod");
-var cepSchema = import_zod20.z.string().regex(/^\d{5}-?\d{3}$/, {
+var import_zod21 = require("zod");
+var cepSchema = import_zod21.z.string().regex(/^\d{5}-?\d{3}$/, {
   message: VALIDATION_CONSTANTS.CEP.INVALID_FORMAT
 });
 
 // src/modules/churches/dto/find-nearest-churches.dto.ts
-var routingModeSchema = import_zod21.default.enum(RoutingProfile).default("pedestrian" /* PEDESTRIAN */);
-var findNearestChurchesQuerySchema = import_zod21.default.object({
+var routingModeSchema = import_zod22.default.enum(RoutingProfile).default("pedestrian" /* PEDESTRIAN */);
+var findNearestChurchesQuerySchema = import_zod22.default.object({
   cep: cepSchema,
   mode: routingModeSchema
+});
+
+// src/modules/churches/dto/church-search-lead.dto.ts
+var import_zod23 = require("zod");
+var CEP_DIGITS_RE = /^\d{8}$/;
+var churchSearchLeadBodySchema = import_zod23.z.object({
+  email: import_zod23.z.string().trim().pipe(emailSchema),
+  phone: optionalPhoneSchema,
+  cep: import_zod23.z.string().transform((v) => v.replaceAll(/\D/g, "")).refine((v) => CEP_DIGITS_RE.test(v), "CEP deve conter 8 d\xEDgitos"),
+  mode: import_zod23.z.enum(["pedestrian", "transport"]),
+  nearestChurchName: import_zod23.z.string().trim().max(200).nullable().optional().transform((v) => v && v.length > 0 ? v : null)
 });
 
 // src/modules/churches/churches.module.ts
@@ -6499,6 +7387,20 @@ async function churchesRoutes(appInst) {
     findNearestChurches
   );
   app2.post(
+    "/search-leads",
+    {
+      config: {
+        rateLimit: HTTP_RATE_LIMIT_POLICIES.churches.searchLeads
+      },
+      schema: {
+        tags: ["Churches"],
+        summary: "Registra lead de busca de igreja para notifica\xE7\xE3o ass\xEDncrona \xE0 equipe",
+        body: churchSearchLeadBodySchema
+      }
+    },
+    registerChurchSearchLead
+  );
+  app2.post(
     "/find-church-publicId-by-name",
     {
       onRequest: [verifyJwt],
@@ -6514,7 +7416,7 @@ async function churchesRoutes(appInst) {
   app2.post(
     "/create",
     {
-      onRequest: [verifyJwt, verifyUserRole([import_client7.UserRole.ADMIN])],
+      onRequest: [verifyJwt, verifyUserRole([import_client8.UserRole.ADMIN])],
       schema: {
         security: BEARER_AUTH,
         tags: ["Churches"],
@@ -6527,7 +7429,7 @@ async function churchesRoutes(appInst) {
   app2.delete(
     "/delete",
     {
-      onRequest: [verifyJwt, verifyUserRole([import_client7.UserRole.ADMIN])],
+      onRequest: [verifyJwt, verifyUserRole([import_client8.UserRole.ADMIN])],
       schema: {
         security: BEARER_AUTH,
         tags: ["Churches"],
@@ -6540,7 +7442,7 @@ async function churchesRoutes(appInst) {
 }
 
 // src/modules/analytics/analytics.module.ts
-var import_client8 = require("@prisma/client");
+var import_client9 = require("@prisma/client");
 
 // src/modules/analytics/plugins/analytics-identity.plugin.ts
 var import_fastify_plugin = __toESM(require("fastify-plugin"));
@@ -6578,24 +7480,24 @@ var consentCookieOptions = {
 };
 
 // src/infra/metrics/analytics-metrics.ts
-var import_prom_client6 = require("prom-client");
-var registry6 = getRegistry();
-var collectMetricsAnalyticsRetentionDeleted = registry6 ? new import_prom_client6.Counter({
+var import_prom_client7 = require("prom-client");
+var registry7 = getRegistry();
+var collectMetricsAnalyticsRetentionDeleted = registry7 ? new import_prom_client7.Counter({
   name: "analytics_retention_deleted_total",
   help: "Analytics rows deleted by the retention sweep",
   labelNames: ["table"],
-  registers: [registry6]
+  registers: [registry7]
 }) : null;
-var collectMetricsAnalyticsRetentionRuns = registry6 ? new import_prom_client6.Counter({
+var collectMetricsAnalyticsRetentionRuns = registry7 ? new import_prom_client7.Counter({
   name: "analytics_retention_runs_total",
   help: "Analytics retention sweep executions",
-  registers: [registry6]
+  registers: [registry7]
 }) : null;
-var collectMetricsAnalyticsCookieSupersededSecret = registry6 ? new import_prom_client6.Counter({
+var collectMetricsAnalyticsCookieSupersededSecret = registry7 ? new import_prom_client7.Counter({
   name: "analytics_cookie_superseded_secret_total",
   help: "Signed analytics cookies presented that verified against a rotated-out secret",
   labelNames: ["cookie"],
-  registers: [registry6]
+  registers: [registry7]
 }) : null;
 
 // src/modules/analytics/plugins/analytics-identity.plugin.ts
@@ -6929,12 +7831,12 @@ function truncateIp(ip) {
   if (!ip) {
     return null;
   }
-  const trimmed = ip.trim();
-  if (hasNonStandardDottedQuad(trimmed)) {
+  const trimmed2 = ip.trim();
+  if (hasNonStandardDottedQuad(trimmed2)) {
     return null;
   }
   try {
-    const address = import_ipaddr.default.process(trimmed);
+    const address = import_ipaddr.default.process(trimmed2);
     return address.kind() === "ipv4" ? import_ipaddr.default.IPv4.networkAddressFromCIDR(`${address.toString()}/${IPV4_PREFIX_BITS}`).toString() : import_ipaddr.default.IPv6.networkAddressFromCIDR(`${address.toString()}/${IPV6_PREFIX_BITS}`).toString();
   } catch {
     return null;
@@ -7276,7 +8178,7 @@ async function revokeConsent(request, reply) {
 
 // src/modules/analytics/controllers/start-session.controller.ts
 var import_node_crypto5 = require("crypto");
-var import_zod22 = require("zod");
+var import_zod24 = require("zod");
 
 // src/modules/analytics/services/start-analytics-session.service.ts
 function toVisitorInput(request) {
@@ -7337,20 +8239,20 @@ function makeStartAnalyticsSessionUseCase() {
 }
 
 // src/modules/analytics/controllers/start-session.controller.ts
-var startSessionSchema = import_zod22.z.object({
+var startSessionSchema = import_zod24.z.object({
   /**
    * Forces a new session id even when the current one is still valid.
    *
    * The logout hook: without it, the next person to use this browser would keep
    * browsing inside the previous user's session.
    */
-  rotate: import_zod22.z.boolean().default(false),
+  rotate: import_zod24.z.boolean().default(false),
   // `.nullable().default(null)` rather than `.optional()` so the schema, not the
   // controller, is where "absent means null" is decided. The `?? null` chain it
   // replaces put four branches in a function whose only real decisions are
   // "consented?" and "did the write fail?".
-  landingPath: import_zod22.z.string().min(1).max(VALIDATION_LIMITS.ANALYTICS_PATH_MAX).nullable().default(null),
-  referrer: import_zod22.z.string().max(VALIDATION_LIMITS.ANALYTICS_REFERRER_MAX).nullable().default(null)
+  landingPath: import_zod24.z.string().min(1).max(VALIDATION_LIMITS.ANALYTICS_PATH_MAX).nullable().default(null),
+  referrer: import_zod24.z.string().max(VALIDATION_LIMITS.ANALYTICS_REFERRER_MAX).nullable().default(null)
 });
 function resolveIdentity(request, rotate) {
   const reusableSession = rotate ? null : request.sessionId;
@@ -7490,7 +8392,7 @@ async function trackEvent(request, reply) {
 }
 
 // src/modules/analytics/dto/track-event.dto.ts
-var import_zod23 = require("zod");
+var import_zod25 = require("zod");
 var EVENT_TYPES = [
   "page_view",
   "page_exit",
@@ -7501,44 +8403,44 @@ var EVENT_TYPES = [
   "search",
   "outbound_click"
 ];
-var payloadSchema = import_zod23.z.record(
-  import_zod23.z.string().max(VALIDATION_LIMITS.ANALYTICS_PAYLOAD_VALUE_MAX),
-  import_zod23.z.union([import_zod23.z.string().max(VALIDATION_LIMITS.ANALYTICS_PAYLOAD_VALUE_MAX), import_zod23.z.number(), import_zod23.z.boolean(), import_zod23.z.null()])
+var payloadSchema = import_zod25.z.record(
+  import_zod25.z.string().max(VALIDATION_LIMITS.ANALYTICS_PAYLOAD_VALUE_MAX),
+  import_zod25.z.union([import_zod25.z.string().max(VALIDATION_LIMITS.ANALYTICS_PAYLOAD_VALUE_MAX), import_zod25.z.number(), import_zod25.z.boolean(), import_zod25.z.null()])
 ).refine(
   (payload) => Object.keys(payload).length <= VALIDATION_LIMITS.ANALYTICS_PAYLOAD_KEYS_MAX,
   `payload: m\xE1ximo de ${VALIDATION_LIMITS.ANALYTICS_PAYLOAD_KEYS_MAX} chaves`
 );
-var trackEventSchema = import_zod23.z.object({
-  eventType: import_zod23.z.enum(EVENT_TYPES),
-  path: import_zod23.z.string().min(1).max(VALIDATION_LIMITS.ANALYTICS_PATH_MAX),
-  title: import_zod23.z.string().max(VALIDATION_LIMITS.ANALYTICS_TITLE_MAX).optional(),
+var trackEventSchema = import_zod25.z.object({
+  eventType: import_zod25.z.enum(EVENT_TYPES),
+  path: import_zod25.z.string().min(1).max(VALIDATION_LIMITS.ANALYTICS_PATH_MAX),
+  title: import_zod25.z.string().max(VALIDATION_LIMITS.ANALYTICS_TITLE_MAX).optional(),
   /**
    * Any string, not `z.url()`: this carries the INTERNAL referrer — the path of
    * the previous page — as often as an absolute URL, and `z.url()` would reject
    * `/post/anterior` and silently drop the navigation graph.
    */
-  referrer: import_zod23.z.string().max(VALIDATION_LIMITS.ANALYTICS_REFERRER_MAX).optional(),
-  durationMs: import_zod23.z.number().int().min(0).max(VALIDATION_LIMITS.ANALYTICS_DURATION_MS_MAX).optional(),
-  scrollDepth: import_zod23.z.number().int().min(0).max(VALIDATION_LIMITS.ANALYTICS_SCROLL_DEPTH_MAX).optional(),
+  referrer: import_zod25.z.string().max(VALIDATION_LIMITS.ANALYTICS_REFERRER_MAX).optional(),
+  durationMs: import_zod25.z.number().int().min(0).max(VALIDATION_LIMITS.ANALYTICS_DURATION_MS_MAX).optional(),
+  scrollDepth: import_zod25.z.number().int().min(0).max(VALIDATION_LIMITS.ANALYTICS_SCROLL_DEPTH_MAX).optional(),
   payload: payloadSchema.optional()
 });
-var trackEventsBatchSchema = import_zod23.z.object({
-  events: import_zod23.z.array(trackEventSchema).min(1).max(VALIDATION_LIMITS.ANALYTICS_EVENTS_PER_BATCH_MAX)
+var trackEventsBatchSchema = import_zod25.z.object({
+  events: import_zod25.z.array(trackEventSchema).min(1).max(VALIDATION_LIMITS.ANALYTICS_EVENTS_PER_BATCH_MAX)
 });
 
 // src/modules/analytics/dto/visitor-analytics.dto.ts
-var import_zod24 = require("zod");
-var visitorAnalyticsParamsSchema = import_zod24.z.object({
-  visitorId: import_zod24.z.string().min(1).max(VALIDATION_LIMITS.ANALYTICS_VISITOR_ID_MAX)
+var import_zod26 = require("zod");
+var visitorAnalyticsParamsSchema = import_zod26.z.object({
+  visitorId: import_zod26.z.string().min(1).max(VALIDATION_LIMITS.ANALYTICS_VISITOR_ID_MAX)
 });
-var visitorAnalyticsQuerySchema = import_zod24.z.object({
-  limit: import_zod24.z.coerce.number().int().min(1).max(VALIDATION_LIMITS.ANALYTICS_READ_PAGE_MAX).default(VALIDATION_LIMITS.ANALYTICS_READ_PAGE_DEFAULT),
+var visitorAnalyticsQuerySchema = import_zod26.z.object({
+  limit: import_zod26.z.coerce.number().int().min(1).max(VALIDATION_LIMITS.ANALYTICS_READ_PAGE_MAX).default(VALIDATION_LIMITS.ANALYTICS_READ_PAGE_DEFAULT),
   /** `occurredAt` of the previous page's last row. */
-  cursor: import_zod24.z.coerce.date().nullable().default(null)
+  cursor: import_zod26.z.coerce.date().nullable().default(null)
 });
-var visitorsByUserQuerySchema = import_zod24.z.object({
-  userId: import_zod24.z.uuid(),
-  limit: import_zod24.z.coerce.number().int().min(1).max(VALIDATION_LIMITS.ANALYTICS_READ_PAGE_MAX).default(VALIDATION_LIMITS.ANALYTICS_READ_PAGE_DEFAULT)
+var visitorsByUserQuerySchema = import_zod26.z.object({
+  userId: import_zod26.z.uuid(),
+  limit: import_zod26.z.coerce.number().int().min(1).max(VALIDATION_LIMITS.ANALYTICS_READ_PAGE_MAX).default(VALIDATION_LIMITS.ANALYTICS_READ_PAGE_DEFAULT)
 });
 
 // src/modules/analytics/analytics.module.ts
@@ -7606,7 +8508,7 @@ async function ingestionRoutes(appInst) {
 }
 async function adminReadRoutes(appInst) {
   const app2 = appInst.withTypeProvider();
-  const adminOnly = [verifyJwt, verifyUserRole([import_client8.UserRole.ADMIN])];
+  const adminOnly = [verifyJwt, verifyUserRole([import_client9.UserRole.ADMIN])];
   app2.get(
     "/visitors",
     {
@@ -7638,6 +8540,103 @@ async function adminReadRoutes(appInst) {
   );
 }
 
+// src/modules/webhooks/controllers/brevo-webhook.controller.ts
+var import_node_crypto6 = require("crypto");
+var import_zod27 = require("zod");
+
+// src/infra/mail/repositories/prisma-email-suppression.repository.ts
+function normalizeEmail2(email) {
+  return email.trim().toLowerCase();
+}
+var PrismaEmailSuppressionRepository = class {
+  async isSuppressed(email) {
+    try {
+      const found = await prisma.emailSuppression.findUnique({
+        where: { email: normalizeEmail2(email) },
+        select: { id: true }
+      });
+      return ok(found !== null);
+    } catch (error) {
+      return err(new DatabaseQueryError(error));
+    }
+  }
+  async upsertSuppression(email, reason, sourceEventId) {
+    try {
+      const normalized = normalizeEmail2(email);
+      await prisma.emailSuppression.upsert({
+        where: { email: normalized },
+        create: { email: normalized, reason, sourceEventId: sourceEventId ?? null },
+        update: { reason, ...sourceEventId ? { sourceEventId } : {} }
+      });
+      return ok(void 0);
+    } catch (error) {
+      return err(new DatabaseQueryError(error));
+    }
+  }
+};
+
+// src/modules/webhooks/controllers/brevo-webhook.controller.ts
+var brevoWebhookBodySchema = import_zod27.z.object({
+  event: import_zod27.z.string().trim().min(1),
+  email: import_zod27.z.string().trim().pipe(import_zod27.z.email()),
+  "message-id": import_zod27.z.string().optional(),
+  id: import_zod27.z.union([import_zod27.z.string(), import_zod27.z.number()]).optional()
+});
+var EVENT_TO_REASON = /* @__PURE__ */ new Map([
+  ["hard_bounce", "HARD_BOUNCE"],
+  ["spam", "SPAM"],
+  ["blocked", "BLOCKED"],
+  ["invalid_email", "INVALID_EMAIL"]
+]);
+function secretsMatch2(provided, expected) {
+  if (!provided || !expected) return false;
+  const a = Buffer.from(provided, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  return a.length === b.length && (0, import_node_crypto6.timingSafeEqual)(a, b);
+}
+function resolveSourceEventId(body) {
+  if (body["message-id"]) return body["message-id"];
+  return body.id !== void 0 ? String(body.id) : void 0;
+}
+function normalizeWebhookEvent(value) {
+  return typeof value === "string" ? value.toLowerCase() : "";
+}
+async function brevoWebhookController(request, reply) {
+  const headerVal = request.headers["x-brevo-webhook-secret"];
+  const provided = typeof headerVal === "string" ? headerVal : void 0;
+  if (!secretsMatch2(provided, env.BREVO_WEBHOOK_SECRET)) {
+    return reply.status(HTTP_STATUS.UNAUTHORIZED).send({ ok: false, message: "Unauthorized webhook request" });
+  }
+  const reason = EVENT_TO_REASON.get(normalizeWebhookEvent(request.body.event));
+  if (!reason) {
+    return reply.status(HTTP_STATUS.OK).send({ ok: true, suppressed: false });
+  }
+  const sourceEventId = resolveSourceEventId(request.body);
+  const repo = new PrismaEmailSuppressionRepository();
+  const result = await repo.upsertSuppression(request.body.email, reason, sourceEventId);
+  if (isErr(result)) {
+    logger.error({ err: result.error, reason }, "Falha ao persistir supress\xE3o de e-mail recebida via webhook Brevo");
+    return reply.status(HTTP_STATUS.INTERNAL_SERVER_ERROR).send({ ok: false });
+  }
+  logger.warn({ reason, sourceEventId }, "Endere\xE7o adicionado \xE0 lista de supress\xE3o via webhook Brevo");
+  return reply.status(HTTP_STATUS.OK).send({ ok: true, suppressed: true });
+}
+
+// src/modules/webhooks/webhooks.module.ts
+async function webhooksRoutes(app2) {
+  app2.withTypeProvider().post(
+    "/brevo",
+    {
+      schema: {
+        tags: ["Webhooks"],
+        summary: "Recebe eventos de entregabilidade da Brevo (hard_bounce, spam, blocked) para supress\xE3o",
+        body: brevoWebhookBodySchema
+      }
+    },
+    brevoWebhookController
+  );
+}
+
 // src/app.module.ts
 var import_fastify_type_provider_zod = require("fastify-type-provider-zod");
 async function appModule(app2) {
@@ -7648,11 +8647,12 @@ async function appModule(app2) {
   await app2.register(formsRoutes, { prefix: "/forms" });
   await app2.register(churchesRoutes, { prefix: "/churches" });
   await app2.register(analyticsRoutes, { prefix: "/analytics" });
+  await app2.register(webhooksRoutes, { prefix: "/webhooks" });
 }
 
 // src/app.ts
 var import_uuid = require("uuid");
-var import_zod26 = __toESM(require("zod"));
+var import_zod29 = __toESM(require("zod"));
 var import_jwt = __toESM(require("@fastify/jwt"));
 var import_cors = __toESM(require("@fastify/cors"));
 var import_cookie2 = __toESM(require("@fastify/cookie"));
@@ -7786,7 +8786,7 @@ var httpRateLimit = (0, import_fastify_plugin3.default)(httpRateLimitPlugin, {
 
 // src/common/filters/error-handler.filter.ts
 var import_fastify_plugin4 = __toESM(require("fastify-plugin"));
-var import_zod25 = __toESM(require("zod"));
+var import_zod28 = __toESM(require("zod"));
 var import_node3 = require("@sentry/node");
 
 // src/common/messages/errors/http.ts
@@ -7860,8 +8860,8 @@ function captureWithRequestContext(error, request) {
   });
 }
 function respondZodError(error, _request, reply) {
-  const zodValidationError = new ZodValidationError(import_zod25.default.treeifyError(error));
-  logger.debug(import_zod25.default.treeifyError(error), "Ocorreu um erro de valida\xE7\xE3o");
+  const zodValidationError = new ZodValidationError(import_zod28.default.treeifyError(error));
+  logger.debug(import_zod28.default.treeifyError(error), "Ocorreu um erro de valida\xE7\xE3o");
   return reply.code(toHttpStatus(zodValidationError.type)).send({
     message: zodValidationError.body.message,
     code: zodValidationError.body.code,
@@ -7927,7 +8927,7 @@ function respondUnknownError(error, request, reply) {
   });
 }
 var ERROR_RULES = [
-  { matches: (error) => error instanceof import_zod25.ZodError, respond: respondZodError },
+  { matches: (error) => error instanceof import_zod28.ZodError, respond: respondZodError },
   { matches: (error) => error instanceof SyntaxError, respond: respondSyntaxError },
   { matches: (error) => error instanceof DomainError, respond: respondDomainError },
   { matches: (error) => error instanceof AppError, respond: respondAppError },
@@ -8063,7 +9063,7 @@ function cookieSigningSecrets(current, previous) {
 
 // src/app.ts
 var import_fastify_metrics = __toESM(require("fastify-metrics"));
-var import_prom_client7 = __toESM(require("prom-client"));
+var import_prom_client8 = __toESM(require("prom-client"));
 var import_fastify_type_provider_zod2 = require("fastify-type-provider-zod");
 var import_swagger = __toESM(require("@fastify/swagger"));
 var import_fastify_api_reference = __toESM(require("@scalar/fastify-api-reference"));
@@ -8137,7 +9137,7 @@ var healthModule = (0, import_fastify_plugin8.default)(
 );
 
 // src/app.ts
-import_zod26.default.config(import_zod26.default.locales.pt());
+import_zod29.default.config(import_zod29.default.locales.pt());
 var app = (0, import_fastify.default)({
   logger: false,
   trustProxy: parseTrustProxy(env.TRUST_PROXY),
@@ -8173,7 +9173,7 @@ app.register(asyncContext);
 var metricsRegistry = getRegistry();
 if (metricsRegistry) {
   app.register(import_fastify_metrics.default, {
-    promClient: import_prom_client7.default,
+    promClient: import_prom_client8.default,
     endpoint: null,
     defaultMetrics: { enabled: false },
     routeMetrics: {
@@ -8256,16 +9256,16 @@ async function reportToSentry(error) {
 
 // src/metrics-server.ts
 var import_fastify2 = __toESM(require("fastify"));
-var import_prom_client9 = require("prom-client");
+var import_prom_client10 = require("prom-client");
 
 // src/infra/metrics/bullmq-metrics.ts
-var import_prom_client8 = require("prom-client");
-var registry7 = getRegistry();
-var collectMetricsBullmqJobs = registry7 ? new import_prom_client8.Gauge({
+var import_prom_client9 = require("prom-client");
+var registry8 = getRegistry();
+var collectMetricsBullmqJobs = registry8 ? new import_prom_client9.Gauge({
   name: "bullmq_jobs",
   help: "Current job count by state",
   labelNames: ["queue", "state"],
-  registers: [registry7]
+  registers: [registry8]
 }) : null;
 var queues = /* @__PURE__ */ new Map();
 async function collectBullMQMetrics() {
@@ -8281,14 +9281,14 @@ async function collectBullMQMetrics() {
 // src/metrics-server.ts
 var METRICS_COLLECTION_TIMEOUT_MS = 2e3;
 var metricsServer = null;
-var registry8 = getRegistry();
-var metricsCollectionErrors = registry8 ? new import_prom_client9.Counter({
+var registry9 = getRegistry();
+var metricsCollectionErrors = registry9 ? new import_prom_client10.Counter({
   name: "metrics_collection_errors_total",
   help: "Errors during metrics collection",
   labelNames: ["source"],
-  registers: [registry8]
+  registers: [registry9]
 }) : null;
-function withTimeout(promise, ms3, source) {
+function withTimeout2(promise, ms3, source) {
   return abortRace(promise, AbortSignal.timeout(ms3), () => {
     metricsCollectionErrors?.inc({ source });
     throw new Error(`${source} timeout`);
@@ -8306,12 +9306,12 @@ async function startMetricsServer(options) {
       return reply.code(HTTP_STATUS.SERVICE_UNAVAILABLE).send("Metrics disabled");
     }
     try {
-      await withTimeout(collectBullMQMetrics(), METRICS_COLLECTION_TIMEOUT_MS, "bullmq");
+      await withTimeout2(collectBullMQMetrics(), METRICS_COLLECTION_TIMEOUT_MS, "bullmq");
     } catch (err2) {
       logger.warn({ err: err2 }, "Falha na coleta de m\xE9tricas do BullMQ");
     }
     const results = await Promise.allSettled([
-      withTimeout(currentRegistry.metrics(), METRICS_COLLECTION_TIMEOUT_MS, "prom-client")
+      withTimeout2(currentRegistry.metrics(), METRICS_COLLECTION_TIMEOUT_MS, "prom-client")
     ]);
     const output = results.filter((r) => r.status === "fulfilled").map((r) => r.value).join("\n\n");
     reply.header("Content-Type", "text/plain; version=0.0.4; charset=utf-8");
@@ -8362,6 +9362,7 @@ async function start() {
   try {
     await app.listen({ host: "0.0.0.0", port: env.APP_PORT });
     logger.info(`Servidor iniciado com sucesso! Escutando na porta: ${env.APP_PORT}`);
+    reportConstantContactConfig(resolveConstantContactConfig(env), logger);
     try {
       await startMetricsServer({ port: env.METRICS_API_PORT });
     } catch (metricsErr) {

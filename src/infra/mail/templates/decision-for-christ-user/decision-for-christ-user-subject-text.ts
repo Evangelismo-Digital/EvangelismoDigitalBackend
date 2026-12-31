@@ -1,5 +1,3 @@
 export function decisionForChristUserSubjectText() {
-  return `
-        Parabéns pela sua decisão por Cristo!
-    `
+  return 'Boas-vindas ao ApologetIA — Parabéns pela sua decisão por Cristo!'
 }

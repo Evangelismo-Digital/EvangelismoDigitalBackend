@@ -16,19 +16,27 @@ import { NearbyChurch } from '@modules/churches/repositories/churches-repository
 export interface PublicNearbyChurch {
   publicId: string
   name: string
+  denomination: string
   address: string | null
+  phone: string | null
+  email: string | null
+  website: string | null
   lat: number
   lon: number
   distanceKm: number
   distanceMeters: number
 }
 
-/** Drops the internal `id`; every other field is carried through unchanged. */
+/** Drops the internal `id`; every other public field is carried through unchanged. */
 export function toPublicNearbyChurch(church: NearbyChurch | PublicNearbyChurch): PublicNearbyChurch {
   return {
     publicId: church.publicId,
     name: church.name,
+    denomination: church.denomination,
     address: church.address,
+    phone: church.phone,
+    email: church.email,
+    website: church.website,
     lat: church.lat,
     lon: church.lon,
     distanceKm: church.distanceKm,

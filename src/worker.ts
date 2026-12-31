@@ -6,6 +6,9 @@ initSentry()
 import { startMaintenanceScheduler } from '@infra/outbox/jobs/maintenance-scheduler'
 import { startMaintenanceWorker } from '@infra/outbox/jobs/maintenance-worker'
 import { getMaintenanceQueue } from '@infra/outbox/queue/maintenance-queue'
+import { startOutboxRecoveryScheduler } from '@infra/outbox/jobs/outbox-recovery-scheduler'
+import { startOutboxRecoveryWorker } from '@infra/outbox/workers/outbox-recovery-worker'
+import { getOutboxRecoveryQueue, closeOutboxRecoveryQueue } from '@infra/outbox/queue/outbox-recovery-queue'
 import { OutboxProcessor } from '@infra/outbox/jobs/outbox-processor'
 import { makeMaintenanceDeps } from '@infra/outbox/factories/make-maintenance-deps'
 import { makeOutboxDispatchStrategyRegistry } from '@infra/outbox/jobs/make-outbox-dispatch-registry'
@@ -47,6 +50,7 @@ import { reportConstantContactConfig } from '@infra/providers/constant-contact/c
 
 let worker: Worker | null = null
 let outboxDispatchWorker: Worker | null = null
+let outboxRecoveryWorker: Worker | null = null
 let maintenanceWorker: Worker | null = null
 let marketingSignupWorker: Worker | null = null
 let marketing: MarketingSignupRuntime | null = null
@@ -65,13 +69,17 @@ async function startMaintenance(
   runtime: MarketingSignupRuntime,
 ): Promise<void> {
   maintenanceWorker = startMaintenanceWorker(makeMaintenanceDeps(outboxRepository, outboxProcessor, runtime))
+  outboxRecoveryWorker = startOutboxRecoveryWorker(outboxRepository, outboxProcessor)
 
   registerQueue(QUEUE.NAMES.MAINTENANCE, getMaintenanceQueue())
+  registerQueue(QUEUE.NAMES.OUTBOX_RECOVERY, getOutboxRecoveryQueue())
 
   await startMaintenanceScheduler()
+  await startOutboxRecoveryScheduler()
   restoreOnReconnect(getRedisForQueue(), async () => {
     await applyMarketingQueueLimits()
     await startMaintenanceScheduler()
+    await startOutboxRecoveryScheduler()
   })
 }
 
@@ -138,6 +146,17 @@ async function cleanup() {
   marketing?.stop()
 
   const tasks: (() => Promise<void> | void)[] = [
+    async () => {
+      if (outboxRecoveryWorker) {
+        await outboxRecoveryWorker.close()
+        logger.info('Outbox recovery worker finalizado')
+      }
+    },
+    async () => {
+      unregisterQueue(QUEUE.NAMES.OUTBOX_RECOVERY)
+      await closeOutboxRecoveryQueue()
+      logger.info('OutboxRecoveryQueue finalizada')
+    },
     async () => {
       if (outboxDispatchWorker) {
         await outboxDispatchWorker.close()

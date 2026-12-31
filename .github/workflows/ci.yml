@@ -541,6 +541,14 @@ jobs:
       - name: Apply migrations (smoke-test database)
         run: npx prisma migrate deploy
 
+      - name: Smoke-test production seeder inside runner image (DATABASE_URL only)
+        run: |
+          docker run --rm --network host \
+            -e NODE_ENV=production \
+            -e DATABASE_URL="$DATABASE_URL" \
+            evangelismo-digital-backend:ci \
+            node dist/seed.js
+
       - name: Start Redis (password-protected, mirrors docker-compose)
         run: |
           docker run -d --name redis -p 6379:6379 redis:7-alpine \

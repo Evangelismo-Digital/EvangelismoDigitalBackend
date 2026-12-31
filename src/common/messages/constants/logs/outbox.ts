@@ -20,7 +20,7 @@ export const OUTBOX_LOGS = {
   PHASE2_ERROR: 'Fase 2 (eventos PENDING): erro inesperado.',
   SCAN_DONE: 'Varredura de segurança da Outbox concluída.',
   SCHEDULER_CONFIGURED:
-    'Agendadores da Outbox configurados: varredura a cada 5 min, segurança à meia-noite, retenção às 03:00 e limpeza de falhas às 05:00.',
+    'Agendadores da Outbox configurados: varredura a cada 5 min, retenção às 06:00 UTC (03:00 BRT), analytics às 07:00 UTC (04:00 BRT) e limpeza de falhas às 08:00 UTC (05:00 BRT).',
   // maintenance-scheduler / maintenance-worker
   MAINTENANCE_PHASE_RETRYING: 'Fase de manutenção falhou; o BullMQ fará nova tentativa com backoff antes de desistir.',
   MAINTENANCE_JOB_UNKNOWN: 'Job de manutenção desconhecido recebido na fila; nada a executar.',

@@ -17,12 +17,16 @@ import type SMTPPool from 'nodemailer/lib/smtp-pool'
 export type SentMessageInfo = SMTPPool.SentMessageInfo
 import type { Attachment } from 'nodemailer/lib/mailer'
 
+export type MailChannel = 'brevo' | 'cloudflare-worker'
+
 export interface SendMailRequest {
   to: string
+  replyTo?: string
   subject: string
   message: string
   html: string
   attachments?: Attachment[]
+  channel?: MailChannel
 }
 
 export interface MailSender {

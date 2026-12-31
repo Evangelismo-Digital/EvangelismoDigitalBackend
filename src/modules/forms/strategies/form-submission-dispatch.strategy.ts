@@ -8,17 +8,18 @@ import { Result, ok, isErr } from '@common/utils/result'
 import { AppError } from '@common/errors/app-error'
 import { ContactEmailStrategy } from './contact-email.strategy'
 import { DecisionForChristEmailStrategy } from './decision-for-christ-email.strategy'
+import { resolveStaffRecipient } from './form-payload-fields'
 
 /**
- * Despacho de eventos FormSubmissionCreated: e-mail para o usuário + e-mail
- * para a equipe. O roteamento por formato de payload (decisaoPorCristo) é
- * detalhe interno do domínio de formulários — fica aqui, não no processor.
- * Sem jobOptions: usa os defaults da fila.
+ * Despacho de eventos FormSubmissionCreated: e-mail de boas-vindas ao usuário +
+ * um único e-mail interno para o endereço oficial da equipe (`STAFF_EMAIL`,
+ * fallback `ADMIN_EMAIL`), roteado pelo Cloudflare Email Routing.
  */
 export class FormSubmissionDispatchStrategy implements IOutboxDispatchStrategy {
+  constructor(private readonly staffRecipient?: string) {}
+
   async buildDispatch(event: IOutboxEvent): Promise<Result<IOutboxDispatchPlan, AppError>> {
     const payload = event.payload as FormPayload
-
     const strategy = payload.decisaoPorCristo ? new DecisionForChristEmailStrategy() : new ContactEmailStrategy()
 
     const userJobResult = await strategy.buildUserEmail(payload)
@@ -26,11 +27,13 @@ export class FormSubmissionDispatchStrategy implements IOutboxDispatchStrategy {
       return userJobResult
     }
 
-    const staffJobResult = await strategy.buildStaffEmail(payload)
+    const staffJobResult = await strategy.buildStaffEmail(payload, event.publicId)
     if (isErr(staffJobResult)) {
       return staffJobResult
     }
 
-    return ok({ emails: [userJobResult.value, staffJobResult.value] })
+    const staffEmail = { ...staffJobResult.value, to: resolveStaffRecipient(this.staffRecipient) }
+
+    return ok({ emails: [userJobResult.value, staffEmail] })
   }
 }

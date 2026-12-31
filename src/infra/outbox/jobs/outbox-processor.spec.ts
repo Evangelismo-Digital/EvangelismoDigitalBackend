@@ -17,6 +17,7 @@ vi.mock('@config/env/index', () => ({
     SMTP_PORT: 465,
     SMTP_HOST: 'smtp.test.com',
     SMTP_SECURE: true,
+    EMAIL_ASSETS_BASE_URL: 'https://evangelismo-digital-sage.vercel.app',
     ADMIN_EMAIL: 'admin@example.com',
     SENTRY_DSN: '',
   },
@@ -58,6 +59,26 @@ vi.mock('@infra/sentry/capture', () => ({
   captureError: (...args: unknown[]) => mockCaptureError(...args),
 }))
 
+const mockDispatchedInc = vi.fn()
+const mockClaimedInc = vi.fn()
+const mockRevertedInc = vi.fn()
+const mockRevertFailedInc = vi.fn()
+const mockTerminalFailInc = vi.fn()
+const mockExpiredInc = vi.fn()
+const mockStuckRecoveredInc = vi.fn()
+
+vi.mock('@infra/metrics/outbox-metrics', () => ({
+  collectMetricsOutboxEventsDispatched: { inc: (...args: unknown[]) => mockDispatchedInc(...args) },
+  collectMetricsOutboxEventsClaimed: { inc: (...args: unknown[]) => mockClaimedInc(...args) },
+  collectMetricsOutboxEventsReverted: { inc: (...args: unknown[]) => mockRevertedInc(...args) },
+  collectMetricsOutboxEventsRevertFailed: { inc: (...args: unknown[]) => mockRevertFailedInc(...args) },
+  collectMetricsOutboxEventsMarkedAsTerminalFail: { inc: (...args: unknown[]) => mockTerminalFailInc(...args) },
+  collectMetricsOutboxEventsExpired: { inc: (...args: unknown[]) => mockExpiredInc(...args) },
+  collectMetricsOutboxEventsStuckSendingEventsRecovered: {
+    inc: (...args: unknown[]) => mockStuckRecoveredInc(...args),
+  },
+}))
+
 import { OutboxProcessor } from './outbox-processor'
 import { makeOutboxDispatchStrategyRegistry } from './make-outbox-dispatch-registry'
 import { InMemoryOutboxRepository } from '@infra/outbox/repositories/in-memory-outbox.repository'
@@ -70,6 +91,7 @@ import { DecisionForChristEmailStrategy } from '@modules/forms/strategies/decisi
 import { InfrastructureError } from '@common/errors/infrastructure-error'
 import { logger } from '@infra/logger'
 import { OUTBOX_LOGS } from '@common/messages/constants/logs/outbox'
+import { OUTBOX_ERROR_CODES } from '@infra/outbox/policies/outbox-retry-policy'
 
 class StrategyTestError extends InfrastructureError {
   constructor() {
@@ -134,30 +156,141 @@ describe('OutboxProcessor', () => {
     mockQueueAdd.mockResolvedValue({})
   })
 
+  describe('processByPublicId', () => {
+    it('lança erro quando findByPublicId falha', async () => {
+      repository.shouldFailOn.findByPublicId = true
+
+      await expect(processor.processByPublicId('any-id')).rejects.toBeInstanceOf(InfrastructureError)
+    })
+
+    it('retorna not_found quando o evento não existe ou não está PENDING', async () => {
+      expect(await processor.processByPublicId('inexistente')).toBe('not_found')
+
+      const event = await createEvent(repository)
+      repository.items[0].status = IOutboxEventStatus.SENDING
+      expect(await processor.processByPublicId(event.publicId)).toBe('not_found')
+      expect(mockQueueAdd).not.toHaveBeenCalled()
+    })
+
+    it('processa e retorna dispatched quando o evento está PENDING', async () => {
+      const event = await createEvent(repository)
+
+      const outcome = await processor.processByPublicId(event.publicId)
+
+      expect(outcome).toBe('dispatched')
+      expect(mockQueueAdd).toHaveBeenCalledOnce()
+    })
+  })
+
   describe('processSingleEvent', () => {
     it('caminho feliz: transiciona para SENDING, incrementa attempts e enfileira um job com jobId = publicId', async () => {
       const event = await createEvent(repository)
+      event.dispatchVersion = 3
+      event.attempts = 2
+      const claimSpy = vi.spyOn(repository, 'claim')
 
-      await processor.processSingleEvent(event)
+      const outcome = await processor.processEventWithOutcome(event)
 
+      expect(outcome).toBe('dispatched')
+      expect(claimSpy).toHaveBeenCalledWith(expect.objectContaining({ expectedVersion: 3 }))
       expect(repository.items[0].status).toBe(IOutboxEventStatus.SENDING)
-      expect(repository.items[0].attempts).toBe(1)
+      expect(repository.items[0].attempts).toBe(3)
       expect(mockQueueAdd).toHaveBeenCalledOnce()
+      expect(mockStuckRecoveredInc).not.toHaveBeenCalled()
 
       const [, dispatchData, opts] = mockQueueAdd.mock.calls[0]
       expect(dispatchData.publicId).toBe(event.publicId)
+      expect(dispatchData.dispatchVersion).toBe(4)
+      expect(dispatchData.attemptNumber).toBe(3)
       expect(dispatchData.emails).toHaveLength(2)
       expect('expiresAt' in dispatchData).toBe(false)
       expect(opts).toEqual({ jobId: event.publicId })
     })
 
-    it('sem pendingRecipients (lista vazia) despacha o lote completo', async () => {
+    it('omite expectedVersion no claim quando event.dispatchVersion é undefined', async () => {
+      const event = await createEvent(repository)
+      event.dispatchVersion = undefined
+      const claimSpy = vi.spyOn(repository, 'claim')
+
+      const outcome = await processor.processEventWithOutcome(event)
+
+      expect(outcome).toBe('dispatched')
+      expect('expectedVersion' in claimSpy.mock.calls[0][0]).toBe(false)
+      const [, dispatchData] = mockQueueAdd.mock.calls[0]
+      expect(dispatchData.dispatchVersion).toBe(1)
+    })
+
+    it('sem pendingRecipients (lista vazia) despacha o lote completo sem logar aviso', async () => {
       const event = await createEvent(repository)
 
       await processor.processSingleEvent(event)
 
       const [, dispatchData] = mockQueueAdd.mock.calls[0]
       expect(dispatchData.emails).toHaveLength(2)
+      expect(logger.warn).not.toHaveBeenCalled()
+    })
+
+    it('filtra permanentRecipientKeys por recipientKey (user) e por endereço (to), e tolera permanentRecipientKeys undefined', async () => {
+      const eByKey = await createEvent(repository)
+      eByKey.permanentRecipientKeys = ['user']
+      await processor.processSingleEvent(eByKey)
+      expect(mockQueueAdd.mock.calls[0][1].emails).toHaveLength(1)
+      expect(mockQueueAdd.mock.calls[0][1].emails[0].to).toBe('admin@example.com')
+
+      mockQueueAdd.mockClear()
+      const eByEmail = await createEvent(repository)
+      eByEmail.permanentRecipientKeys = ['admin@example.com']
+      await processor.processSingleEvent(eByEmail)
+      expect(mockQueueAdd.mock.calls[0][1].emails).toHaveLength(1)
+      expect(mockQueueAdd.mock.calls[0][1].emails[0].to).toBe('joao@test.com')
+
+      mockQueueAdd.mockClear()
+      const eUndefinedPerm = await createEvent(repository)
+      eUndefinedPerm.permanentRecipientKeys = undefined
+      vi.spyOn(ContactEmailStrategy.prototype, 'buildUserEmail').mockResolvedValueOnce(
+        ok({
+          to: 'Stryker was here',
+          subject: 'Teste',
+          html: '<p>oi</p>',
+          message: 'oi',
+          recipientKey: 'user',
+        }),
+      )
+      await processor.processSingleEvent(eUndefinedPerm)
+      expect(mockQueueAdd.mock.calls[0][1].emails.map((m: { to: string }) => m.to)).toContain('Stryker was here')
+    })
+
+    describe('gate de backoff futuro (isFutureBackoff)', () => {
+      it('adia evento PENDING com nextAttemptAt estritamente no futuro, mas despacha no limite exato, no passado ou em SENDING', async () => {
+        vi.useFakeTimers({ now: new Date('2026-12-30T12:00:00.000Z') })
+        try {
+          const futureEvent = await createEvent(repository)
+          futureEvent.nextAttemptAt = new Date('2026-12-30T12:00:00.001Z')
+          expect(await processor.processEventWithOutcome(futureEvent)).toBe('deferred')
+          expect(mockQueueAdd).not.toHaveBeenCalled()
+
+          const exactNowEvent = await createEvent(repository)
+          exactNowEvent.nextAttemptAt = new Date('2026-12-30T12:00:00.000Z')
+          expect(await processor.processEventWithOutcome(exactNowEvent)).toBe('dispatched')
+          expect(mockQueueAdd).toHaveBeenCalledTimes(1)
+
+          const pastEvent = await createEvent(repository)
+          pastEvent.nextAttemptAt = new Date('2026-12-30T11:59:59.999Z')
+          expect(await processor.processEventWithOutcome(pastEvent)).toBe('dispatched')
+          expect(mockQueueAdd).toHaveBeenCalledTimes(2)
+
+          const sendingWithFutureBackoff = await createEvent(repository)
+          sendingWithFutureBackoff.status = IOutboxEventStatus.SENDING
+          sendingWithFutureBackoff.sendingAt = new Date('2026-12-30T11:00:00.000Z')
+          sendingWithFutureBackoff.nextAttemptAt = new Date('2026-12-30T12:10:00.000Z')
+          expect(
+            await processor.processEventWithOutcome(sendingWithFutureBackoff, new Date('2026-12-30T11:55:00.000Z')),
+          ).toBe('dispatched')
+          expect(mockQueueAdd).toHaveBeenCalledTimes(3)
+        } finally {
+          vi.useRealTimers()
+        }
+      })
     })
 
     it('com pendingRecipients filtra o lote para despachar apenas o subconjunto (retry seletivo)', async () => {
@@ -206,11 +339,15 @@ describe('OutboxProcessor', () => {
       const event = await createEvent(repository)
       repository.shouldFailOn.claim = true
 
-      await processor.processSingleEvent(event)
+      const outcome = await processor.processEventWithOutcome(event)
 
+      expect(outcome).toBe('contention')
       expect(repository.items[0].status).toBe(IOutboxEventStatus.PENDING)
       expect(mockQueueAdd).not.toHaveBeenCalled()
-      expect(logger.error).toHaveBeenCalledWith(expect.anything(), OUTBOX_LOGS.STATUS_UPDATE_FAILED)
+      expect(logger.error).toHaveBeenCalledWith(
+        { publicId: event.publicId, error: expect.any(InfrastructureError) },
+        OUTBOX_LOGS.STATUS_UPDATE_FAILED,
+      )
       expect(mockCaptureError).not.toHaveBeenCalled()
     })
 
@@ -218,31 +355,73 @@ describe('OutboxProcessor', () => {
       const event = await createEvent(repository)
       vi.spyOn(repository, 'claim').mockResolvedValueOnce(ok(false))
 
-      await processor.processSingleEvent(event)
+      const outcome = await processor.processEventWithOutcome(event)
 
+      expect(outcome).toBe('contention')
       expect(mockQueueAdd).not.toHaveBeenCalled()
+      expect(logger.info).toHaveBeenCalledWith(
+        { publicId: event.publicId },
+        'Evento não reivindicado (já em processamento ou em disputa). Pulando.',
+      )
     })
 
     it('falha no queue.add: reverte para PENDING, limpa sendingAt, sem captura no Sentry (retryable)', async () => {
       const event = await createEvent(repository)
-      mockQueueAdd.mockRejectedValueOnce(new Error('redis indisponível'))
+      const queueError = new Error('redis indisponível')
+      mockQueueAdd.mockRejectedValueOnce(queueError)
 
-      await processor.processSingleEvent(event)
+      const outcome = await processor.processEventWithOutcome(event)
 
+      expect(outcome).toBe('reverted')
       expect(repository.items[0].status).toBe(IOutboxEventStatus.PENDING)
       expect(repository.items[0].sendingAt).toBeUndefined()
-      expect(logger.error).toHaveBeenCalledWith(expect.anything(), OUTBOX_LOGS.DISPATCH_REVERTED)
+      expect(logger.error).toHaveBeenCalledWith(
+        { publicId: event.publicId, error: queueError },
+        OUTBOX_LOGS.DISPATCH_REVERTED,
+      )
       expect(mockCaptureError).not.toHaveBeenCalled()
     })
 
-    it('falha no buildUserEmail: reverte para PENDING sem enfileirar', async () => {
-      vi.spyOn(ContactEmailStrategy.prototype, 'buildUserEmail').mockResolvedValueOnce(err(new StrategyTestError()))
+    it('falha no queue.add na última tentativa (nextAttemptAt === null): marca terminal FAILED com ENQUEUE_FAILED', async () => {
+      const event = await createEvent(repository, {
+        attempts: OUTBOX_CONSTANTS.THRESHOLDS.MAX_DISPATCH_ATTEMPTS - 1,
+      })
+      const markTerminalSpy = vi.spyOn(repository, 'markTerminalFailed')
+      const queueError = new Error('redis down on final attempt')
+      mockQueueAdd.mockRejectedValueOnce(queueError)
+
+      const outcome = await processor.processEventWithOutcome(event)
+
+      expect(outcome).toBe('reverted')
+      expect(markTerminalSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          publicId: event.publicId,
+          expectedVersion: 1,
+          fromStatus: IOutboxEventStatus.SENDING,
+          lastErrorCode: OUTBOX_ERROR_CODES.ENQUEUE_FAILED,
+        }),
+      )
+      expect(repository.items[0].status).toBe(IOutboxEventStatus.FAILED)
+      expect(repository.items[0].lastErrorCode).toBe(OUTBOX_ERROR_CODES.ENQUEUE_FAILED)
+      expect(logger.error).toHaveBeenCalledWith(
+        { publicId: event.publicId, error: queueError },
+        OUTBOX_LOGS.DISPATCH_REVERTED,
+      )
+    })
+
+    it('falha no buildUserEmail: reverte para PENDING sem enfileirar e preserva o StrategyTestError no log', async () => {
+      const strategyErr = new StrategyTestError()
+      vi.spyOn(ContactEmailStrategy.prototype, 'buildUserEmail').mockResolvedValueOnce(err(strategyErr))
       const event = await createEvent(repository)
 
       await processor.processSingleEvent(event)
 
       expect(repository.items[0].status).toBe(IOutboxEventStatus.PENDING)
       expect(mockQueueAdd).not.toHaveBeenCalled()
+      expect(logger.error).toHaveBeenCalledWith(
+        { publicId: event.publicId, error: strategyErr },
+        OUTBOX_LOGS.DISPATCH_REVERTED,
+      )
     })
 
     it('falha no buildStaffEmail: reverte para PENDING sem enfileirar', async () => {
@@ -260,19 +439,15 @@ describe('OutboxProcessor', () => {
       mockQueueAdd.mockRejectedValueOnce(new Error('redis indisponível'))
 
       const revertError = new StrategyTestError()
-      const originalUpdateStatus = repository.updateStatus.bind(repository)
-      const updateStatusSpy = vi.spyOn(repository, 'updateStatus')
-      updateStatusSpy.mockImplementation(async (publicId, status) => {
-        if (status === IOutboxEventStatus.PENDING) {
-          return err(revertError)
-        }
-        return originalUpdateStatus(publicId, status)
-      })
+      vi.spyOn(repository, 'revertSendingToPending').mockResolvedValueOnce(err(revertError))
 
       await expect(processor.processSingleEvent(event)).resolves.toBeUndefined()
 
       expect(repository.items[0].status).toBe(IOutboxEventStatus.SENDING)
-      expect(logger.error).toHaveBeenCalledWith(expect.anything(), OUTBOX_LOGS.REVERT_FATAL)
+      expect(logger.error).toHaveBeenCalledWith(
+        { publicId: event.publicId, error: revertError },
+        OUTBOX_LOGS.REVERT_FATAL,
+      )
       expect(mockCaptureError).toHaveBeenCalledWith(revertError, { publicId: event.publicId })
     })
 
@@ -281,12 +456,31 @@ describe('OutboxProcessor', () => {
         const event = await createPasswordResetEvent(repository, new Date(Date.now() - 1000))
         const updateStatusSpy = vi.spyOn(repository, 'updateStatus')
 
-        await processor.processSingleEvent(event)
+        const outcome = await processor.processEventWithOutcome(event)
 
+        expect(outcome).toBe('expired')
         expect(repository.items).toHaveLength(0)
         expect(updateStatusSpy).not.toHaveBeenCalled()
         expect(mockQueueAdd).not.toHaveBeenCalled()
-        expect(logger.info).toHaveBeenCalledWith(expect.anything(), OUTBOX_LOGS.EXPIRED_EVENT_DELETED)
+        expect(logger.info).toHaveBeenCalledWith(
+          { publicId: event.publicId, type: event.type },
+          OUTBOX_LOGS.EXPIRED_EVENT_DELETED,
+        )
+      })
+
+      it('evento com expiresAt exatamente igual a Date.now() é considerado expirado', async () => {
+        vi.useFakeTimers({ now: new Date('2026-12-30T12:00:00.000Z') })
+        try {
+          const event = await createPasswordResetEvent(repository, new Date('2026-12-30T12:00:00.000Z'))
+
+          const outcome = await processor.processEventWithOutcome(event)
+
+          expect(outcome).toBe('expired')
+          expect(repository.items).toHaveLength(0)
+          expect(mockQueueAdd).not.toHaveBeenCalled()
+        } finally {
+          vi.useRealTimers()
+        }
       })
 
       it('evento expirado vindo do Pub/Sub (expiresAt serializado como string): mesmo comportamento', async () => {
@@ -306,7 +500,10 @@ describe('OutboxProcessor', () => {
 
         await expect(processor.processSingleEvent(event)).resolves.toBeUndefined()
 
-        expect(logger.error).toHaveBeenCalledWith(expect.anything(), OUTBOX_LOGS.EXPIRED_EVENT_DELETE_ERROR)
+        expect(logger.error).toHaveBeenCalledWith(
+          { publicId: event.publicId, error: expect.any(InfrastructureError) },
+          OUTBOX_LOGS.EXPIRED_EVENT_DELETE_ERROR,
+        )
         expect(mockCaptureError).toHaveBeenCalledWith(expect.anything(), { publicId: event.publicId })
         expect(mockQueueAdd).not.toHaveBeenCalled()
         expect(repository.items[0].status).toBe(IOutboxEventStatus.PENDING)
@@ -343,7 +540,7 @@ describe('OutboxProcessor', () => {
         })
       })
 
-      it('tipo de evento desconhecido: reverte para PENDING sem enfileirar (caminho poison message)', async () => {
+      it('tipo de evento desconhecido: reverte para PENDING sem enfileirar e propaga o erro do registry no log', async () => {
         const event = await createEvent(repository)
         repository.items[0].type = 'TipoInexistente'
         event.type = 'TipoInexistente'
@@ -352,7 +549,10 @@ describe('OutboxProcessor', () => {
 
         expect(repository.items[0].status).toBe(IOutboxEventStatus.PENDING)
         expect(mockQueueAdd).not.toHaveBeenCalled()
-        expect(logger.error).toHaveBeenCalledWith(expect.anything(), OUTBOX_LOGS.DISPATCH_REVERTED)
+        expect(logger.error).toHaveBeenCalledWith(
+          { publicId: event.publicId, error: expect.any(InfrastructureError) },
+          OUTBOX_LOGS.DISPATCH_REVERTED,
+        )
       })
     })
 
@@ -373,11 +573,15 @@ describe('OutboxProcessor', () => {
           attempts: OUTBOX_CONSTANTS.THRESHOLDS.MAX_DISPATCH_ATTEMPTS,
         })
 
-        await processor.processSingleEvent(event)
+        const outcome = await processor.processEventWithOutcome(event)
 
+        expect(outcome).toBe('terminal')
         expect(repository.items[0].status).toBe(IOutboxEventStatus.FAILED)
         expect(mockQueueAdd).not.toHaveBeenCalled()
-        expect(logger.warn).toHaveBeenCalledWith(expect.anything(), OUTBOX_LOGS.MARKED_FAILED)
+        expect(logger.warn).toHaveBeenCalledWith(
+          { publicId: event.publicId, attempts: event.attempts },
+          OUTBOX_LOGS.MARKED_FAILED,
+        )
         expect(mockCaptureError).toHaveBeenCalledWith(expect.any(Error), {
           publicId: event.publicId,
           attempts: event.attempts,
@@ -413,7 +617,10 @@ describe('OutboxProcessor', () => {
 
         await expect(processor.processSingleEvent(event)).resolves.toBeUndefined()
 
-        expect(logger.error).toHaveBeenCalledWith(expect.anything(), OUTBOX_LOGS.FAILED_MARK_ERROR)
+        expect(logger.error).toHaveBeenCalledWith(
+          { publicId: event.publicId, error: expect.any(InfrastructureError) },
+          OUTBOX_LOGS.FAILED_MARK_ERROR,
+        )
         expect(mockQueueAdd).not.toHaveBeenCalled()
         expect(mockCaptureError).toHaveBeenCalledWith(expect.anything(), { publicId: event.publicId })
       })
@@ -440,10 +647,11 @@ describe('OutboxProcessor', () => {
       expect(mockRelease).toHaveBeenCalledOnce()
     })
 
-    it('lista vazia: retorna cedo sem enfileirar e libera o lock', async () => {
+    it('lista vazia: retorna cedo sem enfileirar, sem logar e libera o lock', async () => {
       await processor.processPendingEvents()
 
       expect(mockQueueAdd).not.toHaveBeenCalled()
+      expect(logger.info).not.toHaveBeenCalled()
       expect(mockRelease).toHaveBeenCalledOnce()
     })
 
@@ -454,6 +662,7 @@ describe('OutboxProcessor', () => {
 
       await processor.processPendingEvents()
 
+      expect(logger.info).toHaveBeenCalledWith('Processando 3 eventos pendentes da Outbox...')
       expect(mockQueueAdd).toHaveBeenCalledTimes(3)
       expect(mockRenew).toHaveBeenCalledTimes(3)
       expect(mockRelease).toHaveBeenCalledOnce()
@@ -535,20 +744,23 @@ describe('OutboxProcessor', () => {
       expect(mockRelease).toHaveBeenCalledOnce()
     })
 
-    it('nenhum evento travado: não processa nada', async () => {
+    it('nenhum evento travado: não processa nada nem loga warn', async () => {
       await processor.processStuckSendingEvents()
 
       expect(mockQueueAdd).not.toHaveBeenCalled()
+      expect(logger.warn).not.toHaveBeenCalled()
       expect(mockRelease).toHaveBeenCalledOnce()
     })
 
-    it('re-despacha evento travado, incrementando attempts em cada ciclo de recuperação', async () => {
+    it('re-despacha evento travado, incrementando attempts e registrando métrica de recuperação', async () => {
       const stuck = await createStuckEvent()
       const attemptsBefore = stuck.attempts
 
       await processor.processStuckSendingEvents()
 
+      expect(logger.warn).toHaveBeenCalledWith('Encontrados 1 eventos travados em SENDING. Iniciando recuperação...')
       expect(mockQueueAdd).toHaveBeenCalledOnce()
+      expect(mockStuckRecoveredInc).toHaveBeenCalledOnce()
       expect(repository.items[0].attempts).toBe(attemptsBefore + 1)
       expect(repository.items[0].status).toBe(IOutboxEventStatus.SENDING)
     })

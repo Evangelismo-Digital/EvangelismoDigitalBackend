@@ -2,6 +2,7 @@ import {
   ChurchesRepository,
   Church,
   ChurchAlreadyExists,
+  CreateChurchInput,
   NearbyChurch,
   FindNearbyParams,
 } from '@modules/churches/repositories/churches-repository.interface'
@@ -9,21 +10,73 @@ import { Result, ok, err } from '@common/utils/result'
 import { AppError } from '@common/errors/app-error'
 import { ChurchNotFoundError } from '@modules/churches/errors/church-not-found-error'
 import { randomUUID } from 'node:crypto'
-import {
-  COORDINATE_DECIMAL_PLACES,
-  DEGREES_TO_RADIANS,
-  EARTH_RADIUS_METERS,
-  METERS_PER_KILOMETER,
-} from '@common/constants/geo'
+import { DEGREES_TO_RADIANS, EARTH_RADIUS_METERS, METERS_PER_KILOMETER } from '@common/constants/geo'
+
+const DEFAULT_DENOMINATION = 'OTHER'
 
 /** `lower(trim(...))` in the SQL. */
-function normalizeName(name: string): string {
-  return name.trim().toLowerCase()
+function normalizeText(value: string): string {
+  return value.trim().toLowerCase()
 }
 
-/** `round(...::numeric, 6)` in the SQL. */
-function roundCoordinate(value: number): number {
-  return Number(value.toFixed(COORDINATE_DECIMAL_PLACES))
+function haversineMeters(userLat: number, userLon: number, churchLat: number, churchLon: number): number {
+  const lat1 = userLat * DEGREES_TO_RADIANS
+  const lat2 = churchLat * DEGREES_TO_RADIANS
+  const deltaLat = (churchLat - userLat) * DEGREES_TO_RADIANS
+  const deltaLon = (churchLon - userLon) * DEGREES_TO_RADIANS
+
+  const halfChordSquared =
+    Math.sin(deltaLat / 2) * Math.sin(deltaLat / 2) +
+    Math.cos(lat1) * Math.cos(lat2) * Math.sin(deltaLon / 2) * Math.sin(deltaLon / 2)
+  const angularDistance = 2 * Math.atan2(Math.sqrt(halfChordSquared), Math.sqrt(1 - halfChordSquared))
+
+  return EARTH_RADIUS_METERS * angularDistance
+}
+
+function toNearbyChurch(church: Church, userLat: number, userLon: number): NearbyChurch {
+  const distanceMeters = haversineMeters(userLat, userLon, church.lat, church.lon)
+  return {
+    id: church.id,
+    publicId: church.publicId,
+    name: church.name,
+    denomination: church.denomination,
+    address: church.address,
+    phone: church.phone,
+    email: church.email,
+    website: church.website,
+    lat: church.lat,
+    lon: church.lon,
+    distanceMeters,
+    distanceKm: distanceMeters / METERS_PER_KILOMETER,
+  }
+}
+
+function normalizePublicMetadata(data: CreateChurchInput) {
+  return {
+    denomination: data.denomination ?? DEFAULT_DENOMINATION,
+    phone: data.phone ?? null,
+    email: data.email ?? null,
+    website: data.website ?? null,
+  }
+}
+
+function toStoredChurch(id: number, data: CreateChurchInput): Church {
+  const now = new Date()
+
+  return {
+    id,
+    publicId: randomUUID(),
+    name: data.name,
+    address: data.address,
+    lat: data.lat,
+    lon: data.lon,
+    geog: null,
+    createdAt: now,
+    updatedAt: now,
+    ...normalizePublicMetadata(data),
+    sourceUrl: data.sourceUrl ?? null,
+    sourceId: data.sourceId ?? null,
+  }
 }
 
 export class InMemoryChurchesRepository implements ChurchesRepository {
@@ -31,37 +84,7 @@ export class InMemoryChurchesRepository implements ChurchesRepository {
 
   async findNearest(params: FindNearbyParams): Promise<Result<NearbyChurch[], AppError>> {
     const { userLat, userLon, limit = 10 } = params
-
-    // Calculate distance using Haversine formula
-    const churchesWithDistance = this.items.map((church) => {
-      // Haversine. The Greek names match the textbook formula but are not
-      // typable on most keyboards and read as boxes in several terminals, so
-      // they are spelled out: lat1/lat2 for the two latitudes in radians,
-      // deltaLat/deltaLon for the differences.
-      const lat1 = userLat * DEGREES_TO_RADIANS
-      const lat2 = church.lat * DEGREES_TO_RADIANS
-      const deltaLat = (church.lat - userLat) * DEGREES_TO_RADIANS
-      const deltaLon = (church.lon - userLon) * DEGREES_TO_RADIANS
-
-      const halfChordSquared =
-        Math.sin(deltaLat / 2) * Math.sin(deltaLat / 2) +
-        Math.cos(lat1) * Math.cos(lat2) * Math.sin(deltaLon / 2) * Math.sin(deltaLon / 2)
-      const angularDistance = 2 * Math.atan2(Math.sqrt(halfChordSquared), Math.sqrt(1 - halfChordSquared))
-
-      const distanceMeters = EARTH_RADIUS_METERS * angularDistance
-      const distanceKm = distanceMeters / METERS_PER_KILOMETER
-
-      return {
-        id: church.id,
-        publicId: church.publicId,
-        name: church.name,
-        address: church.address,
-        lat: church.lat,
-        lon: church.lon,
-        distanceMeters,
-        distanceKm,
-      }
-    })
+    const churchesWithDistance = this.items.map((church) => toNearbyChurch(church, userLat, userLon))
 
     // Nearest first, capped at `limit` — matching the Prisma implementation,
     // which applies no radius cut-off of its own.
@@ -71,46 +94,28 @@ export class InMemoryChurchesRepository implements ChurchesRepository {
   }
 
   /**
-   * Mirrors the Prisma predicate: the same *name* OR the same *coordinates*
-   * makes a church a duplicate — not both together. The double previously
-   * required all three to match, making it strictly more permissive than
-   * production, so a duplicate that the real database rejects would have been
-   * accepted here. Names are compared trimmed and case-insensitively, and
-   * coordinates rounded to six decimals, exactly as the SQL does.
+   * Mirrors the Prisma predicate: a duplicate requires BOTH `name` and
+   * `address` to match (trimmed, case-insensitively), so national datasets can
+   * hold identically named churches in different cities.
    */
   async findByParams(params: ChurchAlreadyExists): Promise<Result<Church | null, AppError>> {
     const church = this.items.find(
       (item) =>
-        normalizeName(item.name) === normalizeName(params.name) ||
-        (roundCoordinate(item.lat) === roundCoordinate(params.lat) &&
-          roundCoordinate(item.lon) === roundCoordinate(params.lon)),
+        normalizeText(item.name) === normalizeText(params.name) &&
+        normalizeText(item.address) === normalizeText(params.address),
     )
 
     return ok(church ?? null)
   }
 
   async findByName(name: string): Promise<Result<Church | null, AppError>> {
-    const church = this.items.find((item) => normalizeName(item.name) === normalizeName(name))
+    const church = this.items.find((item) => normalizeText(item.name) === normalizeText(name))
 
     return ok(church ?? null)
   }
 
-  async createChurch(
-    data: Omit<Church, 'id' | 'publicId' | 'createdAt' | 'updatedAt' | 'geog'>,
-  ): Promise<Result<Church, AppError>> {
-    const now = new Date()
-    const church: Church = {
-      id: this.items.length + 1,
-      publicId: randomUUID(),
-      name: data.name,
-      address: data.address,
-      lat: data.lat,
-      lon: data.lon,
-      geog: null,
-      createdAt: now,
-      updatedAt: now,
-    }
-
+  async createChurch(data: CreateChurchInput): Promise<Result<Church, AppError>> {
+    const church = toStoredChurch(this.items.length + 1, data)
     this.items.push(church)
     return ok(church)
   }

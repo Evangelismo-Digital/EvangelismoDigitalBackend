@@ -4,6 +4,7 @@
  * what is still the same as in production.
  */
 import { WORKER_CONSTANTS } from '../common/messages/constants/workers/workers'
+import { OUTBOX_CONSTANTS } from '../common/messages/constants/outbox/outbox'
 
 const FASTER = 60
 
@@ -16,5 +17,11 @@ function speedUp(waits: object, names: string[]): void {
 
 speedUp(WORKER_CONSTANTS.MAIL, ['LOCK_DURATION_MS', 'STALLED_INTERVAL_MS'])
 speedUp(WORKER_CONSTANTS.OUTBOX_DISPATCH, ['LOCK_DURATION_MS', 'STALLED_INTERVAL_MS'])
+speedUp(WORKER_CONSTANTS.OUTBOX_RECOVERY, ['LOCK_DURATION_MS', 'STALLED_INTERVAL_MS'])
 speedUp(WORKER_CONSTANTS.QUEUE, ['BACKOFF_DELAY_MS'])
 speedUp(WORKER_CONSTANTS.IDEMPOTENCY_TTL, ['PROCESSING_SECONDS'])
+speedUp(OUTBOX_CONSTANTS.THRESHOLDS, ['PENDING_MIN_AGE_MS', 'STUCK_SENDING_MS'])
+speedUp(OUTBOX_CONSTANTS.RECOVERY, ['EVERY_MS', 'ADMISSION_SPACING_MS'])
+OUTBOX_CONSTANTS.RECOVERY.RETRY_BASE_DELAYS_MS.forEach((delay, idx, arr) => {
+  arr[idx] = delay / FASTER
+})

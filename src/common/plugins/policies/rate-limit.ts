@@ -38,6 +38,10 @@ export const HTTP_RATE_LIMIT_POLICIES = {
       max: env.HTTP_RATE_LIMIT_CHURCHES_NEAREST_MAX,
       timeWindow: env.HTTP_RATE_LIMIT_CHURCHES_NEAREST_TIME_WINDOW,
     },
+    searchLeads: {
+      max: env.HTTP_RATE_LIMIT_CHURCHES_SEARCH_LEADS_MAX,
+      timeWindow: env.HTTP_RATE_LIMIT_CHURCHES_SEARCH_LEADS_TIME_WINDOW,
+    },
   },
   forms: {
     submit: {

@@ -28,16 +28,6 @@ export const EARTH_RADIUS_METERS = 6_371_000
 export const METERS_PER_KILOMETER = 1000
 
 /**
- * Decimal places kept when storing a coordinate.
- *
- * Six places is ~0.11 m at the equator — finer than any consumer-grade GPS fix,
- * and the precision the Prisma repository already rounds to. The in-memory
- * double must round identically or the shared repository contract fails on the
- * double and passes on the real one.
- */
-export const COORDINATE_DECIMAL_PLACES = 6
-
-/**
  * Decimal places kept on a computed distance.
  *
  * Deliberately generous: the value is compared against PostGIS's own result in

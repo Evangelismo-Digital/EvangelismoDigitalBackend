@@ -46,13 +46,16 @@ afterAll(async () => {
 })
 
 function event(name: string, data: { status?: OutboxEventStatus; age?: number; expiresIn?: number }) {
+  const status = data.status ?? 'FAILED'
+  const age = data.age ?? 0
   return prisma.outboxEvent.create({
     data: {
       publicId: name,
       type: 'PasswordResetRequested',
       payload: { name: 'Maria', email: 'maria@example.com', token: 'raw-token' },
-      status: data.status ?? 'FAILED',
-      occurredAt: ago(data.age ?? 0),
+      status,
+      occurredAt: ago(age),
+      failedAt: status === 'FAILED' ? ago(age) : null,
       expiresAt: data.expiresIn === undefined ? null : new Date(Date.now() + data.expiresIn),
     },
   })
@@ -81,29 +84,15 @@ describe('every 5 minutes', () => {
 })
 
 describe('every night at 03:00', () => {
-  it('erases outbox events older than 14 days, whatever their status', async () => {
+  it('audits outbox events older than 14 days without deleting PENDING or SENDING rows', async () => {
     await event('old-failed', { status: 'FAILED', age: 14 * DAY + HOUR })
     await event('old-waiting', { status: 'PENDING', age: 14 * DAY + HOUR })
+    await event('old-sending', { status: 'SENDING', age: 14 * DAY + HOUR })
     await event('recent', { status: 'FAILED', age: 14 * DAY - HOUR })
 
     await run(QUEUE.JOBS.RETENTION_PURGE)
 
-    expect(await eventsLeft()).toEqual(['recent'])
-  })
-
-  it('erases more than one batch in the same night', async () => {
-    await prisma.outboxEvent.createMany({
-      data: Array.from({ length: 2_300 }, (_, i) => ({
-        publicId: `bulk-${i}`,
-        type: 'FormSubmissionCreated' as const,
-        payload: {},
-        occurredAt: ago(30 * DAY),
-      })),
-    })
-
-    await run(QUEUE.JOBS.RETENTION_PURGE)
-
-    expect(await prisma.outboxEvent.count()).toBe(0)
+    expect(await eventsLeft()).toEqual(['old-failed', 'old-sending', 'old-waiting', 'recent'])
   })
 
   it('erases login records after 6 months, and the account they belong to stays', async () => {
@@ -222,27 +211,44 @@ describe('every night at 05:00', () => {
 
     expect(await eventsLeft()).toEqual(['failed-recently', 'old-but-sending'])
   })
+
+  it('erases more than one incremental 500-row batch of failed events in the same run', async () => {
+    await prisma.outboxEvent.createMany({
+      data: Array.from({ length: 1_200 }, (_, i) => ({
+        publicId: `bulk-failed-${i}`,
+        type: 'FormSubmissionCreated' as const,
+        status: 'FAILED' as const,
+        payload: {},
+        occurredAt: ago(30 * DAY),
+        failedAt: ago(10 * DAY),
+      })),
+    })
+
+    await run(QUEUE.JOBS.FAILED_JOBS_CLEANUP)
+
+    expect(await prisma.outboxEvent.count()).toBe(0)
+  })
 })
 
 describe('after the cleanups', () => {
-  it('each one records when it last finished, for the overdue alert', async () => {
+  it('each one records when it last finished, without stamping synthetic boot timestamps', async () => {
     const lastSuccess = async (phase: string) =>
       (await getRegistry()?.getSingleMetric('maintenance_phase_last_success_timestamp_seconds')?.get())?.values.find(
         ({ labels }) => labels.phase === phase,
       )?.value ?? 0
-    const [startedAt, neverRun] = [await lastSuccess('login_records_purge'), await lastSuccess('analytics_retention')]
+    const neverRun = await lastSuccess('analytics_retention')
     const before = Date.now() / 1000
 
     await run(QUEUE.JOBS.RETENTION_PURGE)
 
     expect(await lastSuccess('login_records_purge')).toBeGreaterThanOrEqual(before)
-    // A phase that has not run yet counts from the start of the worker, so it alerts too.
-    expect(startedAt).toBeGreaterThan(before - 120)
     expect(await lastSuccess('analytics_retention')).toBe(neverRun)
   })
 
   it('no maintenance job is left behind in Redis', async () => {
-    for (const job of [QUEUE.JOBS.FIVE_MIN_SWEEP, QUEUE.JOBS.MIDNIGHT_SCAN, QUEUE.JOBS.RETENTION_PURGE]) await run(job)
+    for (const job of [QUEUE.JOBS.FIVE_MIN_SWEEP, QUEUE.JOBS.RETENTION_PURGE, QUEUE.JOBS.FAILED_JOBS_CLEANUP]) {
+      await run(job)
+    }
 
     expect(await queue.getJobCounts()).toMatchObject({ active: 0, completed: 0, delayed: 0, failed: 0, waiting: 0 })
   })

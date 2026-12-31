@@ -76,6 +76,7 @@ describe('getMaintenanceQueue', () => {
       backoff: {
         type: WORKER_CONSTANTS.QUEUE.BACKOFF_TYPE,
         delay: WORKER_CONSTANTS.QUEUE.BACKOFF_DELAY_MS,
+        jitter: WORKER_CONSTANTS.QUEUE.BACKOFF_JITTER,
       },
       removeOnComplete: true,
       removeOnFail: true,

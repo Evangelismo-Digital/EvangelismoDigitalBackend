@@ -34,7 +34,13 @@ const storedChurch = {
   id: 1,
   publicId: 'church-1',
   name: 'Igreja Central',
+  denomination: 'IPB',
   address: 'Av Paulista, 1000',
+  phone: '1133334444',
+  email: 'contato@ipb.org.br',
+  website: 'https://ipb.org.br',
+  sourceUrl: 'https://www.icalvinus.app/consulta_ipb/anuario_igrejas.html',
+  sourceId: 'ipb-1',
   lat: -23.5505,
   lon: -46.6333,
   geog: '0101',
@@ -101,12 +107,22 @@ describe('PrismaChurchesRepository', () => {
       expect(candidates).toBe(200)
     })
 
-    it('passes the coordinates through in the order the query expects', async () => {
+    it('passes the coordinates through in the order the query expects with the KNN SQL', async () => {
       await repository.findNearest({ userLat: -23.55, userLon: -46.63 })
 
-      const [, lat, lon] = mockQueryRawUnsafe.mock.calls[0]
+      const [sql, lat, lon] = mockQueryRawUnsafe.mock.calls[0]
+      expect(sql).toContain('WITH knn_candidates')
+      expect(sql).toContain('ST_Distance')
       expect(lat).toBe(-23.55)
       expect(lon).toBe(-46.63)
+    })
+
+    it('enforces a positive statement_timeout inside a transaction when timeoutMs is set', async () => {
+      await repository.findNearest({ userLat: -23.55, userLon: -46.63, timeoutMs: 0.2 })
+
+      expect(mockTransaction).toHaveBeenCalledOnce()
+      expect(mockExecuteRawUnsafe).toHaveBeenCalledExactlyOnceWith('SET LOCAL statement_timeout = 1')
+      expect(mockQueryRawUnsafe.mock.calls[0][0]).toContain('WITH knn_candidates')
     })
 
     it('returns an empty list rather than an error when nothing is nearby', async () => {
@@ -129,13 +145,47 @@ describe('PrismaChurchesRepository', () => {
   describe('createChurch', () => {
     const newChurch = { name: 'Nova Igreja', address: 'Rua A', lat: -23.5, lon: -46.6 }
 
-    it('returns the row the database generated, including its public id', async () => {
+    it('returns the row the database generated and passes defaults for omitted optional fields', async () => {
       mockQueryRaw.mockResolvedValue([storedChurch])
 
       const result = await repository.createChurch(newChurch)
 
       expect(isOk(result)).toBe(true)
       if (isOk(result)) expect(result.value.publicId).toBe('church-1')
+
+      const [strings, ...values] = mockQueryRaw.mock.calls[0] as [TemplateStringsArray, ...unknown[]]
+      expect(strings.join('?')).toContain('INSERT INTO churches')
+      expect(strings.join('?')).toContain('RETURNING')
+      expect(values).toEqual(['Nova Igreja', 'OTHER', 'Rua A', null, null, null, null, null, -23.5, -46.6])
+    })
+
+    it('preserves explicitly supplied optional fields instead of replacing them with defaults or null', async () => {
+      mockQueryRaw.mockResolvedValue([storedChurch])
+
+      const result = await repository.createChurch({
+        ...newChurch,
+        denomination: 'IPB',
+        phone: '1133334444',
+        email: 'contato@ipb.org.br',
+        website: 'https://ipb.org.br',
+        sourceUrl: 'https://source.example.com',
+        sourceId: 'ipb-42',
+      })
+
+      expect(isOk(result)).toBe(true)
+      const [, ...values] = mockQueryRaw.mock.calls[0] as [TemplateStringsArray, ...unknown[]]
+      expect(values).toEqual([
+        'Nova Igreja',
+        'IPB',
+        'Rua A',
+        '1133334444',
+        'contato@ipb.org.br',
+        'https://ipb.org.br',
+        'https://source.example.com',
+        'ipb-42',
+        -23.5,
+        -46.6,
+      ])
     })
 
     it('reports a failure when the insert returns no row', async () => {
@@ -161,15 +211,18 @@ describe('PrismaChurchesRepository', () => {
     it('returns the matching church', async () => {
       mockQueryRaw.mockResolvedValue([storedChurch])
 
-      const result = await repository.findByParams({ name: 'Igreja Central', lat: -23.5505, lon: -46.6333 })
+      const result = await repository.findByParams({ name: 'Igreja Central', address: 'Av Paulista, 1000' })
 
       expect(isOk(result)).toBe(true)
       if (isOk(result)) expect(result.value?.name).toBe('Igreja Central')
+      const [strings, ...values] = mockQueryRaw.mock.calls[0] as [TemplateStringsArray, ...unknown[]]
+      expect(strings.join('?')).toContain('FROM churches')
+      expect(values).toEqual(['Igreja Central', 'Av Paulista, 1000'])
     })
 
     it('returns null — not an error — when nothing matches', async () => {
       // A duplicate check that errored on "no duplicate" would block every create.
-      const result = await repository.findByParams({ name: 'Nenhuma', lat: 0, lon: 0 })
+      const result = await repository.findByParams({ name: 'Nenhuma', address: 'Rua X, 1' })
 
       expect(isOk(result)).toBe(true)
       if (isOk(result)) expect(result.value).toBeNull()
@@ -178,7 +231,7 @@ describe('PrismaChurchesRepository', () => {
     it('translates a database failure', async () => {
       mockQueryRaw.mockRejectedValue(new Error('boom'))
 
-      const result = await repository.findByParams({ name: 'X', lat: 0, lon: 0 })
+      const result = await repository.findByParams({ name: 'X', address: 'Rua Y, 2' })
 
       expect(isErr(result)).toBe(true)
     })
@@ -192,6 +245,9 @@ describe('PrismaChurchesRepository', () => {
 
       expect(isOk(result)).toBe(true)
       if (isOk(result)) expect(result.value?.publicId).toBe('church-1')
+      const [strings, ...values] = mockQueryRaw.mock.calls[0] as [TemplateStringsArray, ...unknown[]]
+      expect(strings.join('?')).toContain('FROM churches')
+      expect(values).toEqual(['Igreja Central'])
     })
 
     it('returns null when the name is unknown', async () => {
@@ -216,6 +272,9 @@ describe('PrismaChurchesRepository', () => {
 
       expect(isOk(result)).toBe(true)
       if (isOk(result)) expect(result.value.publicId).toBe('church-1')
+      const [strings, ...values] = mockQueryRaw.mock.calls[0] as [TemplateStringsArray, ...unknown[]]
+      expect(strings.join('?')).toContain('DELETE FROM churches')
+      expect(values).toEqual(['church-1'])
     })
 
     it('reports not-found when the delete matched nothing', async () => {

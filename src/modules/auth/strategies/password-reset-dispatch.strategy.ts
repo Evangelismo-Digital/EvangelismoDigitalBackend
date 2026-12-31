@@ -9,39 +9,58 @@ import { AppError } from '@common/errors/app-error'
 import { InvalidPasswordResetPayloadError } from '@modules/auth/errors/invalid-password-reset-payload-error'
 import { EMAIL_CONSTANTS } from '@common/messages/constants/email/email'
 import { PASSWORD_RESET_CONSTANTS } from '@common/messages/constants/auth/password-reset'
-import { forgotPasswordTextTemplate } from '@infra/mail/templates/forgot-password/forgot-password-text'
+import {
+  forgotPasswordTextTemplate,
+  formatPasswordResetExpiryBrt,
+} from '@infra/mail/templates/forgot-password/forgot-password-text'
 import { ForgotPasswordEmail } from '@infra/mail/templates/react/forgot-password'
 import { render } from '@react-email/render'
 import React from 'react'
 import { env } from '@config/env/index'
 
-/**
- * Despacho de eventos PasswordResetRequested: um único e-mail para o usuário,
- * sem cópia para a equipe. O orçamento de retry (3 × 30s fixo) cabe com folga
- * na janela de 15 min do token — nunca vale a pena tentar além dela.
- */
+function resolveTokenExpiryDate(
+  event: IOutboxEvent,
+  payload: Partial<PasswordResetRequestedPayload>,
+): Date | undefined {
+  if (event.expiresAt) return new Date(event.expiresAt)
+  if (typeof payload.tokenExpiresAt === 'string') {
+    const parsed = new Date(payload.tokenExpiresAt)
+    return Number.isNaN(parsed.getTime()) ? undefined : parsed
+  }
+  return undefined
+}
+
+function renderForgotPasswordHtml(name: string, url: string, expiresAtFormatted?: string): Promise<string> {
+  return render(
+    React.createElement(ForgotPasswordEmail, {
+      userName: name,
+      resetUrl: url,
+      appName: env.APP_NAME,
+      expiresInMinutes: PASSWORD_RESET_CONSTANTS.TOKEN_EXPIRES_IN_MINUTES,
+      expiresAtFormatted,
+      assetsBaseUrl: env.EMAIL_ASSETS_BASE_URL,
+    }),
+  )
+}
+
 export class PasswordResetDispatchStrategy implements IOutboxDispatchStrategy {
   async buildDispatch(event: IOutboxEvent): Promise<Result<IOutboxDispatchPlan, AppError>> {
-    const payloadResult = this.parsePayload(event.payload as Partial<PasswordResetRequestedPayload>)
+    const rawPayload = event.payload as Partial<PasswordResetRequestedPayload>
+    const payloadResult = this.parsePayload(rawPayload)
     if (isErr(payloadResult)) return payloadResult
 
     const { name, email, token } = payloadResult.value
-    const url = `${env.FRONTEND_URL}/reset-password/${token}`
-    const html = await render(
-      React.createElement(ForgotPasswordEmail, {
-        userName: name,
-        resetUrl: url,
-        appName: env.APP_NAME,
-        expiresInMinutes: PASSWORD_RESET_CONSTANTS.TOKEN_EXPIRES_IN_MINUTES,
-      }),
-    )
+    const expiresAtFormatted = formatPasswordResetExpiryBrt(resolveTokenExpiryDate(event, rawPayload))
+    const html = await renderForgotPasswordHtml(name, `${env.FRONTEND_URL}/reset-password/${token}`, expiresAtFormatted)
 
     return ok({
       emails: [
         {
           to: email,
+          recipientKey: 'user',
+          channel: 'brevo',
           subject: EMAIL_CONSTANTS.PASSWORD_RECOVERY_SUBJECT,
-          message: forgotPasswordTextTemplate(name, token),
+          message: forgotPasswordTextTemplate(name, token, expiresAtFormatted),
           context: { type: 'password-reset', recipient: 'user' },
           html,
         },

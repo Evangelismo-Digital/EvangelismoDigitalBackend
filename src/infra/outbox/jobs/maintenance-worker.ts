@@ -1,6 +1,6 @@
 import { Job, Worker } from 'bullmq'
 import { OutboxProcessor } from './outbox-processor'
-import { OutboxMaintenance } from './outbox-maintenance'
+import { CleanupRunResult, OutboxMaintenance } from './outbox-maintenance'
 import { AnalyticsRetention } from './analytics-retention'
 import { logger } from '@infra/logger'
 import { captureError } from '@infra/sentry/capture'
@@ -19,19 +19,16 @@ import { logWorkerErrors } from '@infra/redis/connections/log-worker-errors'
 import { IMaintenanceJobData } from '@infra/outbox/interfaces/maintenance-job-data.interface'
 
 export interface MaintenanceDeps {
-  processor: OutboxProcessor
+  processor?: OutboxProcessor
   maintenance: OutboxMaintenance
   analyticsRetention: AnalyticsRetention
-  /** Login records older than 6 months and unused password-reset links. */
   loginData: { eraseOldLoginRecords(): Promise<void>; clearExpiredResetLinks(): Promise<void> }
-  /** Constant Contact signups: renews the tokens, rings for forgotten signups, erases finished ones. */
   marketing?: { sweep(): Promise<void>; eraseFinished(): Promise<void> }
 }
 
-/** Uma fase do job: o rótulo da métrica, o trabalho e como relatar a falha. */
 interface Phase {
   name: string
-  run: () => Promise<void>
+  run: (job: MaintenanceJob) => Promise<unknown>
   errorMessage: string
   onSuccess?: string
   sentryContext?: Record<string, unknown>
@@ -39,21 +36,27 @@ interface Phase {
 
 type MaintenanceJob = Job<IMaintenanceJobData>
 
-/**
- * Varredura de 5 min: expira ANTES de processar pendentes, para que um PENDING
- * recém-expirado seja deletado e não despachado (link morto nunca é enviado).
- */
-function fiveMinSweepPhases({ processor, maintenance, marketing }: MaintenanceDeps): Phase[] {
+function parseIsoDate(iso: string | undefined): Date | undefined {
+  if (!iso) return undefined
+  const parsed = new Date(iso)
+  return Number.isNaN(parsed.getTime()) ? undefined : parsed
+}
+
+function continuationOptsFromJob(job: MaintenanceJob) {
+  const data = job.data as Partial<IMaintenanceJobData> | undefined
+  return {
+    cutoff: parseIsoDate(data?.cutoffIso),
+    roundId: data?.roundId,
+    sequence: data?.sequence,
+  }
+}
+
+function fiveMinSweepPhases({ maintenance, marketing }: MaintenanceDeps): Phase[] {
   const phases: Phase[] = [
     {
       name: 'five_min_sweep',
       run: () => maintenance.sweepExpiredEvents(),
       errorMessage: OUTBOX_LOGS.FIVE_MIN_SWEEP_EXPIRY_ERROR,
-    },
-    {
-      name: 'five_min_pending',
-      run: () => processor.processPendingEvents(),
-      errorMessage: OUTBOX_LOGS.FIVE_MIN_SWEEP_PENDING_ERROR,
     },
   ]
 
@@ -67,29 +70,6 @@ function fiveMinSweepPhases({ processor, maintenance, marketing }: MaintenanceDe
   }
 
   return phases
-}
-
-/**
- * Meia-noite: recupera SENDING travado antes dos pendentes, para limpar o
- * estado inconsistente antes de processar evento novo.
- */
-function midnightScanPhases({ processor }: MaintenanceDeps): Phase[] {
-  return [
-    {
-      name: 'midnight_recovery',
-      run: () => processor.processStuckSendingEvents(),
-      errorMessage: OUTBOX_LOGS.PHASE1_ERROR,
-      onSuccess: OUTBOX_LOGS.PHASE1_DONE,
-      sentryContext: { phase: 1 },
-    },
-    {
-      name: 'midnight_pending',
-      run: () => processor.processPendingEvents(),
-      errorMessage: OUTBOX_LOGS.PHASE2_ERROR,
-      onSuccess: OUTBOX_LOGS.PHASE2_DONE,
-      sentryContext: { phase: 2 },
-    },
-  ]
 }
 
 function retentionPurgePhases({ maintenance, loginData, marketing }: MaintenanceDeps): Phase[] {
@@ -136,26 +116,29 @@ function failedJobsCleanupPhases({ maintenance }: MaintenanceDeps): Phase[] {
   return [
     {
       name: 'failed_jobs_cleanup',
-      run: () => maintenance.purgeFailedEvents(),
+      run: (job) => maintenance.purgeFailedEvents(undefined, continuationOptsFromJob(job)),
       errorMessage: OUTBOX_LOGS.FAILED_PURGE_ERROR,
     },
   ]
 }
 
-/**
- * Map, e não objeto indexado: o nome do job vem de fora (do Redis), e indexar
- * um objeto com string externa é exatamente o padrão que o
- * `security/detect-object-injection` existe para pegar.
- *
- * Cada agendamento é UM job com as fases dentro, nunca um job por fase: a ordem
- * entre elas é a garantia que se perderia ao fatiar.
- */
+function expiryContinuationPhases({ maintenance }: MaintenanceDeps): Phase[] {
+  return [
+    {
+      name: 'five_min_sweep',
+      run: (job) => maintenance.sweepExpiredEvents(continuationOptsFromJob(job)),
+      errorMessage: OUTBOX_LOGS.FIVE_MIN_SWEEP_EXPIRY_ERROR,
+    },
+  ]
+}
+
 const PHASE_BUILDERS = new Map<string, (deps: MaintenanceDeps) => Phase[]>([
   [QUEUE.JOBS.FIVE_MIN_SWEEP, fiveMinSweepPhases],
-  [QUEUE.JOBS.MIDNIGHT_SCAN, midnightScanPhases],
   [QUEUE.JOBS.RETENTION_PURGE, retentionPurgePhases],
   [QUEUE.JOBS.ANALYTICS_RETENTION, analyticsRetentionPhases],
   [QUEUE.JOBS.FAILED_JOBS_CLEANUP, failedJobsCleanupPhases],
+  [QUEUE.JOBS.FAILED_JOBS_CONTINUATION, failedJobsCleanupPhases],
+  [QUEUE.JOBS.EXPIRY_SWEEP_CONTINUATION, expiryContinuationPhases],
 ])
 
 function markFinished({ name }: Phase): void {
@@ -166,27 +149,27 @@ function phasesFor(jobName: string, deps: MaintenanceDeps): Phase[] {
   return PHASE_BUILDERS.get(jobName)?.(deps) ?? []
 }
 
-/**
- * Esta é a última tentativa do BullMQ?
- *
- * Dentro do processador, `attemptsMade` conta as tentativas ANTERIORES (0 na
- * primeira execução), por isso o `+ 1`.
- */
 function isFinalAttempt(job: MaintenanceJob): boolean {
   return job.attemptsMade + 1 >= (job.opts.attempts ?? 1)
 }
 
-/**
- * Executa uma fase e DEVOLVE o erro em vez de lançá-lo — é isso que preserva a
- * regra antiga do cron: uma fase que falha não impede a próxima de rodar. Quem
- * decide lançar é o chamador, depois que todas tiveram sua chance.
- */
+function isCleanupRunResult(value: unknown): value is CleanupRunResult {
+  return typeof value === 'object' && value !== null && 'acquired' in value && 'completed' in value
+}
+
+function shouldMarkComplete(result: unknown): boolean {
+  if (!isCleanupRunResult(result)) return true
+  return result.acquired && result.completed
+}
+
 async function runPhase(phase: Phase, job: MaintenanceJob): Promise<{ error: unknown } | null> {
   collectMetricsOutboxCronRuns?.inc({ phase: phase.name })
 
   try {
-    await phase.run()
-    markFinished(phase)
+    const result = await phase.run(job)
+    if (shouldMarkComplete(result)) {
+      markFinished(phase)
+    }
 
     if (phase.onSuccess) {
       logger.info(phase.onSuccess)
@@ -199,12 +182,6 @@ async function runPhase(phase: Phase, job: MaintenanceJob): Promise<{ error: unk
   }
 }
 
-/**
- * Sentry só recebe falha terminal, seguindo a política do mail-worker: uma
- * tentativa que ainda será repetida é ruído, não incidente. Só o caminho
- * terminal mantém a forma exata da chamada antiga ao `captureError`, inclusive
- * a aridade (com e sem contexto).
- */
 function reportPhaseFailure(phase: Phase, job: MaintenanceJob, error: unknown): void {
   if (!isFinalAttempt(job)) {
     collectMetricsOutboxCronFailures?.inc({ phase: phase.name, outcome: 'retrying' })
@@ -222,58 +199,22 @@ function reportPhaseFailure(phase: Phase, job: MaintenanceJob, error: unknown): 
   }
 }
 
-/** Roda todas as fases em ordem e devolve as falhas, sem interromper na primeira. */
 async function runAllPhases(phases: Phase[], job: MaintenanceJob): Promise<unknown[]> {
-  const isMidnightScan = job.name === QUEUE.JOBS.MIDNIGHT_SCAN
-
-  if (isMidnightScan) {
-    logger.info(OUTBOX_LOGS.CRON_START)
-  }
-
   const failures: unknown[] = []
-
   for (const phase of phases) {
     const outcome = await runPhase(phase, job)
-
-    if (outcome) {
-      failures.push(outcome.error)
-    }
+    if (outcome) failures.push(outcome.error)
   }
-
-  if (isMidnightScan) {
-    logger.info(OUTBOX_LOGS.SCAN_DONE)
-  }
-
   return failures
 }
 
-/**
- * `only-throw-error` exige um Error. Uma falha isolada sobe como ela mesma
- * (preserva a identidade do erro no log do BullMQ); várias viram um
- * AggregateError para que nenhuma seja perdida no caminho.
- */
 function asThrowable(failures: unknown[]): Error {
   if (failures.length === 1 && failures[0] instanceof Error) {
     return failures[0]
   }
-
   return new AggregateError(failures, OUTBOX_LOGS.MAINTENANCE_PHASE_RETRYING)
 }
 
-/**
- * Handler dos jobs de manutenção.
- *
- * Política de falha: roda todas as fases e só então decide. Se alguma falhou e
- * ainda há tentativa, lança para o BullMQ repetir com backoff; na última,
- * engole depois de logar e reportar ao Sentry — o próximo tique do agendador
- * continua sendo a rede de segurança final. Reexecutar é seguro: todas as
- * varreduras são idempotentes e protegidas por DistributedLock.
- *
- * Consequência deliberada de engolir na última tentativa: o job termina como
- * `completed`, então `bullmq_jobs{state="failed"}` não enxerga manutenção —
- * quem enxerga é `outbox_cron_failures_total{phase,outcome="exhausted"}`, e é
- * sobre ela que o alerta MaintenancePhaseExhausted dispara.
- */
 export function createMaintenanceJobProcessor(deps: MaintenanceDeps) {
   return async (job: MaintenanceJob): Promise<void> => {
     const phases = phasesFor(job.name, deps)
@@ -301,8 +242,6 @@ export function startMaintenanceWorker(deps: MaintenanceDeps): Worker<IMaintenan
   })
 
   logWorkerErrors(worker, 'MaintenanceWorker')
-  for (const phasesOf of PHASE_BUILDERS.values()) phasesOf(deps).forEach(markFinished)
-
   logger.info(OUTBOX_LOGS.MAINTENANCE_WORKER_STARTED)
 
   return worker

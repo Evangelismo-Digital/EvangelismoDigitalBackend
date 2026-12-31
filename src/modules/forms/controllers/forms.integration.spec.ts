@@ -23,6 +23,7 @@ import { PrismaOutboxRepository } from '@infra/outbox/repositories/prisma-outbox
 import { err } from '@common/utils/result'
 import { DatabaseQueryError } from '@common/errors/infrastructure/database-query-error'
 import { OUTBOX_EVENT_TYPES } from '@infra/outbox/interfaces/outbox-event-input'
+import { resolveStaffRecipient } from '@modules/forms/strategies/form-payload-fields'
 
 import { OutboxProcessor } from '@infra/outbox/jobs/outbox-processor'
 import { makeOutboxDispatchStrategyRegistry } from '@infra/outbox/jobs/make-outbox-dispatch-registry'
@@ -253,7 +254,8 @@ describe('POST /forms/submit-form (integration, real Postgres)', () => {
     expect(userEmail.subject).toContain('Parabéns pela sua decisão')
 
     const staffEmail = emailsInJob[1]
-    expect(staffEmail.subject).toContain('Nova decisão por Cristo')
+    expect(staffEmail.to).toBe(resolveStaffRecipient())
+    expect(staffEmail.subject).toMatch(/^\[Decisão\] Maria Souza — #[0-9A-F]{6}$/)
 
     addSpy.mockRestore()
   })
@@ -306,6 +308,7 @@ describe('POST /forms/submit-form (integration, real Postgres)', () => {
     expect(userEmail.subject).toBeTruthy()
 
     const staffEmail = emailsInJob[1]
+    expect(staffEmail.to).toBe(resolveStaffRecipient())
     expect(staffEmail.subject).toBeTruthy()
 
     addSpy.mockRestore()

@@ -1,4 +1,4 @@
-import { Counter, Gauge } from 'prom-client'
+import { Counter, Gauge, Histogram } from 'prom-client'
 import { getRegistry } from './index'
 
 const registry = getRegistry()
@@ -69,12 +69,6 @@ export const collectMetricsOutboxCronRuns = registry
     })
   : null
 
-/**
- * Falhas por fase, separadas por desfecho: `retrying` é uma tentativa que o
- * BullMQ ainda vai repetir, `exhausted` é a desistência. Sem isto, uma fase que
- * falha e se recupera na segunda tentativa fica idêntica a uma saudável no
- * painel — `outbox_cron_runs_total` só conta execuções.
- */
 export const collectMetricsOutboxCronFailures = registry
   ? new Counter({
       name: 'outbox_cron_failures_total',
@@ -84,11 +78,10 @@ export const collectMetricsOutboxCronFailures = registry
     })
   : null
 
-/** Starts at the boot of the worker, so a phase that never finishes is noticed too. */
 export const collectMetricsMaintenanceLastSuccess = registry
   ? new Gauge({
       name: 'maintenance_phase_last_success_timestamp_seconds',
-      help: 'When each maintenance phase last finished without error, or when the worker started',
+      help: 'When each maintenance phase last finished without error',
       labelNames: ['phase'],
       registers: [registry],
     })
@@ -99,6 +92,93 @@ export const collectMetricsOutboxMaintenanceDeleted = registry
       name: 'outbox_maintenance_deleted_total',
       help: 'Events deleted by maintenance sweeps, by operation',
       labelNames: ['operation'],
+      registers: [registry],
+    })
+  : null
+
+export const collectMetricsOutboxCleanupBatches = registry
+  ? new Counter({
+      name: 'outbox_cleanup_batches_total',
+      help: 'Incremental cleanup batches executed by operation',
+      labelNames: ['operation'],
+      registers: [registry],
+    })
+  : null
+
+export const collectMetricsOutboxCleanupContinuations = registry
+  ? new Counter({
+      name: 'outbox_cleanup_continuations_total',
+      help: 'Incremental cleanup continuation jobs scheduled by operation',
+      labelNames: ['operation'],
+      registers: [registry],
+    })
+  : null
+
+export const collectMetricsOutboxOldestPendingAge = registry
+  ? new Gauge({
+      name: 'outbox_oldest_pending_age_seconds',
+      help: 'Age in seconds since the oldest valid PENDING outbox event occurred',
+      registers: [registry],
+    })
+  : null
+
+export const collectMetricsOutboxOldestDueAge = registry
+  ? new Gauge({
+      name: 'outbox_oldest_due_age_seconds',
+      help: 'Age in seconds since the oldest due PENDING outbox event became eligible',
+      registers: [registry],
+    })
+  : null
+
+export const collectMetricsOutboxStuckSendingGauge = registry
+  ? new Gauge({
+      name: 'outbox_stuck_sending_events',
+      help: 'Count of valid SENDING outbox events at or beyond the stuck threshold',
+      registers: [registry],
+    })
+  : null
+
+export const collectMetricsOutboxRecoveryDelay = registry
+  ? new Histogram({
+      name: 'outbox_recovery_delay_seconds',
+      help: 'Seconds from recovery eligibility until confirmed republish by class (pending | stuck)',
+      labelNames: ['class'],
+      buckets: [5, 15, 30, 60, 120, 300, 600, 1_500, 3_600],
+      registers: [registry],
+    })
+  : null
+
+export const collectMetricsOutboxRecoveryCycleDuration = registry
+  ? new Histogram({
+      name: 'outbox_recovery_cycle_duration_seconds',
+      help: 'Duration of each outbox recovery cycle in seconds',
+      buckets: [0.1, 0.5, 1, 2, 5, 10, 20, 30],
+      registers: [registry],
+    })
+  : null
+
+export const collectMetricsOutboxRecoveryEvents = registry
+  ? new Counter({
+      name: 'outbox_recovery_events_total',
+      help: 'Outbox recovery outcomes by class and outcome',
+      labelNames: ['class', 'outcome'],
+      registers: [registry],
+    })
+  : null
+
+export const collectMetricsOutboxRecoveryLastSuccess = registry
+  ? new Gauge({
+      name: 'outbox_recovery_last_success_timestamp_seconds',
+      help: 'Timestamp of the last healthy outbox recovery cycle',
+      registers: [registry],
+    })
+  : null
+
+export const collectMetricsMailChannelPaused = registry
+  ? new Gauge({
+      name: 'mail_channel_paused',
+      help: 'Whether a mail delivery channel is currently paused (1 = paused, 0 = active)',
+      labelNames: ['channel'],
       registers: [registry],
     })
   : null
