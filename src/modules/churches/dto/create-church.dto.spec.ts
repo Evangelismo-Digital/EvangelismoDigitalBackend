@@ -54,29 +54,59 @@ describe('createChurchBodySchema name, address, and metadata', () => {
     expect(
       createChurchBodySchema.parse({
         ...church({ lat: -22.9, lon: -43.1 }),
-        denomination: 'ipb',
-        phone: '(21) 99999-1234',
+        denomination: '  ipb  ',
+        phone: '  (21) 3333-4444  ',
         email: 'Contato@IPB.org.br',
-        website: 'https://ipb.org.br',
+        website: '  http://ipb.org.br  ',
       }),
     ).toMatchObject({
       denomination: 'IPB',
-      phone: '21999991234',
+      phone: '2133334444',
       email: 'contato@ipb.org.br',
+      website: 'http://ipb.org.br',
+    })
+
+    expect(
+      createChurchBodySchema.parse({
+        ...church({ lat: -22.9, lon: -43.1 }),
+        phone: '(21) 99999-1234',
+        website: 'https://ipb.org.br',
+      }),
+    ).toMatchObject({
+      phone: '21999991234',
       website: 'https://ipb.org.br',
     })
   })
 
-  it('rejects invalid phone, email, or non-http website', () => {
-    expect(createChurchBodySchema.safeParse({ ...church({ lat: -22.9, lon: -43.1 }), phone: '123' }).success).toBe(
-      false,
-    )
+  it('rejects invalid phone, email, denomination, or non-http/malformed website with Portuguese messages', () => {
+    const shortPhone = createChurchBodySchema.safeParse({ ...church({ lat: -22.9, lon: -43.1 }), phone: '123456789' })
+    expect(shortPhone.success).toBe(false)
+    expect(shortPhone.error?.issues[0]?.message).toBe('O telefone deve conter entre 10 e 11 dígitos')
+
+    const longPhone = createChurchBodySchema.safeParse({ ...church({ lat: -22.9, lon: -43.1 }), phone: '219999912345' })
+    expect(longPhone.success).toBe(false)
+    expect(longPhone.error?.issues[0]?.message).toBe('O telefone deve conter entre 10 e 11 dígitos')
+
+    const badEmail = createChurchBodySchema.safeParse({ ...church({ lat: -22.9, lon: -43.1 }), email: 'bad-email' })
+    expect(badEmail.success).toBe(false)
+    expect(badEmail.error?.issues[0]?.message).toBe('E-mail inválido')
+
+    const jsWebsite = createChurchBodySchema.safeParse({
+      ...church({ lat: -22.9, lon: -43.1 }),
+      website: 'javascript:alert(1)',
+    })
+    expect(jsWebsite.success).toBe(false)
+    expect(jsWebsite.error?.issues[0]?.message).toBe('O website deve ser uma URL http(s) válida')
+
+    const malformedWebsite = createChurchBodySchema.safeParse({
+      ...church({ lat: -22.9, lon: -43.1 }),
+      website: 'not a url',
+    })
+    expect(malformedWebsite.success).toBe(false)
+    expect(malformedWebsite.error?.issues[0]?.message).toBe('O website deve ser uma URL http(s) válida')
+
     expect(
-      createChurchBodySchema.safeParse({ ...church({ lat: -22.9, lon: -43.1 }), email: 'bad-email' }).success,
-    ).toBe(false)
-    expect(
-      createChurchBodySchema.safeParse({ ...church({ lat: -22.9, lon: -43.1 }), website: 'javascript:alert(1)' })
-        .success,
+      createChurchBodySchema.safeParse({ ...church({ lat: -22.9, lon: -43.1 }), denomination: '   ' }).success,
     ).toBe(false)
   })
 })

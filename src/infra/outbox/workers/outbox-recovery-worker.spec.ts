@@ -90,6 +90,13 @@ import { closeOutboxRecoveryQueue, getOutboxRecoveryQueue } from '@infra/outbox/
 import { computeRecoveryBudget } from '@infra/outbox/jobs/outbox-recovery-backpressure'
 import { computeQuotaResumeAt } from '@infra/outbox/policies/outbox-retry-policy'
 import { buildHttpDispatchError, buildHttpSentMessageInfo } from '@infra/mail/http-mail-helpers'
+import { QUEUE } from '@common/messages/constants/queue/queue'
+import { OUTBOX_CONSTANTS } from '@common/messages/constants/outbox/outbox'
+import { REDIS_CONSTANTS } from '@common/messages/constants/redis/redis'
+import { WORKER_CONSTANTS } from '@common/messages/constants/workers/workers'
+import { attachRedisLogger } from '@infra/redis/connections/redis-bullMQ-connection'
+import { logWorkerErrors } from '@infra/redis/connections/log-worker-errors'
+import { logger } from '@infra/logger'
 import type { IOutboxRepository } from '@infra/outbox/repositories/outbox-repository.interface'
 import type { OutboxProcessor } from '@infra/outbox/jobs/outbox-processor'
 
@@ -102,8 +109,16 @@ describe('OutboxRecoveryWorker, scheduler, queue, and helpers', () => {
   })
 
   it('wires worker adapters (queueInspector, pacing, cursorStore) and delegates job execution to runCycle', async () => {
-    startOutboxRecoveryWorker({} as IOutboxRepository, {} as OutboxProcessor)
-    expect(mockWorkerCtor).toHaveBeenCalledOnce()
+    const worker = startOutboxRecoveryWorker({} as IOutboxRepository, {} as OutboxProcessor)
+    expect(mockWorkerCtor).toHaveBeenCalledExactlyOnceWith(QUEUE.NAMES.OUTBOX_RECOVERY, {
+      connection: expect.anything(),
+      concurrency: WORKER_CONSTANTS.OUTBOX_RECOVERY.CONCURRENCY_LIMIT,
+      lockDuration: WORKER_CONSTANTS.OUTBOX_RECOVERY.LOCK_DURATION_MS,
+      stalledInterval: WORKER_CONSTANTS.OUTBOX_RECOVERY.STALLED_INTERVAL_MS,
+    })
+    expect(attachRedisLogger).toHaveBeenCalledExactlyOnceWith(expect.anything(), 'OutboxRecoveryWorker')
+    expect(logWorkerErrors).toHaveBeenCalledExactlyOnceWith(worker, 'OutboxRecoveryWorker')
+    expect(logger.info).toHaveBeenCalledExactlyOnceWith('Worker dedicado de recuperação da Outbox iniciado.')
     expect(capturedRecoveryDeps).not.toBeNull()
 
     await capturedWorkerProcessor?.()
@@ -111,36 +126,92 @@ describe('OutboxRecoveryWorker, scheduler, queue, and helpers', () => {
 
     const { queueInspector, pacing, cursorStore } = capturedRecoveryDeps!
 
-    // inspectMailQueue healthy + error
-    mockMailQueue.getJobCounts.mockResolvedValueOnce({ waiting: 12, prioritized: 3 })
-    mockMailQueue.isPaused.mockResolvedValueOnce(false)
-    mockMailQueue.getJobs.mockResolvedValueOnce([{ timestamp: Date.now() - 5_000 }])
-    const healthySnap = await queueInspector.inspectMailQueue()
-    expect(healthySnap).toMatchObject({ waitingCount: 15, isPaused: false, healthy: true })
+    // inspectMailQueue healthy (past timestamp, future timestamp, empty readyJobs) + error
+    vi.useFakeTimers({ now: 1_700_000_010_000 })
+    try {
+      mockMailQueue.getJobCounts.mockResolvedValueOnce({ waiting: 12, prioritized: 3 })
+      mockMailQueue.isPaused.mockResolvedValueOnce(false)
+      mockMailQueue.getJobs.mockResolvedValueOnce([{ timestamp: 1_700_000_005_000 }])
+      const healthySnap = await queueInspector.inspectMailQueue()
+      expect(healthySnap).toEqual({
+        waitingCount: 15,
+        oldestReadyAgeMs: 5_000,
+        isPaused: false,
+        healthy: true,
+      })
+      expect(mockMailQueue.getJobCounts).toHaveBeenCalledWith('waiting', 'prioritized')
+      expect(mockMailQueue.getJobs).toHaveBeenCalledWith(['waiting', 'prioritized'], 0, 0, true)
 
-    mockMailQueue.getJobCounts.mockRejectedValueOnce(new Error('redis down'))
-    expect(await queueInspector.inspectMailQueue()).toEqual({
-      waitingCount: 0,
-      oldestReadyAgeMs: 0,
-      isPaused: false,
-      healthy: false,
-    })
+      mockMailQueue.getJobCounts.mockResolvedValueOnce({ waiting: 1, prioritized: 0 })
+      mockMailQueue.isPaused.mockResolvedValueOnce(false)
+      mockMailQueue.getJobs.mockResolvedValueOnce([{ timestamp: 1_700_000_020_000 }])
+      expect(await queueInspector.inspectMailQueue()).toEqual({
+        waitingCount: 1,
+        oldestReadyAgeMs: 0,
+        isPaused: false,
+        healthy: true,
+      })
 
-    // hasLiveJob: live, absent, unknown
-    mockMailQueue.getJob.mockResolvedValueOnce({ getState: async () => 'active' })
-    mockDispatchQueue.getJob.mockResolvedValueOnce(null)
-    expect(await queueInspector.hasLiveJob('ev-1')).toBe('live')
+      mockMailQueue.getJobCounts.mockResolvedValueOnce({ waiting: 0, prioritized: 0 })
+      mockMailQueue.isPaused.mockResolvedValueOnce(false)
+      mockMailQueue.getJobs.mockResolvedValueOnce([])
+      expect(await queueInspector.inspectMailQueue()).toEqual({
+        waitingCount: 0,
+        oldestReadyAgeMs: 0,
+        isPaused: false,
+        healthy: true,
+      })
+
+      const redisDownErr = new Error('redis down')
+      mockMailQueue.getJobCounts.mockRejectedValueOnce(redisDownErr)
+      expect(await queueInspector.inspectMailQueue()).toEqual({
+        waitingCount: 0,
+        oldestReadyAgeMs: 0,
+        isPaused: false,
+        healthy: false,
+      })
+      expect(logger.warn).toHaveBeenCalledWith(
+        { err: redisDownErr },
+        'Leitura inconclusiva da Mail Queue durante recuperação da outbox',
+      )
+
+      // sleep actually waits for the scheduled timer before resolving
+      let slept = false
+      const sleepPromise = pacing.sleep(25).then(() => {
+        slept = true
+      })
+      await Promise.resolve()
+      expect(slept).toBe(false)
+      await vi.advanceTimersByTimeAsync(25)
+      await sleepPromise
+      expect(slept).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+
+    // hasLiveJob: every LIVE_JOB_STATES entry returns 'live', non-live/empty returns 'absent', error returns 'unknown'
+    for (const liveState of ['waiting', 'active', 'delayed', 'prioritized', 'waiting-children']) {
+      mockMailQueue.getJob.mockResolvedValueOnce({ getState: async () => liveState })
+      mockDispatchQueue.getJob.mockResolvedValueOnce(null)
+      expect(await queueInspector.hasLiveJob(`ev-${liveState}`)).toBe('live')
+    }
+
+    mockMailQueue.getJob.mockResolvedValueOnce(null)
+    mockDispatchQueue.getJob.mockResolvedValueOnce({ getState: async () => 'waiting' })
+    expect(await queueInspector.hasLiveJob('ev-dispatch-live')).toBe('live')
 
     mockMailQueue.getJob.mockResolvedValueOnce({ getState: async () => 'completed' })
-    mockDispatchQueue.getJob.mockResolvedValueOnce(null)
+    mockDispatchQueue.getJob.mockResolvedValueOnce({ getState: async () => '' })
     expect(await queueInspector.hasLiveJob('ev-2')).toBe('absent')
 
     mockMailQueue.getJob.mockRejectedValueOnce(new Error('timeout'))
     expect(await queueInspector.hasLiveJob('ev-3')).toBe('unknown')
 
-    // getIdempotencyStatus: completed, processing, none, unknown
+    // getIdempotencyStatus: completed, processing, none, unknown + exact Redis key
+    mockRedisGet.mockClear()
     mockRedisGet.mockResolvedValueOnce('completed')
     expect(await queueInspector.getIdempotencyStatus('ev-1')).toBe('completed')
+    expect(mockRedisGet).toHaveBeenCalledWith(`${REDIS_CONSTANTS.KEYS.IDEMPOTENCY_EMAIL_PREFIX}ev-1`)
     mockRedisGet.mockResolvedValueOnce('processing')
     expect(await queueInspector.getIdempotencyStatus('ev-1')).toBe('processing')
     mockRedisGet.mockResolvedValueOnce(null)
@@ -148,27 +219,60 @@ describe('OutboxRecoveryWorker, scheduler, queue, and helpers', () => {
     mockRedisGet.mockRejectedValueOnce(new Error('err'))
     expect(await queueInspector.getIdempotencyStatus('ev-1')).toBe('unknown')
 
-    // pacing: acquired, busy, error, sleep
+    // pacing: acquired, busy, error + exact Redis SET args
+    mockRedisSet.mockClear()
     mockRedisSet.mockResolvedValueOnce('OK')
     expect(await pacing.tryAcquireSlot(1500)).toBe('acquired')
+    expect(mockRedisSet).toHaveBeenCalledWith(
+      OUTBOX_CONSTANTS.LOCK_KEYS.OUTBOX_RECOVERY_ADMISSION,
+      '1',
+      'PX',
+      1500,
+      'NX',
+    )
     mockRedisSet.mockResolvedValueOnce(null)
     expect(await pacing.tryAcquireSlot(1500)).toBe('busy')
     mockRedisSet.mockRejectedValueOnce(new Error('err'))
     expect(await pacing.tryAcquireSlot(1500)).toBe('error')
-    await pacing.sleep(1)
 
-    // cursorStore: pending + stuck + del + error
+    // cursorStore: pending and stuck entries, integer and boundary validation, del vs set, error handling
+    mockRedisGet.mockClear()
     mockRedisGet.mockResolvedValueOnce('42')
     expect(await cursorStore.get('pending')).toBe(42)
+    expect(mockRedisGet).toHaveBeenLastCalledWith(OUTBOX_CONSTANTS.LOCK_KEYS.OUTBOX_RECOVERY_PENDING_CURSOR)
+
+    mockRedisGet.mockResolvedValueOnce('0')
+    expect(await cursorStore.get('stuck')).toBeUndefined()
+    expect(mockRedisGet).toHaveBeenLastCalledWith(OUTBOX_CONSTANTS.LOCK_KEYS.OUTBOX_RECOVERY_STUCK_CURSOR)
+
+    mockRedisGet.mockResolvedValueOnce('-5')
+    expect(await cursorStore.get('pending')).toBeUndefined()
+
+    mockRedisGet.mockResolvedValueOnce('1.5')
+    expect(await cursorStore.get('pending')).toBeUndefined()
+
     mockRedisGet.mockResolvedValueOnce('not-a-num')
     expect(await cursorStore.get('stuck')).toBeUndefined()
+
     mockRedisGet.mockRejectedValueOnce(new Error('err'))
     expect(await cursorStore.get('pending')).toBeUndefined()
 
+    mockRedisSet.mockClear()
+    mockRedisDel.mockClear()
     await cursorStore.set('pending', 99)
-    expect(mockRedisSet).toHaveBeenCalled()
+    expect(mockRedisSet).toHaveBeenCalledExactlyOnceWith(
+      OUTBOX_CONSTANTS.LOCK_KEYS.OUTBOX_RECOVERY_PENDING_CURSOR,
+      '99',
+      'EX',
+      300,
+    )
+    expect(mockRedisDel).not.toHaveBeenCalled()
+
+    mockRedisSet.mockClear()
     await cursorStore.set('stuck', undefined)
-    expect(mockRedisDel).toHaveBeenCalled()
+    expect(mockRedisDel).toHaveBeenCalledExactlyOnceWith(OUTBOX_CONSTANTS.LOCK_KEYS.OUTBOX_RECOVERY_STUCK_CURSOR)
+    expect(mockRedisSet).not.toHaveBeenCalled()
+
     mockRedisSet.mockRejectedValueOnce(new Error('err'))
     await expect(cursorStore.set('pending', 100)).resolves.toBeUndefined()
   })

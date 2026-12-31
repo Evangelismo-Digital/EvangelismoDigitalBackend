@@ -217,6 +217,7 @@ export default defineConfig(({ mode }) => {
               'modules/analytics/presenters/**/*.spec.ts',
               'modules/churches/controllers/**/*.spec.ts',
               'modules/churches/presenters/**/*.spec.ts',
+              'modules/webhooks/controllers/**/*.spec.ts',
             ],
             exclude: ['**/*.e2e.spec.ts', '**/*.acceptance.spec.mts', '**/*.integration.spec.ts'],
           },

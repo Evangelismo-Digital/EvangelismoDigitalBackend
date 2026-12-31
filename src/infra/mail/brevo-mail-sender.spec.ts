@@ -2,6 +2,8 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { CircuitState } from 'cockatiel'
 import { BrevoMailSender, BrevoMailSenderConfig } from './brevo-mail-sender'
 import { isPermanentSmtpError } from './workers/mail-worker'
+import { logger } from '@infra/logger'
+import { EMAIL_LOGS } from '@common/messages/constants/email/email'
 
 const BASE_CONFIG: BrevoMailSenderConfig = {
   apiKey: 'test-brevo-key',
@@ -66,6 +68,28 @@ describe('BrevoMailSender', () => {
     expect(info.messageId).toBe('<brevo-123@smtp>')
     expect(info.accepted).toEqual(['visitante@example.com'])
     expect(info.rejected).toEqual([])
+    expect(info.response).toBe('201 Brevo')
+    expect(sender.circuitState).toBeNull()
+  })
+
+  it('trims one or more trailing slashes from apiBaseUrl before appending /v3/smtp/email', async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse(201, { messageId: '<slash-1>' }))
+      .mockResolvedValueOnce(jsonResponse(201, { messageId: '<slash-2>' }))
+      .mockResolvedValueOnce(jsonResponse(201, { messageId: '<slash-3>' }))
+
+    const singleSlash = new BrevoMailSender({ ...BASE_CONFIG, apiBaseUrl: 'https://api.brevo.com/' }, fetchMock)
+    await singleSlash.send(SAMPLE_REQUEST)
+    expect(fetchMock.mock.calls[0][0]).toBe('https://api.brevo.com/v3/smtp/email')
+
+    const multiSlash = new BrevoMailSender({ ...BASE_CONFIG, apiBaseUrl: 'https://api.brevo.com///' }, fetchMock)
+    await multiSlash.send(SAMPLE_REQUEST)
+    expect(fetchMock.mock.calls[1][0]).toBe('https://api.brevo.com/v3/smtp/email')
+
+    const onlySlashes = new BrevoMailSender({ ...BASE_CONFIG, apiBaseUrl: '///' }, fetchMock)
+    await onlySlashes.send(SAMPLE_REQUEST)
+    expect(fetchMock.mock.calls[2][0]).toBe('/v3/smtp/email')
   })
 
   it('sanitizes multiline or padded subjects into a single trimmed line before sending to Brevo', async () => {
@@ -100,6 +124,7 @@ describe('BrevoMailSender', () => {
     const error = await sender.send(SAMPLE_REQUEST).catch((err: unknown) => err)
 
     expect(error).toBeInstanceOf(Error)
+    expect((error as Error).message).toBe(`Brevo API HTTP ${status}: Invalid email`)
     expect(isPermanentSmtpError(error)).toBe(true)
   })
 
@@ -163,7 +188,8 @@ describe('BrevoMailSender', () => {
     expect(fetchMock).toHaveBeenCalledTimes(3)
   })
 
-  it('opens the circuit breaker after consecutive transient failures and fails fast while open', async () => {
+  it('opens the circuit breaker after consecutive transient failures, logs warning, and fails fast while open', async () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {})
     const fetchMock = vi
       .fn<typeof fetch>()
       .mockImplementation(() => Promise.resolve(jsonResponse(503, { message: 'Down' })))
@@ -185,6 +211,7 @@ describe('BrevoMailSender', () => {
     await expect(sender.send(SAMPLE_REQUEST)).rejects.toThrow()
 
     expect(sender.circuitState).toBe(CircuitState.Open)
+    expect(warnSpy).toHaveBeenCalledWith(EMAIL_LOGS.BREVO_CIRCUIT_OPENED)
 
     // Third call fails fast without hitting fetch
     await expect(sender.send(SAMPLE_REQUEST)).rejects.toThrow()

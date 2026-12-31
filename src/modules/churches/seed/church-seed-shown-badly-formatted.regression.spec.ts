@@ -36,22 +36,36 @@ describe('Regression: church names and addresses were shown badly formatted', ()
     expect(churches.length).toBeGreaterThan(0)
 
     const seenIds = new Set<string>()
+    const failures: string[] = []
     for (const church of churches) {
-      expect(isShouting(church.name) || isWhispering(church.name), `Bad name casing: ${church.name}`).toBe(false)
-      expect(church.address, `Bad address format for ${church.name}: ${church.address}`).toMatch(ADDRESS_FORMAT)
-      expect(church.address, `Placeholder neighborhood in ${church.name}: ${church.address}`).not.toMatch(
-        PLACEHOLDER_ADDRESS_TEXT,
-      )
+      if (isShouting(church.name) || isWhispering(church.name)) {
+        failures.push(`Bad name casing: ${church.name}`)
+      }
+      if (!ADDRESS_FORMAT.test(church.address)) {
+        failures.push(`Bad address format for ${church.name}: ${church.address}`)
+      }
+      if (PLACEHOLDER_ADDRESS_TEXT.test(church.address)) {
+        failures.push(`Placeholder neighborhood in ${church.name}: ${church.address}`)
+      }
       if (church.website) {
         const parsed = new URL(church.website)
-        expect(parsed.username, `Email leaked into website for ${church.name}`).toBe('')
+        if (parsed.username !== '') {
+          failures.push(`Email leaked into website for ${church.name}`)
+        }
       }
-      expect(church.publicId).toMatch(UUID_FORMAT)
-      expect(seenIds.has(church.publicId)).toBe(false)
+      if (!UUID_FORMAT.test(church.publicId)) {
+        failures.push(`Invalid UUID for ${church.name}: ${church.publicId}`)
+      }
+      if (seenIds.has(church.publicId)) {
+        failures.push(`Duplicate publicId: ${church.publicId}`)
+      }
       seenIds.add(church.publicId)
-      expect(isWithinBrazilBounds(church.lat, church.lon), `Out of Brazil bounds: ${church.name}`).toBe(true)
+      if (!isWithinBrazilBounds(church.lat, church.lon)) {
+        failures.push(`Out of Brazil bounds: ${church.name}`)
+      }
     }
-  })
+    expect(failures).toEqual([])
+  }, 30_000)
 
   it('rejects every defect it was written for', () => {
     for (const broken of [

@@ -55,18 +55,48 @@ describe('CloudflareWorkerMailSender', () => {
     })
     expect(info.messageId).toBe('<cf-123@apologetia.com.br>')
     expect(info.accepted).toEqual(['equipe@apologetia.com.br'])
+    expect(info.response).toBe('200 CloudflareWorker')
+    expect(info.envelope).toEqual({
+      from: 'equipe@apologetia.com.br',
+      to: ['equipe@apologetia.com.br'],
+    })
   })
 
-  it('fails permanently when secret is missing so BullMQ does not burn retries on misconfiguration', async () => {
-    const fetchMock = vi.fn<typeof fetch>()
-    const sender = new CloudflareWorkerMailSender({ ...BASE_CONFIG, secret: '' }, fetchMock)
+  it('trims surrounding whitespace from secret and omits replyTo when not provided', async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse(200, { success: true, messageId: '<cf-trim@apologetia.com.br>' }))
+    const sender = new CloudflareWorkerMailSender({ ...BASE_CONFIG, secret: '  trimmed-secret  ' }, fetchMock)
 
-    const error = await sender.send(SAMPLE_REQUEST).catch((err: unknown) => err)
+    await sender.send({ ...SAMPLE_REQUEST, replyTo: undefined })
 
-    expect(error).toBeInstanceOf(Error)
-    expect(isPermanentSmtpError(error)).toBe(true)
-    expect(fetchMock).not.toHaveBeenCalled()
+    const [, init] = fetchMock.mock.calls[0]
+    expect(init?.headers).toEqual({
+      'X-Notify-Secret': 'trimmed-secret',
+      'content-type': 'application/json',
+      accept: 'application/json',
+    })
+    expect(JSON.parse(String(init?.body))).toEqual({
+      subject: 'Busca de igreja - CEP 24020-085',
+      html: '<p>Nova busca de igreja</p>',
+      text: 'Nova busca de igreja - CEP 24020-085',
+    })
   })
+
+  it.each([undefined, '', '   '])(
+    'fails permanently when secret is %j so BullMQ does not burn retries on misconfiguration',
+    async (secret) => {
+      const fetchMock = vi.fn<typeof fetch>()
+      const sender = new CloudflareWorkerMailSender({ ...BASE_CONFIG, secret }, fetchMock)
+
+      const error = await sender.send(SAMPLE_REQUEST).catch((err: unknown) => err)
+
+      expect(error).toBeInstanceOf(Error)
+      expect((error as Error).message).toBe('CLOUDFLARE_EMAIL_NOTIFY_SECRET is not configured')
+      expect(isPermanentSmtpError(error)).toBe(true)
+      expect(fetchMock).not.toHaveBeenCalled()
+    },
+  )
 
   it.each([400, 401, 403, 404])('marks HTTP %i from Worker relay as permanent', async (status) => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(jsonResponse(status, { message: 'Unauthorized' }))
@@ -75,6 +105,7 @@ describe('CloudflareWorkerMailSender', () => {
     const error = await sender.send(SAMPLE_REQUEST).catch((err: unknown) => err)
 
     expect(error).toBeInstanceOf(Error)
+    expect((error as Error).message).toBe(`Cloudflare Email Worker HTTP ${status}: Unauthorized`)
     expect(isPermanentSmtpError(error)).toBe(true)
   })
 
@@ -85,6 +116,7 @@ describe('CloudflareWorkerMailSender', () => {
     const error = await sender.send(SAMPLE_REQUEST).catch((err: unknown) => err)
 
     expect(error).toBeInstanceOf(Error)
+    expect((error as Error).message).toBe(`Cloudflare Email Worker HTTP ${status}: Worker busy`)
     expect(isPermanentSmtpError(error)).toBe(false)
   })
 })

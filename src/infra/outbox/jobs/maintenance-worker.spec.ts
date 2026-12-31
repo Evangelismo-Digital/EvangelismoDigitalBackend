@@ -23,6 +23,7 @@ vi.mock('@infra/metrics/outbox-metrics', () => ({
 const mockWorkerConstructor = vi.fn()
 const mockWorkerOn = vi.fn()
 const mockAttachRedisLogger = vi.fn()
+const mockLogWorkerErrors = vi.fn()
 
 vi.mock('@infra/redis/clients/clients', () => ({
   createWorkerConnection: vi.fn().mockReturnValue({}),
@@ -30,6 +31,10 @@ vi.mock('@infra/redis/clients/clients', () => ({
 
 vi.mock('@infra/redis/connections/redis-bullMQ-connection', () => ({
   attachRedisLogger: (...args: unknown[]) => mockAttachRedisLogger(...args),
+}))
+
+vi.mock('@infra/redis/connections/log-worker-errors', () => ({
+  logWorkerErrors: (...args: unknown[]) => mockLogWorkerErrors(...args),
 }))
 
 vi.mock('bullmq', async (importOriginal) => {
@@ -177,9 +182,46 @@ describe('createMaintenanceJobProcessor', () => {
     })
 
     await process(lastAttempt(QUEUE.JOBS.RETENTION_PURGE))
-    vi.useRealTimers()
 
     expect(mockLastSuccessSet.mock.calls).toEqual([[{ phase: 'reset_links_cleanup' }, 1_798_264_800]])
+
+    mockLastSuccessSet.mockClear()
+    deps.maintenance.purgeFailedEvents.mockResolvedValueOnce({
+      acquired: true,
+      completed: false,
+      deleted: 500,
+      batches: 1,
+      continued: true,
+    })
+    await process(makeJob(QUEUE.JOBS.FAILED_JOBS_CLEANUP))
+    expect(mockLastSuccessSet).not.toHaveBeenCalled()
+
+    deps.maintenance.purgeFailedEvents.mockResolvedValueOnce({
+      acquired: false,
+      completed: true,
+      deleted: 0,
+      batches: 0,
+      continued: false,
+    })
+    await process(makeJob(QUEUE.JOBS.FAILED_JOBS_CLEANUP))
+    expect(mockLastSuccessSet).not.toHaveBeenCalled()
+
+    deps.maintenance.purgeFailedEvents.mockResolvedValueOnce({
+      acquired: true,
+      completed: true,
+      deleted: 10,
+      batches: 1,
+      continued: false,
+    })
+    await process(makeJob(QUEUE.JOBS.FAILED_JOBS_CLEANUP))
+    expect(mockLastSuccessSet).toHaveBeenCalledExactlyOnceWith({ phase: 'failed_jobs_cleanup' }, 1_798_264_800)
+
+    mockLastSuccessSet.mockClear()
+    deps.analyticsRetention.purgeExpiredData.mockResolvedValueOnce(null as unknown as void)
+    await process(makeJob(QUEUE.JOBS.ANALYTICS_RETENTION))
+    expect(mockLastSuccessSet).toHaveBeenCalledExactlyOnceWith({ phase: 'analytics_retention' }, 1_798_264_800)
+
+    vi.useRealTimers()
   })
 
   describe('varredura de 5 minutos (expiry + marketing, sem five_min_pending)', () => {
@@ -196,16 +238,23 @@ describe('createMaintenanceJobProcessor', () => {
       )
       expect(mockRunsInc).toHaveBeenCalledWith({ phase: 'five_min_sweep' })
       expect(mockRunsInc).toHaveBeenCalledWith({ phase: 'marketing_recovery' })
+      expect(logger.info).not.toHaveBeenCalled()
     })
 
     it('still runs expiry sweep when marketing recovery fails', async () => {
-      const marketing = { sweep: vi.fn().mockRejectedValue(new Error('db down')), eraseFinished: vi.fn() }
+      const failure = new Error('db down')
+      const marketing = { sweep: vi.fn().mockRejectedValue(failure), eraseFinished: vi.fn() }
       const withMarketing = createMaintenanceJobProcessor({ ...deps, marketing } as unknown as MaintenanceDeps)
 
       await withMarketing(lastAttempt(QUEUE.JOBS.FIVE_MIN_SWEEP))
 
       expect(deps.maintenance.sweepExpiredEvents).toHaveBeenCalledOnce()
       expect(mockFailuresInc).toHaveBeenCalledExactlyOnceWith({ phase: 'marketing_recovery', outcome: 'exhausted' })
+      expect(logger.error).toHaveBeenCalledExactlyOnceWith(
+        { error: failure },
+        'Falha na recuperação de inscrições de marketing',
+      )
+      expect(mockCaptureError).toHaveBeenCalledExactlyOnceWith(failure, { phase: 'marketing_recovery' })
     })
   })
 
@@ -241,6 +290,43 @@ describe('createMaintenanceJobProcessor', () => {
       expect(deps.maintenance.purgeOldEvents).not.toHaveBeenCalled()
     })
 
+    it('continuação sem data (undefined) extrai opções indefinidas sem lançar', async () => {
+      await process(makeJob(QUEUE.JOBS.FAILED_JOBS_CLEANUP, 0, ATTEMPTS, undefined as unknown as IMaintenanceJobData))
+
+      expect(deps.maintenance.purgeFailedEvents).toHaveBeenCalledWith(undefined, {
+        cutoff: undefined,
+        roundId: undefined,
+        sequence: undefined,
+      })
+    })
+
+    it('EXPIRY_SWEEP_CONTINUATION executa sweepExpiredEvents com opções preservadas e reporta falha com phase five_min_sweep', async () => {
+      const cutoffIso = '2026-12-30T12:00:00.000Z'
+      await process(
+        makeJob(QUEUE.JOBS.EXPIRY_SWEEP_CONTINUATION, 0, ATTEMPTS, {
+          cutoffIso,
+          roundId: '20261230120000',
+          sequence: 3,
+        }),
+      )
+
+      expect(deps.maintenance.sweepExpiredEvents).toHaveBeenCalledExactlyOnceWith({
+        cutoff: new Date(cutoffIso),
+        roundId: '20261230120000',
+        sequence: 3,
+      })
+      expect(mockRunsInc).toHaveBeenCalledWith({ phase: 'five_min_sweep' })
+      expect(mockLastSuccessSet).toHaveBeenCalledWith({ phase: 'five_min_sweep' }, expect.any(Number))
+
+      const sweepErr = new Error('expiry continuation failed')
+      deps.maintenance.sweepExpiredEvents.mockRejectedValueOnce(sweepErr)
+      await process(lastAttempt(QUEUE.JOBS.EXPIRY_SWEEP_CONTINUATION))
+
+      expect(mockFailuresInc).toHaveBeenCalledWith({ phase: 'five_min_sweep', outcome: 'exhausted' })
+      expect(logger.error).toHaveBeenCalledWith({ error: sweepErr }, OUTBOX_LOGS.FIVE_MIN_SWEEP_EXPIRY_ERROR)
+      expect(mockCaptureError).toHaveBeenCalledWith(sweepErr)
+    })
+
     it('na última tentativa, a falha de analytics captura sem contexto extra', async () => {
       const purgeError = new Error('falha na retenção de analytics')
       deps.analyticsRetention.purgeExpiredData.mockRejectedValue(purgeError)
@@ -254,22 +340,43 @@ describe('createMaintenanceJobProcessor', () => {
   })
 
   describe('política de falha do BullMQ', () => {
-    it('duas fases falhando numa tentativa retentável sobem como AggregateError', async () => {
+    it('duas fases falhando numa tentativa retentável sobem como AggregateError e logam retrying com attempt correto', async () => {
       const err1 = new Error('falha 1')
       const err2 = new Error('falha 2')
       deps.maintenance.purgeOldEvents.mockRejectedValue(err1)
       deps.loginData.eraseOldLoginRecords.mockRejectedValue(err2)
 
-      await expect(process(makeJob(QUEUE.JOBS.RETENTION_PURGE, 0))).rejects.toMatchObject({
+      await expect(process(makeJob(QUEUE.JOBS.RETENTION_PURGE, 1, ATTEMPTS))).rejects.toMatchObject({
         errors: [err1, err2],
       })
+
+      expect(mockFailuresInc).toHaveBeenCalledWith({ phase: 'retention_purge', outcome: 'retrying' })
+      expect(mockFailuresInc).toHaveBeenCalledWith({ phase: 'login_records_purge', outcome: 'retrying' })
+      expect(logger.warn).toHaveBeenCalledWith(
+        { error: err1, phase: 'retention_purge', attempt: 2 },
+        OUTBOX_LOGS.MAINTENANCE_PHASE_RETRYING,
+      )
+      expect(logger.warn).toHaveBeenCalledWith(
+        { error: err2, phase: 'login_records_purge', attempt: 2 },
+        OUTBOX_LOGS.MAINTENANCE_PHASE_RETRYING,
+      )
+      expect(logger.error).not.toHaveBeenCalled()
+      expect(mockCaptureError).not.toHaveBeenCalled()
     })
 
-    it('uma única falha sobe como ela mesma', async () => {
+    it('uma única falha sobe como ela mesma e registra métrica e warn de retrying', async () => {
       const single = new Error('só uma falhou')
       deps.maintenance.sweepExpiredEvents.mockRejectedValue(single)
 
-      await expect(process(makeJob(QUEUE.JOBS.FIVE_MIN_SWEEP, 0))).rejects.toBe(single)
+      await expect(process(makeJob(QUEUE.JOBS.FIVE_MIN_SWEEP, 0, ATTEMPTS))).rejects.toBe(single)
+
+      expect(mockFailuresInc).toHaveBeenCalledExactlyOnceWith({ phase: 'five_min_sweep', outcome: 'retrying' })
+      expect(logger.warn).toHaveBeenCalledExactlyOnceWith(
+        { error: single, phase: 'five_min_sweep', attempt: 1 },
+        OUTBOX_LOGS.MAINTENANCE_PHASE_RETRYING,
+      )
+      expect(logger.error).not.toHaveBeenCalled()
+      expect(mockCaptureError).not.toHaveBeenCalled()
     })
 
     it('job desconhecido loga warn e retorna sem lançar', async () => {
@@ -293,6 +400,7 @@ describe('startMaintenanceWorker', () => {
     const worker = startMaintenanceWorker(deps as unknown as MaintenanceDeps)
 
     expect(mockAttachRedisLogger).toHaveBeenCalledWith(expect.anything(), 'MaintenanceWorker')
+    expect(mockLogWorkerErrors).toHaveBeenCalledWith(worker, 'MaintenanceWorker')
     expect(mockWorkerConstructor).toHaveBeenCalledWith(
       QUEUE.NAMES.MAINTENANCE,
       expect.any(Function),
