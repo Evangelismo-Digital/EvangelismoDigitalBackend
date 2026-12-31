@@ -23,7 +23,7 @@ CREATE TABLE "mail_channel_control" (
   "paused_until" TIMESTAMP(3),
   "pause_reason" TEXT,
   "consecutive_failures" INTEGER NOT NULL DEFAULT 0,
-  "updated_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  "updated_at" TIMESTAMP(3) NOT NULL,
 
   CONSTRAINT "mail_channel_control_pkey" PRIMARY KEY ("channel")
 );

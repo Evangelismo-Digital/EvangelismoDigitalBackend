@@ -5,7 +5,7 @@ CREATE TABLE "email_suppressions" (
   "reason" TEXT NOT NULL,
   "source_event_id" TEXT,
   "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  "updated_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  "updated_at" TIMESTAMP(3) NOT NULL,
 
   CONSTRAINT "email_suppressions_pkey" PRIMARY KEY ("id")
 );
