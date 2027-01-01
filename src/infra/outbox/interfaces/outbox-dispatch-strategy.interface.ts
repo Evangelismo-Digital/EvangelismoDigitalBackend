@@ -5,7 +5,7 @@ import { Result } from '@common/utils/result'
 import { AppError } from '@common/errors/app-error'
 
 export interface IOutboxDispatchPlan {
-  emails: IMailJobData[]
+  email: IMailJobData
   /** Opções de job por tipo de evento; ausente = defaults da fila. */
   jobOptions?: JobsOptions
 }

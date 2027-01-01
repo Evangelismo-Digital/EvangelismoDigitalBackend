@@ -26,6 +26,7 @@ const renew = vi.fn()
 function passThroughLock() {
   lockMock.mockImplementation(async (params: { work: (r: () => Promise<void>) => Promise<void> }) => {
     await params.work(renew)
+    return true
   })
 }
 
@@ -113,11 +114,28 @@ describe('AnalyticsRetention — success', () => {
     expect(repository.visitors).toHaveLength(0)
   })
 
-  it('does nothing when there is nothing to purge', async () => {
-    await retention.purgeExpiredData()
+  it('does nothing when there is nothing to purge, and that is a completed run', async () => {
+    expect(await retention.purgeExpiredData()).toEqual({ completed: true })
 
     expect(repository.visitors).toHaveLength(0)
   })
+})
+
+describe('AnalyticsRetention — what counts as done', () => {
+  it('is not done when another worker holds the lock', async () => {
+    lockMock.mockResolvedValue(false)
+
+    expect(await retention.purgeExpiredData()).toEqual({ completed: false })
+  })
+
+  it.each(['purgeEventsOlderThan', 'purgeSessionsOlderThan', 'purgeVisitorsInactiveSince'] as const)(
+    'is not done while %s still has rows to erase',
+    async (purge) => {
+      vi.spyOn(repository, purge).mockResolvedValue(ok(1))
+
+      expect(await retention.purgeExpiredData()).toEqual({ completed: false })
+    },
+  )
 })
 
 describe('AnalyticsRetention — failure handling', () => {

@@ -95,7 +95,7 @@ tests:
         values: '0x4 360x20'
       - series: 'outbox_stuck_sending_events{job="fastify-worker",instance="a"}'
         values: '0x25'
-      - series: 'mail_channel_paused{job="fastify-worker",instance="a",channel="brevo"}'
+      - series: 'mail_channel_paused{job="fastify-worker",instance="a",channel="brevo",reason="QUOTA_EXCEEDED"}'
         values: '1x20'
     alert_rule_test:
       - eval_time: 1m
@@ -123,5 +123,97 @@ tests:
         exp_alerts:
           - exp_labels: { severity: warning, channel: brevo }
             exp_annotations:
-              summary: 'Canal de e-mail "brevo" pausado por cota ou indisponibilidade'
-              description: 'O canal brevo está pausado em MailChannelControl; envios válidos aguardam a retomada automática sem queimar tentativas.'
+              summary: 'Canal de e-mail "brevo" pausado: cota esgotada'
+              description: 'Os e-mails deste canal esperam, sem gastar tentativas, e voltam sozinhos quando a cota renovar. Redefinições de senha vencem antes disso (veja PasswordResetLost).'
+
+  - name: the first e-mail that fails for good, or reset that is lost, alerts on its own
+    interval: 1m
+    input_series:
+      # As the worker publishes them: at 0 since it started, then a single event.
+      - series: 'outbox_events_marked_as_terminal_fail_total{job="fastify-worker",instance="a",reason="PROVIDER_PERMANENT"}'
+        values: '0x9 1x20'
+      - series: 'outbox_events_marked_as_terminal_fail_total{job="fastify-worker",instance="a",reason="PAYLOAD_INVALID"}'
+        values: '0x30'
+      - series: 'outbox_events_expired_total{job="fastify-worker",instance="a",reason="channel_paused"}'
+        values: '0x9 1x20'
+      - series: 'outbox_events_expired_total{job="fastify-worker",instance="a",reason="too_late"}'
+        values: '0x30'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: OutboxTerminalFailure
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: OutboxTerminalFailure
+        exp_alerts:
+          - exp_labels: { severity: warning, job: fastify-worker, instance: a, reason: PROVIDER_PERMANENT }
+            exp_annotations:
+              summary: 'Um e-mail não foi entregue e não será mais tentado (PROVIDER_PERMANENT)'
+              description: 'PROVIDER_PERMANENT: o provedor recusou. TRANSIENT_EXHAUSTED: falhou em todos os ciclos. PAYLOAD_INVALID: defeito nosso. Veja quais com "outbox:triage list" e, corrigida a causa, use "retry". São apagados após 7 dias.'
+      - eval_time: 9m
+        alertname: PasswordResetLost
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: PasswordResetLost
+        exp_alerts:
+          - exp_labels: { severity: critical, reason: channel_paused }
+            exp_annotations:
+              summary: 'Redefinição de senha venceu sem ser enviada (channel_paused)'
+              description: 'Alguém pediu para redefinir a senha e não recebeu o e-mail. channel_paused: a Brevo está pausada (cota ou credencial). too_late: o worker ficou parado por mais tempo que a validade do link.'
+
+  - name: refused credentials are told apart from a quota that ends by itself
+    interval: 30s
+    input_series:
+      - series: 'mail_channel_paused{job="fastify-worker",instance="a",channel="brevo",reason="CREDENTIALS_REFUSED"}'
+        values: '0x3 1x20'
+      - series: 'mail_channel_paused{job="fastify-worker",instance="a",channel="brevo",reason="QUOTA_EXCEEDED"}'
+        values: '0x25'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: MailChannelCredentialsRefused
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: MailChannelCredentialsRefused
+        exp_alerts:
+          - exp_labels: { severity: critical, channel: brevo }
+            exp_annotations:
+              summary: 'Canal de e-mail "brevo" parado: credencial ou configuração recusada'
+              description: 'Nenhum e-mail sai por este canal até alguém corrigir. Brevo: confira BREVO_API_KEY e se o IP do servidor está autorizado. Cloudflare: CLOUDFLARE_EMAIL_NOTIFY_SECRET e os segredos do worker. Nada se perde: a cada 15 minutos um e-mail é tentado e, aceito, o canal reabre sozinho.'
+      - eval_time: 8m
+        alertname: MailChannelPaused
+        exp_alerts: []
+
+  - name: an e-mail provider that does not answer alerts, and one that refuses most e-mails too
+    interval: 1m
+    input_series:
+      - series: 'emails_failed_total{job="fastify-worker",instance="a",error_type="no_answer"}'
+        values: '0+1x30'
+      - series: 'emails_failed_total{job="fastify-worker",instance="b",error_type="provider"}'
+        values: '0+1x30'
+      - series: 'emails_sent_total{job="fastify-worker",instance="b"}'
+        values: '0+1x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: EmailInfraFailure
+        exp_alerts:
+          - exp_labels: { severity: warning, job: fastify-worker, instance: a, error_type: no_answer }
+            exp_annotations:
+              summary: 'Provedor de e-mail sem responder'
+              description: 'Tentativas de envio terminaram sem resposta (rede, tempo esgotado ou circuito aberto) nos últimos 15 minutos.'
+      - eval_time: 25m
+        alertname: SmtpDispatchFailure
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: 'Mais de 20% dos envios de e-mail recusados pelo provedor'
+              description: 'A Brevo ou o worker da Cloudflare respondeu com erro a mais de 20% das tentativas em 15 minutos. O motivo está nos logs do worker ("Falha ao enviar o e-mail").'
+
+  - name: a cleanup that never finished alerts only after the start had time to run it
+    interval: 1m
+    start_timestamp: 2026-12-31T12:00:00Z
+    input_series:
+      - series: 'maintenance_phase_last_success_timestamp_seconds{job="fastify-worker",instance="a",phase="analytics_retention"}'
+        values: '0x60'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: MaintenanceCleanupOverdue
+        exp_alerts: []

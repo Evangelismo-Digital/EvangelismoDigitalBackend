@@ -2,38 +2,67 @@ import { prisma } from '@infra/database/prisma'
 import { err, ok, Result } from '@common/utils/result'
 import { AppError } from '@common/errors/app-error'
 import { DatabaseQueryError } from '@common/errors/infrastructure/database-query-error'
-import type { IEmailSuppressionRepository, SuppressionReason } from './email-suppression-repository.interface'
-
-function normalizeEmail(email: string): string {
-  return email.trim().toLowerCase()
-}
+import {
+  type EmailSuppressionEntry,
+  type IEmailSuppressionRepository,
+  isComplaint,
+  normalizeEmail,
+  type SuppressionReason,
+} from './email-suppression-repository.interface'
 
 export class PrismaEmailSuppressionRepository implements IEmailSuppressionRepository {
-  async isSuppressed(email: string): Promise<Result<boolean, AppError>> {
-    try {
+  async findReason(email: string): Promise<Result<SuppressionReason | null, AppError>> {
+    return this.run(async () => {
       const found = await prisma.emailSuppression.findUnique({
         where: { email: normalizeEmail(email) },
-        select: { id: true },
+        select: { reason: true },
       })
-      return ok(found !== null)
-    } catch (error) {
-      return err(new DatabaseQueryError(error))
-    }
+      return (found?.reason ?? null) as SuppressionReason | null
+    })
   }
 
   async upsertSuppression(
-    email: string,
+    address: string,
     reason: SuppressionReason,
     sourceEventId?: string,
   ): Promise<Result<void, AppError>> {
-    try {
-      const normalized = normalizeEmail(email)
-      await prisma.emailSuppression.upsert({
-        where: { email: normalized },
-        create: { email: normalized, reason, sourceEventId: sourceEventId ?? null },
-        update: { reason, ...(sourceEventId ? { sourceEventId } : {}) },
+    const email = normalizeEmail(address)
+
+    return this.run(async () => {
+      const created = await prisma.emailSuppression.createMany({
+        data: { email, reason, sourceEventId: sourceEventId ?? null },
+        skipDuplicates: true,
       })
-      return ok(undefined)
+      if (created.count === 1) return
+
+      await prisma.emailSuppression.updateMany({
+        where: { email, ...(isComplaint(reason) ? { reason: { in: ['SPAM', 'BLOCKED'] } } : {}) },
+        data: { reason, ...(sourceEventId ? { sourceEventId } : {}) },
+      })
+    })
+  }
+
+  async list(limit: number): Promise<Result<EmailSuppressionEntry[], AppError>> {
+    return this.run(async () => {
+      const rows = await prisma.emailSuppression.findMany({
+        select: { email: true, reason: true, createdAt: true },
+        orderBy: { createdAt: 'desc' },
+        take: limit,
+      })
+      return rows as EmailSuppressionEntry[]
+    })
+  }
+
+  async remove(email: string): Promise<Result<boolean, AppError>> {
+    return this.run(async () => {
+      const { count } = await prisma.emailSuppression.deleteMany({ where: { email: normalizeEmail(email) } })
+      return count === 1
+    })
+  }
+
+  private async run<T>(query: () => Promise<T>): Promise<Result<T, AppError>> {
+    try {
+      return ok(await query())
     } catch (error) {
       return err(new DatabaseQueryError(error))
     }

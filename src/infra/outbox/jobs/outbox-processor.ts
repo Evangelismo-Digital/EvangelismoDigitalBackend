@@ -1,8 +1,7 @@
-import { OUTBOX_CONSTANTS, OUTBOX_CONSTANTS as OUTBOX_CFG } from '@common/messages/constants/outbox/outbox'
+import { OUTBOX_CONSTANTS } from '@common/messages/constants/outbox/outbox'
 import { QUEUE } from '@common/messages/constants/queue/queue'
 import { logger } from '@infra/logger'
 import { getMailQueue } from '@infra/mail/queue/mail-queue'
-import { withDistributedLock } from '@infra/distributed-lock/with-distributed-lock'
 import { OutboxDispatchStrategyRegistry } from './outbox-dispatch-strategy-registry'
 import { isErr } from '@common/utils/result'
 import {
@@ -10,32 +9,32 @@ import {
   IOutboxEvent,
   IOutboxEventStatus,
 } from '@infra/outbox/repositories/outbox-repository.interface'
-import { IMailJobData } from '@infra/mail/interfaces/mail-job-data.interface'
 import { OUTBOX_LOGS } from '@common/messages/constants/logs/outbox'
-import { captureError } from '@infra/sentry/capture'
-import { computeOutboxNextAttemptAt, OUTBOX_ERROR_CODES } from '@infra/outbox/policies/outbox-retry-policy'
-import {
-  markTerminalFailedSafely,
-  resolveRecipientKey,
-  revertToPendingSafely,
-} from '@infra/mail/workers/mail-batch-outcome'
+import { OUTBOX_ERROR_CODES, type OutboxErrorCode } from '@infra/outbox/policies/outbox-retry-policy'
+import type { IOutboxDispatchPlan } from '@infra/outbox/interfaces/outbox-dispatch-strategy.interface'
+import { withEnqueueTimeout } from '@infra/outbox/queue/enqueue-timeout'
 import {
   collectMetricsOutboxEventsDispatched,
   collectMetricsOutboxEventsClaimed,
   collectMetricsOutboxEventsReverted,
   collectMetricsOutboxEventsRevertFailed,
-  collectMetricsOutboxEventsMarkedAsTerminalFail,
   collectMetricsOutboxEventsExpired,
   collectMetricsOutboxEventsStuckSendingEventsRecovered,
 } from '@infra/metrics/outbox-metrics'
+import { endCycle, failForGood, type OutboxClaim } from './outbox-settlement'
 
+/** `contention`: someone else has the event. `deferred`: its wait is not over. `reverted`: it will be tried again. */
 export type OutboxProcessOutcome =
   'dispatched' | 'expired' | 'terminal' | 'contention' | 'deferred' | 'not_found' | 'reverted'
 
-export class OutboxProcessor {
-  private readonly LOCK_KEY = OUTBOX_CONSTANTS.LOCK_KEYS.OUTBOX_PROCESSOR
-  private readonly LOCK_TTL_MS = OUTBOX_CONSTANTS.LOCK_TTL_MS.DEFAULT
+type HeldClaim = OutboxClaim & { readonly attemptNumber: number }
 
+/**
+ * Turns a waiting event into a job of the mail queue. Safe to run in any number of
+ * processes: only one wins the claim. Throws when the database does not answer, so
+ * the caller never takes a failure for work done.
+ */
+export class OutboxProcessor {
   constructor(
     private readonly outboxRepository: IOutboxRepository,
     private readonly dispatchRegistry: OutboxDispatchStrategyRegistry,
@@ -44,245 +43,104 @@ export class OutboxProcessor {
   async processByPublicId(publicId: string): Promise<OutboxProcessOutcome> {
     const found = await this.outboxRepository.findByPublicId(publicId)
     if (isErr(found)) throw found.error
-    const event = found.value
-    if (event?.status !== IOutboxEventStatus.PENDING) return 'not_found'
-    return this.processEventWithOutcome(event)
+    if (found.value?.status !== IOutboxEventStatus.PENDING) return 'not_found'
+    return this.processEvent(found.value)
   }
 
-  async processPendingEvents(): Promise<void> {
-    await withDistributedLock({
-      lockKey: this.LOCK_KEY,
-      ttlMs: this.LOCK_TTL_MS,
-      skippedMessage: OUTBOX_LOGS.SKIPPED_ANOTHER_RUNNING,
-      work: async (renew) => {
-        const pendingEventsResult = await this.outboxRepository.findPending(OUTBOX_CFG.THRESHOLDS.PENDING_FETCH_LIMIT)
-        if (isErr(pendingEventsResult)) throw pendingEventsResult.error
+  /** `stuckBefore` takes over an event that has been SENDING since then or before. */
+  async processEvent(event: IOutboxEvent, stuckBefore?: Date): Promise<OutboxProcessOutcome> {
+    const now = new Date()
+    const settled = await this.settleWithoutSending(event, now)
+    if (settled) return settled
 
-        const pendingEvents = pendingEventsResult.value
-        if (pendingEvents.length === 0) return
-
-        logger.info(`Processando ${pendingEvents.length} eventos pendentes da Outbox...`)
-        for (const event of pendingEvents) {
-          await renew()
-          await this.processSingleEvent(event)
-        }
-      },
-    })
-  }
-
-  async processStuckSendingEvents(): Promise<void> {
-    await withDistributedLock({
-      lockKey: OUTBOX_CONSTANTS.LOCK_KEYS.OUTBOX_RECOVERY,
-      ttlMs: this.LOCK_TTL_MS,
-      work: async (renew) => {
-        const thresholdDate = new Date(Date.now() - OUTBOX_CFG.THRESHOLDS.STUCK_SENDING_MS)
-        const stuckEventsResult = await this.outboxRepository.findStuck(
-          thresholdDate,
-          OUTBOX_CFG.THRESHOLDS.STUCK_FETCH_LIMIT,
-        )
-        if (isErr(stuckEventsResult)) throw stuckEventsResult.error
-
-        const stuckEvents = stuckEventsResult.value
-        if (stuckEvents.length === 0) return
-
-        logger.warn(`Encontrados ${stuckEvents.length} eventos travados em SENDING. Iniciando recuperação...`)
-        for (const event of stuckEvents) {
-          await renew()
-          await this.processSingleEvent(event, thresholdDate)
-        }
-      },
-    })
-  }
-
-  async processSingleEvent(event: IOutboxEvent, stuckBefore?: Date): Promise<void> {
-    await this.processEventWithOutcome(event, stuckBefore)
-  }
-
-  async processEventWithOutcome(event: IOutboxEvent, stuckBefore?: Date): Promise<OutboxProcessOutcome> {
-    const blocked = await this.evaluatePreconditions(event)
-    if (blocked) return blocked
-
-    // Capture version & attempts BEFORE claim() because in-memory test doubles mutate in-place
-    const observedVersion = event.dispatchVersion ?? 0
-    const observedAttempts = event.attempts
-
-    const claimed = await this.tryClaimEvent(event, stuckBefore)
-    if (!claimed) return 'contention'
-
+    if (!(await this.claim(event, now, stuckBefore))) return 'contention'
     if (stuckBefore) collectMetricsOutboxEventsStuckSendingEventsRecovered?.inc()
-    return this.dispatchOrRevert(event, observedVersion + 1, observedAttempts + 1)
+
+    return this.dispatch(event, {
+      publicId: event.publicId,
+      dispatchVersion: event.dispatchVersion + 1,
+      attemptNumber: event.attempts + 1,
+    })
   }
 
-  private async evaluatePreconditions(event: IOutboxEvent): Promise<OutboxProcessOutcome | null> {
-    if (isExpired(event)) {
+  private async settleWithoutSending(event: IOutboxEvent, now: Date): Promise<OutboxProcessOutcome | null> {
+    if (event.expiresAt && event.expiresAt <= now) {
       await this.discardExpired(event)
       return 'expired'
     }
-    if (event.attempts >= OUTBOX_CFG.THRESHOLDS.MAX_DISPATCH_ATTEMPTS) {
-      await this.markPoisoned(event)
+    if (event.attempts >= OUTBOX_CONSTANTS.THRESHOLDS.MAX_DISPATCH_ATTEMPTS) {
+      await failForGood(this.outboxRepository, event, OUTBOX_ERROR_CODES.TRANSIENT_EXHAUSTED, {
+        fromStatus: event.status,
+      })
       return 'terminal'
     }
-    return isFutureBackoff(event) ? 'deferred' : null
+    return event.nextAttemptAt && event.nextAttemptAt > now ? 'deferred' : null
   }
 
-  private async tryClaimEvent(event: IOutboxEvent, stuckBefore?: Date): Promise<boolean> {
-    const claimResult = await this.outboxRepository.claim({
+  private async discardExpired({ publicId, type }: IOutboxEvent): Promise<void> {
+    const deleted = await this.outboxRepository.delete(publicId)
+    if (isErr(deleted)) throw deleted.error
+
+    collectMetricsOutboxEventsExpired?.inc({ reason: 'too_late' })
+    logger.warn({ publicId, type }, OUTBOX_LOGS.EXPIRED_EVENT_DELETED)
+  }
+
+  private async claim(event: IOutboxEvent, now: Date, stuckBefore?: Date): Promise<boolean> {
+    const claimed = await this.outboxRepository.claim({
       publicId: event.publicId,
       fromStatus: event.status,
-      ...(event.dispatchVersion !== undefined ? { expectedVersion: event.dispatchVersion } : {}),
+      expectedVersion: event.dispatchVersion,
+      maxAttempts: OUTBOX_CONSTANTS.THRESHOLDS.MAX_DISPATCH_ATTEMPTS,
+      now,
       stuckBefore,
-      maxAttempts: OUTBOX_CFG.THRESHOLDS.MAX_DISPATCH_ATTEMPTS,
     })
+    if (isErr(claimed)) throw claimed.error
 
-    if (isErr(claimResult)) {
-      logger.error({ publicId: event.publicId, error: claimResult.error }, OUTBOX_LOGS.STATUS_UPDATE_FAILED)
-      return false
-    }
-
-    if (!claimResult.value) {
-      collectMetricsOutboxEventsClaimed?.inc({ outcome: 'contention' })
-      logger.info({ publicId: event.publicId }, 'Evento não reivindicado (já em processamento ou em disputa). Pulando.')
-      return false
-    }
-
-    collectMetricsOutboxEventsClaimed?.inc({ outcome: 'claimed' })
-    return true
+    collectMetricsOutboxEventsClaimed?.inc({ outcome: claimed.value ? 'claimed' : 'contention' })
+    return claimed.value
   }
 
-  private async discardExpired(event: IOutboxEvent): Promise<void> {
-    const deleteResult = await this.outboxRepository.delete(event.publicId)
-    if (isErr(deleteResult)) {
-      logger.error({ publicId: event.publicId, error: deleteResult.error }, OUTBOX_LOGS.EXPIRED_EVENT_DELETE_ERROR)
-      captureError(deleteResult.error, { publicId: event.publicId })
-      return
-    }
-    collectMetricsOutboxEventsExpired?.inc()
-    logger.info({ publicId: event.publicId, type: event.type }, OUTBOX_LOGS.EXPIRED_EVENT_DELETED)
-  }
+  private async dispatch(event: IOutboxEvent, claim: HeldClaim): Promise<OutboxProcessOutcome> {
+    const strategy = this.dispatchRegistry.resolve(event.type)
+    // Not failed at once: during a deploy, an older worker can meet an event only the new one knows.
+    if (isErr(strategy)) return this.revert(claim, OUTBOX_ERROR_CODES.UNKNOWN_EVENT_TYPE, strategy.error)
 
-  private async markPoisoned(event: IOutboxEvent): Promise<void> {
-    const failResult = await markTerminalFailedSafely(
-      this.outboxRepository,
-      {
-        publicId: event.publicId,
-        dispatchVersion: event.dispatchVersion,
-        lastErrorCode: OUTBOX_ERROR_CODES.TRANSIENT_EXHAUSTED,
-      },
-      IOutboxEventStatus.FAILED,
-    )
-
-    if (isErr(failResult)) {
-      logger.error({ publicId: event.publicId, error: failResult.error }, OUTBOX_LOGS.FAILED_MARK_ERROR)
-      captureError(failResult.error, { publicId: event.publicId })
-      return
-    }
-
-    collectMetricsOutboxEventsMarkedAsTerminalFail?.inc()
-    logger.warn({ publicId: event.publicId, attempts: event.attempts }, OUTBOX_LOGS.MARKED_FAILED)
-    captureError(new Error(OUTBOX_LOGS.MARKED_FAILED), { publicId: event.publicId, attempts: event.attempts })
-  }
-
-  private async dispatchOrRevert(
-    event: IOutboxEvent,
-    claimedVersion: number,
-    claimedAttempt: number,
-  ): Promise<OutboxProcessOutcome> {
     try {
-      await this.dispatchToBullMQ(event, claimedVersion, claimedAttempt)
-      collectMetricsOutboxEventsDispatched?.inc()
-      return 'dispatched'
+      const plan = await strategy.value.buildDispatch(event)
+      if (isErr(plan)) {
+        // The payload never changes, so trying again would only delay the alert.
+        await failForGood(this.outboxRepository, claim, OUTBOX_ERROR_CODES.PAYLOAD_INVALID, { cause: plan.error })
+        return 'terminal'
+      }
+      await this.enqueue(event, claim, plan.value)
     } catch (error) {
-      await this.revertAfterDispatchError(event, claimedVersion, claimedAttempt, error)
-      return 'reverted'
+      return this.revert(claim, OUTBOX_ERROR_CODES.ENQUEUE_FAILED, error)
     }
+
+    collectMetricsOutboxEventsDispatched?.inc()
+    return 'dispatched'
   }
 
-  private async revertAfterDispatchError(
-    event: IOutboxEvent,
-    claimedVersion: number,
-    claimedAttempt: number,
-    error: unknown,
-  ): Promise<void> {
-    const revertResult = await this.persistDispatchRevert(event.publicId, claimedVersion, claimedAttempt)
+  private async enqueue({ expiresAt }: IOutboxEvent, claim: HeldClaim, plan: IOutboxDispatchPlan): Promise<void> {
+    await withEnqueueTimeout(
+      getMailQueue().add(
+        QUEUE.JOBS.OUTBOX_DISPATCH,
+        { ...claim, email: plan.email, expiresAt: expiresAt?.toISOString() },
+        { jobId: claim.publicId, ...plan.jobOptions },
+      ),
+    )
+  }
 
-    if (isErr(revertResult)) {
+  private async revert(claim: HeldClaim, reason: OutboxErrorCode, cause: unknown): Promise<OutboxProcessOutcome> {
+    try {
+      await endCycle(this.outboxRepository, claim, reason, cause)
+    } catch (error) {
+      // Still SENDING, with no job: the recovery cycle takes it over after the stuck limit.
       collectMetricsOutboxEventsRevertFailed?.inc()
-      logger.error({ publicId: event.publicId, error: revertResult.error }, OUTBOX_LOGS.REVERT_FATAL)
-      captureError(revertResult.error, { publicId: event.publicId })
-      return
+      logger.error({ publicId: claim.publicId, err: error }, OUTBOX_LOGS.REVERT_FATAL)
+      throw error
     }
-
     collectMetricsOutboxEventsReverted?.inc()
-    logger.error({ publicId: event.publicId, error }, OUTBOX_LOGS.DISPATCH_REVERTED)
+    return 'reverted'
   }
-
-  private persistDispatchRevert(publicId: string, claimedVersion: number, claimedAttempt: number) {
-    const nextAttemptAt = computeOutboxNextAttemptAt(claimedAttempt)
-    if (nextAttemptAt === null) {
-      return markTerminalFailedSafely(
-        this.outboxRepository,
-        {
-          publicId,
-          dispatchVersion: claimedVersion,
-          fromStatus: IOutboxEventStatus.SENDING,
-          lastErrorCode: OUTBOX_ERROR_CODES.ENQUEUE_FAILED,
-        },
-        IOutboxEventStatus.FAILED,
-      )
-    }
-    return revertToPendingSafely(
-      this.outboxRepository,
-      { publicId, dispatchVersion: claimedVersion, nextAttemptAt, lastErrorCode: OUTBOX_ERROR_CODES.ENQUEUE_FAILED },
-      IOutboxEventStatus.PENDING,
-    )
-  }
-
-  private async dispatchToBullMQ(event: IOutboxEvent, claimedVersion: number, claimedAttempt: number): Promise<void> {
-    const strategyResult = this.dispatchRegistry.resolve(event.type)
-    if (isErr(strategyResult)) throw strategyResult.error
-
-    const planResult = await strategyResult.value.buildDispatch(event)
-    if (isErr(planResult)) throw planResult.error
-
-    const { emails, jobOptions } = planResult.value
-    const finalEmails = selectEmailsToDispatch(event, emails)
-
-    await getMailQueue().add(
-      QUEUE.JOBS.OUTBOX_DISPATCH,
-      {
-        publicId: event.publicId,
-        emails: finalEmails,
-        dispatchVersion: claimedVersion,
-        attemptNumber: claimedAttempt,
-        ...(event.expiresAt ? { expiresAt: new Date(event.expiresAt).toISOString() } : {}),
-      },
-      { jobId: event.publicId, ...jobOptions },
-    )
-  }
-}
-
-function selectEmailsToDispatch(event: IOutboxEvent, emails: IMailJobData[]): IMailJobData[] {
-  const permanentKeys = new Set(event.permanentRecipientKeys ?? [])
-  const nonPermanent = emails.filter((e) => !permanentKeys.has(resolveRecipientKey(e)) && !permanentKeys.has(e.to))
-
-  if (event.pendingRecipients.length === 0) return nonPermanent
-
-  const pendingSet = new Set(event.pendingRecipients)
-  const filtered = nonPermanent.filter((e) => pendingSet.has(resolveRecipientKey(e)) || pendingSet.has(e.to))
-  if (filtered.length > 0) return filtered
-
-  logger.warn({ publicId: event.publicId }, OUTBOX_LOGS.PENDING_RECIPIENTS_UNRESOLVED)
-  return nonPermanent
-}
-
-function isExpired(event: IOutboxEvent): boolean {
-  return Boolean(event.expiresAt) && new Date(event.expiresAt as Date).getTime() <= Date.now()
-}
-
-function isFutureBackoff(event: IOutboxEvent): boolean {
-  return (
-    event.status === IOutboxEventStatus.PENDING &&
-    Boolean(event.nextAttemptAt) &&
-    new Date(event.nextAttemptAt as Date).getTime() > Date.now()
-  )
 }

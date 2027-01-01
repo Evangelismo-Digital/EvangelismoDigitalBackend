@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { CircuitState } from 'cockatiel'
 import { BrevoMailSender, BrevoMailSenderConfig } from './brevo-mail-sender'
-import { isPermanentSmtpError } from './workers/mail-worker'
+import { MailProviderError } from '@infra/mail/errors/mail-provider-error'
 import { logger } from '@infra/logger'
 import { EMAIL_LOGS } from '@common/messages/constants/email/email'
 
@@ -115,57 +115,38 @@ describe('BrevoMailSender', () => {
     expect(payload.replyTo).toBeUndefined()
   })
 
-  it.each([400, 401, 403, 404])('marks HTTP %i from Brevo as permanent so BullMQ stops retrying', async (status) => {
-    const fetchMock = vi
-      .fn<typeof fetch>()
-      .mockResolvedValueOnce(jsonResponse(status, { code: 'invalid_parameter', message: 'Invalid email' }))
+  it('sends the key that stops a second delivery in the body, where Brevo reads it', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async () => jsonResponse(201, {}))
     const sender = new BrevoMailSender(BASE_CONFIG, fetchMock)
 
-    const error = await sender.send(SAMPLE_REQUEST).catch((err: unknown) => err)
+    await sender.send({ ...SAMPLE_REQUEST, idempotencyKey: '00000000-0000-4000-8000-000000000001' })
+    await sender.send(SAMPLE_REQUEST)
 
-    expect(error).toBeInstanceOf(Error)
-    expect((error as Error).message).toBe(`Brevo API HTTP ${status}: Invalid email`)
-    expect(isPermanentSmtpError(error)).toBe(true)
-  })
-
-  it.each([402, 408, 429, 500, 502, 503])(
-    'treats HTTP %i from Brevo as transient so BullMQ does not drop valid mail',
-    async (status) => {
-      const fetchMock = vi
-        .fn<typeof fetch>()
-        .mockResolvedValueOnce(jsonResponse(status, { message: 'Temporary or quota limit' }))
-      const sender = new BrevoMailSender(BASE_CONFIG, fetchMock)
-
-      const error = await sender.send(SAMPLE_REQUEST).catch((err: unknown) => err)
-
-      expect(error).toBeInstanceOf(Error)
-      expect(isPermanentSmtpError(error)).toBe(false)
-    },
-  )
-
-  it('classifies HTTP 402 (credits exhausted) as a quota error with optional Retry-After hint', async () => {
-    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
-      new Response(JSON.stringify({ code: 'not_enough_credits', message: 'Daily limit reached' }), {
-        status: 402,
-        headers: { 'Content-Type': 'application/json', 'Retry-After': '3600' },
-      }),
+    const [withKey, without] = fetchMock.mock.calls.map(
+      ([, init]) => JSON.parse(String(init?.body)) as Record<string, unknown>,
     )
-    const sender = new BrevoMailSender(BASE_CONFIG, fetchMock)
-
-    const error = (await sender.send(SAMPLE_REQUEST).catch((err: unknown) => err)) as {
-      isQuotaExceeded?: boolean
-      retryAfterMs?: number
-    }
-
-    expect(error.isQuotaExceeded).toBe(true)
-    expect(error.retryAfterMs).toBe(3_600_000)
-    expect(isPermanentSmtpError(error)).toBe(false)
+    expect(withKey.headers).toEqual({ idempotencyKey: '00000000-0000-4000-8000-000000000001' })
+    expect(without).not.toHaveProperty('headers')
   })
 
-  it('does NOT open the circuit breaker on permanent 4xx recipient errors', async () => {
+  it.each([
+    [400, 'rejected'],
+    [401, 'refused'],
+    [402, 'quota'],
+    [503, 'unavailable'],
+  ])('turns HTTP %i into the error that says "%s"', async (status, kind) => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(jsonResponse(status, { message: 'Reason' }))
+
+    const error = await new BrevoMailSender(BASE_CONFIG, fetchMock).send(SAMPLE_REQUEST).catch((e: unknown) => e)
+
+    expect(error).toBeInstanceOf(MailProviderError)
+    expect(error).toMatchObject({ kind, message: `Brevo API HTTP ${status}: Reason` })
+  })
+
+  it.each([400, 401, 402])('does NOT open the circuit breaker on HTTP %i: Brevo itself is fine', async (status) => {
     const fetchMock = vi
       .fn<typeof fetch>()
-      .mockImplementation(() => Promise.resolve(jsonResponse(400, { code: 'invalid_parameter', message: 'Bad email' })))
+      .mockImplementation(() => Promise.resolve(jsonResponse(status, { message: 'No' })))
     const sender = new BrevoMailSender(
       {
         ...BASE_CONFIG,

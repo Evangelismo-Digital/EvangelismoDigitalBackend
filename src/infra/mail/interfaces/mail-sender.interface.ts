@@ -17,7 +17,11 @@ import type SMTPPool from 'nodemailer/lib/smtp-pool'
 export type SentMessageInfo = SMTPPool.SentMessageInfo
 import type { Attachment } from 'nodemailer/lib/mailer'
 
-export type MailChannel = 'brevo' | 'cloudflare-worker'
+export const MAIL_CHANNELS = ['brevo', 'cloudflare-worker'] as const
+export type MailChannel = (typeof MAIL_CHANNELS)[number]
+
+/** Stands for the staff addresses, which live only in a secret of the Cloudflare relay. */
+export const STAFF_LIST = 'staff-list'
 
 export interface SendMailRequest {
   to: string
@@ -27,6 +31,8 @@ export interface SendMailRequest {
   html: string
   attachments?: Attachment[]
   channel?: MailChannel
+  /** A UUID. The provider delivers two requests with the same key only once. */
+  idempotencyKey?: string
 }
 
 export interface MailSender {

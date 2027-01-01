@@ -50,12 +50,6 @@ vi.mock('@infra/distributed-lock/distributed-lock', () => ({
   },
 }))
 
-const mockQueueAdd = vi.fn()
-
-vi.mock('@infra/mail/queue/mail-queue', () => ({
-  getMailQueue: () => ({ add: mockQueueAdd }),
-}))
-
 vi.mock('@infra/sentry/capture', () => ({
   captureError: vi.fn(),
 }))
@@ -82,39 +76,23 @@ vi.mock('ioredis', () => {
 // Imports reais após os mocks
 import type { Metric } from 'prom-client'
 import type { Job } from 'bullmq'
-import { OutboxProcessor } from './outbox-processor'
 import { OutboxMaintenance } from './outbox-maintenance'
 import { AnalyticsRetention } from './analytics-retention'
 import { createMaintenanceJobProcessor } from './maintenance-worker'
 import { QUEUE } from '@common/messages/constants/queue/queue'
 import type { IMaintenanceJobData } from '@infra/outbox/interfaces/maintenance-job-data.interface'
 import { OutboxSignal } from '@infra/outbox/events/outbox-signal'
-import { makeOutboxDispatchStrategyRegistry } from './make-outbox-dispatch-registry'
 import { InMemoryOutboxRepository } from '@infra/outbox/repositories/in-memory-outbox.repository'
 import { IOutboxEvent, IOutboxEventStatus } from '@infra/outbox/repositories/outbox-repository.interface'
-import { isOk, ok, err } from '@common/utils/result'
-import { InfrastructureError } from '@common/errors/infrastructure-error'
+import { isOk, ok } from '@common/utils/result'
 import { OUTBOX_CONSTANTS } from '@common/messages/constants/outbox/outbox'
 import { getRegistry } from '@infra/metrics'
 import {
-  collectMetricsOutboxEventsDispatched,
-  collectMetricsOutboxEventsClaimed,
-  collectMetricsOutboxEventsReverted,
-  collectMetricsOutboxEventsRevertFailed,
-  collectMetricsOutboxEventsMarkedAsTerminalFail,
-  collectMetricsOutboxEventsExpired,
-  collectMetricsOutboxEventsStuckSendingEventsRecovered,
   collectMetricsOutboxCronRuns,
   collectMetricsOutboxMaintenanceDeleted,
   collectMetricsOutboxSignalPublished,
   collectMetricsOutboxSignalPublishFailed,
 } from '@infra/metrics/outbox-metrics'
-
-class TestRevertError extends InfrastructureError {
-  constructor() {
-    super({ code: 'TEST_REVERT_ERROR', message: 'falha injetada no revert' })
-  }
-}
 
 async function metricValue(metric: Metric | null, labels: Record<string, string> = {}): Promise<number> {
   if (!metric) return 0
@@ -127,131 +105,28 @@ async function metricValue(metric: Metric | null, labels: Record<string, string>
   return match?.value ?? 0
 }
 
-async function createEvent(
-  repository: InMemoryOutboxRepository,
-  overrides?: { attempts?: number },
-): Promise<IOutboxEvent> {
+async function createEvent(repository: InMemoryOutboxRepository): Promise<IOutboxEvent> {
   const created = await repository.create({
     status: IOutboxEventStatus.PENDING,
-    type: 'FormSubmissionCreated',
-    payload: {
-      name: 'João',
-      lastName: 'Silva',
-      email: 'joao@test.com',
-      decisaoPorCristo: false,
-    },
+    type: 'FormVisitorEmailRequested',
+    payload: { name: 'João', email: 'joao@test.com', decisaoPorCristo: false },
   })
   if (!isOk(created)) throw new Error('setup: falha ao criar evento')
-
-  const item = repository.items.find((e) => e.publicId === created.value.publicId)!
-  if (overrides?.attempts !== undefined) {
-    item.attempts = overrides.attempts
-  }
-  return item
+  return repository.items[repository.items.length - 1]
 }
 
 describe('Outbox metrics instrumentation', () => {
   let repository: InMemoryOutboxRepository
-  let processor: OutboxProcessor
 
   beforeEach(() => {
     vi.clearAllMocks()
     getRegistry()?.resetMetrics()
 
     repository = new InMemoryOutboxRepository()
-    processor = new OutboxProcessor(repository, makeOutboxDispatchStrategyRegistry())
 
     mockAcquire.mockResolvedValue('lock-token')
     mockRenew.mockResolvedValue(true)
     mockRelease.mockResolvedValue(true)
-    mockQueueAdd.mockResolvedValue({})
-  })
-
-  describe('processSingleEvent', () => {
-    it('counts a dispatch when the BullMQ enqueue succeeds', async () => {
-      const event = await createEvent(repository)
-
-      await processor.processSingleEvent(event)
-
-      expect(await metricValue(collectMetricsOutboxEventsDispatched)).toBe(1)
-      expect(await metricValue(collectMetricsOutboxEventsReverted)).toBe(0)
-    })
-
-    it('counts a claimed CAS outcome when event claim succeeds', async () => {
-      const event = await createEvent(repository)
-
-      await processor.processSingleEvent(event)
-
-      expect(await metricValue(collectMetricsOutboxEventsClaimed, { outcome: 'claimed' })).toBe(1)
-      expect(await metricValue(collectMetricsOutboxEventsClaimed, { outcome: 'contention' })).toBe(0)
-    })
-
-    it('counts a contention CAS outcome when event is already claimed', async () => {
-      const event = await createEvent(repository)
-      vi.spyOn(repository, 'claim').mockResolvedValueOnce(ok(false))
-
-      await processor.processSingleEvent(event)
-
-      expect(await metricValue(collectMetricsOutboxEventsClaimed, { outcome: 'contention' })).toBe(1)
-      expect(await metricValue(collectMetricsOutboxEventsClaimed, { outcome: 'claimed' })).toBe(0)
-    })
-
-    it('counts a revert when dispatch fails and the PENDING write succeeds', async () => {
-      const event = await createEvent(repository)
-      mockQueueAdd.mockRejectedValueOnce(new Error('redis indisponível'))
-
-      await processor.processSingleEvent(event)
-
-      expect(await metricValue(collectMetricsOutboxEventsReverted)).toBe(1)
-      expect(await metricValue(collectMetricsOutboxEventsRevertFailed)).toBe(0)
-      expect(await metricValue(collectMetricsOutboxEventsDispatched)).toBe(0)
-    })
-
-    it('counts a revert-failed when dispatch fails and the PENDING write also fails', async () => {
-      const event = await createEvent(repository)
-      mockQueueAdd.mockRejectedValueOnce(new Error('redis indisponível'))
-
-      vi.spyOn(repository, 'revertSendingToPending').mockResolvedValueOnce(err(new TestRevertError()))
-
-      await processor.processSingleEvent(event)
-
-      expect(await metricValue(collectMetricsOutboxEventsRevertFailed)).toBe(1)
-      expect(await metricValue(collectMetricsOutboxEventsReverted)).toBe(0)
-    })
-
-    it('counts a terminal-fail when the event exceeds the dispatch attempts cap', async () => {
-      const event = await createEvent(repository, { attempts: OUTBOX_CONSTANTS.THRESHOLDS.MAX_DISPATCH_ATTEMPTS })
-
-      await processor.processSingleEvent(event)
-
-      expect(await metricValue(collectMetricsOutboxEventsMarkedAsTerminalFail)).toBe(1)
-      expect(await metricValue(collectMetricsOutboxEventsDispatched)).toBe(0)
-    })
-
-    it('counts an expired event when the expiration gate deletes it', async () => {
-      const event = await createEvent(repository)
-      event.expiresAt = new Date(Date.now() - 1000)
-
-      await processor.processSingleEvent(event)
-
-      expect(await metricValue(collectMetricsOutboxEventsExpired)).toBe(1)
-      expect(await metricValue(collectMetricsOutboxEventsDispatched)).toBe(0)
-    })
-  })
-
-  describe('processStuckSendingEvents', () => {
-    it('counts one recovery per stuck SENDING event the loop reprocesses', async () => {
-      const oldSendingAt = new Date(Date.now() - OUTBOX_CONSTANTS.THRESHOLDS.STUCK_SENDING_MS - 60_000)
-      for (let i = 0; i < 3; i++) {
-        const event = await createEvent(repository)
-        event.status = IOutboxEventStatus.SENDING
-        event.sendingAt = oldSendingAt
-      }
-
-      await processor.processStuckSendingEvents()
-
-      expect(await metricValue(collectMetricsOutboxEventsStuckSendingEventsRecovered)).toBe(3)
-    })
   })
 
   describe('OutboxSignal.publishNewItem', () => {
@@ -327,25 +202,21 @@ describe('Outbox metrics instrumentation', () => {
    */
   describe('maintenance job processor', () => {
     it('counts each maintenance phase when its job runs, preserving the Grafana phase labels', async () => {
-      const stubProcessor = {
-        processStuckSendingEvents: vi.fn().mockResolvedValue(undefined),
-        processPendingEvents: vi.fn().mockResolvedValue(undefined),
-      } as unknown as OutboxProcessor
       const stubMaintenance = {
-        sweepExpiredEvents: vi.fn().mockResolvedValue(undefined),
-        purgeOldEvents: vi.fn().mockResolvedValue(undefined),
-        purgeFailedEvents: vi.fn().mockResolvedValue(undefined),
+        sweepExpiredEvents: vi.fn().mockResolvedValue({ completed: true }),
+        purgeOldEvents: vi.fn().mockResolvedValue({ completed: true }),
+        purgeFailedEvents: vi.fn().mockResolvedValue({ completed: true }),
       } as unknown as OutboxMaintenance
       const stubAnalyticsRetention = {
-        purgeExpiredData: vi.fn().mockResolvedValue(undefined),
+        purgeExpiredData: vi.fn().mockResolvedValue({ completed: true }),
       } as unknown as AnalyticsRetention
 
       const process = createMaintenanceJobProcessor({
-        processor: stubProcessor,
+        runs: { recordCompletion: vi.fn().mockResolvedValue(ok(undefined)), lastCompletions: vi.fn() },
         maintenance: stubMaintenance,
         analyticsRetention: stubAnalyticsRetention,
         loginData: {
-          eraseOldLoginRecords: vi.fn().mockResolvedValue(undefined),
+          eraseOldLoginRecords: vi.fn().mockResolvedValue({ completed: true }),
           clearExpiredResetLinks: vi.fn().mockResolvedValue(undefined),
         },
       })
@@ -371,5 +242,27 @@ describe('Outbox metrics instrumentation', () => {
       expect(await metricValue(collectMetricsOutboxCronRuns, { phase: 'analytics_retention' })).toBe(1)
       expect(await metricValue(collectMetricsOutboxCronRuns, { phase: 'failed_jobs_cleanup' })).toBe(1)
     })
+  })
+
+  /** `increase()` cannot see the first event of a series that is born at 1. */
+  it.each([
+    [
+      'outbox_events_marked_as_terminal_fail_total',
+      'reason',
+      ['PROVIDER_PERMANENT', 'PAYLOAD_INVALID', 'TRANSIENT_EXHAUSTED'],
+    ],
+    ['outbox_events_expired_total', 'reason', ['too_late', 'channel_paused']],
+    ['emails_failed_total', 'error_type', ['provider', 'no_answer']],
+  ])('%s starts at 0 for every %s an alert watches', async (name, label, values) => {
+    vi.resetModules()
+    const { getRegistry: freshRegistry } = await import('../../metrics/index.js')
+    await import('../../metrics/outbox-metrics.js')
+    await import('../../metrics/email-metrics.js')
+
+    const series = (await freshRegistry()?.getSingleMetric(name)?.get())?.values
+
+    expect(series?.map((one) => [(one.labels as Record<string, unknown>)[label], one.value])).toEqual(
+      values.map((value) => [value, 0]),
+    )
   })
 })

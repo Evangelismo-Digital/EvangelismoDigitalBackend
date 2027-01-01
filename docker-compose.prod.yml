@@ -100,6 +100,8 @@ services:
     image: evangelismodigital-app:latest
     container_name: fastify-backend
     env_file: .env
+    # Longer than the 15 s the process gives its own shutdown; Docker's default (10 s) cuts it.
+    stop_grace_period: 25s
     # REDIS_HOST=localhost in .env is correct only for host-run dev; inside the
     # compose network the app reaches Redis at `redis`. DATABASE_URL_LOCAL is
     # overridden to the @db URL (runtime client prefers it — see
@@ -156,6 +158,8 @@ services:
     image: evangelismodigital-app:latest
     command: ['node', 'dist/worker.js']
     env_file: .env
+    # An e-mail being sent gets up to 15 s to finish; Docker's default (10 s) would cut it.
+    stop_grace_period: 25s
     # See the fastify-backend NODE_ENV comment above — same env_file leak applies here.
     environment:
       NODE_ENV: production

@@ -31,7 +31,7 @@ describeFeature(feature, ({ Scenario, BeforeAllScenarios, AfterAllScenarios, Bef
 
   BeforeEachScenario(() => {
     forms = new InMemoryFormsSubmissionRepository()
-    const register = vi.fn().mockResolvedValue(ok(null))
+    const register = vi.fn().mockResolvedValue(ok({ publicId: 'evt' }))
     makeFormSubmissionUseCase.mockReturnValue(new FormsSubmissionUseCase(forms, { register }))
   })
 

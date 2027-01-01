@@ -91,21 +91,17 @@ vi.mock('@infra/mail/factories/make-send-email.service', () => ({
 import { app } from 'app'
 import { env } from '@config/env/index'
 import { prisma } from '@infra/database/prisma'
-import { DatabaseContext } from '@infra/database/prisma/helpers/database-context'
-import { PrismaErrorMapper } from '@infra/database/prisma/utils/prisma-error-mapper'
 import { BrevoMailSender } from '@infra/mail/brevo-mail-sender'
 import { CloudflareWorkerMailSender } from '@infra/mail/cloudflare-worker-mail-sender'
 import { SendEmailUseCase } from '@infra/mail/services/send-email.service'
 import { getMailQueue } from '@infra/mail/queue/mail-queue'
 import { startMailWorker } from '@infra/mail/workers/mail-worker'
-import { OUTBOX_EVENT_TYPES } from '@infra/outbox/interfaces/outbox-event-input'
-import { OutboxDispatchStrategyRegistry } from '@infra/outbox/jobs/outbox-dispatch-strategy-registry'
+import { makeOutboxDispatchStrategyRegistry } from '@infra/outbox/jobs/make-outbox-dispatch-registry'
 import { OutboxProcessor } from '@infra/outbox/jobs/outbox-processor'
 import { closeOutboxDispatchQueue, getOutboxDispatchQueue } from '@infra/outbox/queue/outbox-dispatch-queue'
 import { startOutboxDispatchWorker } from '@infra/outbox/workers/outbox-dispatch-worker'
-import { PrismaOutboxRepository } from '@infra/outbox/repositories/prisma-outbox-event.repository'
+import { makeOutboxRepository } from '@infra/outbox/factories/make-outbox-repository'
 import { closeAllRedisConnections, getRedisCache } from '@infra/redis/clients/clients'
-import { FormSubmissionDispatchStrategy } from '@modules/forms/strategies/form-submission-dispatch.strategy'
 import {
   makeMarketingSignupRuntime,
   type MarketingSignupRuntime,
@@ -120,7 +116,7 @@ import {
 import { startMarketingSignupWorker } from '@modules/marketing/jobs/marketing-signup-worker'
 
 const STAFF_EMAIL = 'equipe@apologetia.com.br'
-const TEST_EMAILS = ['billy1ralf@gmail.com', 'bibliosilvania@gmail.com', 'pedroaamaro45@gmail.com']
+const TEST_EMAILS = ['billy@example.com', 'silvania@example.com', 'pedro@example.com']
 const CTCT_LIST = process.env.CTCT_LIST_ID ?? '00000000-0000-4000-8000-000000000001'
 const TOKEN_PATH = '/oauth2/default/v1/token'
 const SIGN_UP_PATH = '/v3/contacts/sign_up_form'
@@ -262,15 +258,8 @@ beforeAll(async () => {
 
   await app.ready()
 
-  const outboxRepo = new PrismaOutboxRepository(
-    new DatabaseContext(),
-    new PrismaErrorMapper({}),
-    new PrismaErrorMapper({}),
-  )
-  const registry = new OutboxDispatchStrategyRegistry([
-    [OUTBOX_EVENT_TYPES.FORM_SUBMISSION_CREATED, new FormSubmissionDispatchStrategy(STAFF_EMAIL)],
-  ])
-  const processor = new OutboxProcessor(outboxRepo, registry)
+  const outboxRepo = makeOutboxRepository()
+  const processor = new OutboxProcessor(outboxRepo, makeOutboxDispatchStrategyRegistry())
   dispatchWorker = startOutboxDispatchWorker(processor)
   mailWorker = startMailWorker(outboxRepo)
   await Promise.all([dispatchWorker.waitUntilReady(), mailWorker.waitUntilReady()])
@@ -334,7 +323,7 @@ describe('Full flow integration: Form Submission -> Brevo (user) + Cloudflare Wo
     const res1 = await request(app.server).post('/forms/submit-form').set('x-forwarded-for', '198.51.100.81').send({
       name: 'Billy',
       lastName: 'Ralf',
-      email: 'billy1ralf@gmail.com',
+      email: 'billy@example.com',
       phone: '21987654321',
       decisaoPorCristo: true,
       religiousDataConsent: true,
@@ -347,7 +336,7 @@ describe('Full flow integration: Form Submission -> Brevo (user) + Cloudflare Wo
     const res2 = await request(app.server).post('/forms/submit-form').set('x-forwarded-for', '198.51.100.82').send({
       name: 'Silvania',
       lastName: 'Biblio',
-      email: 'bibliosilvania@gmail.com',
+      email: 'silvania@example.com',
       decisaoPorCristo: false,
       marketingOptIn: true,
     })
@@ -357,7 +346,7 @@ describe('Full flow integration: Form Submission -> Brevo (user) + Cloudflare Wo
     const res3 = await request(app.server).post('/forms/submit-form').set('x-forwarded-for', '198.51.100.83').send({
       name: 'Pedro',
       lastName: 'Amaro',
-      email: 'pedroaamaro45@gmail.com',
+      email: 'pedro@example.com',
       decisaoPorCristo: false,
       marketingOptIn: false,
     })
@@ -381,7 +370,7 @@ describe('Full flow integration: Form Submission -> Brevo (user) + Cloudflare Wo
       { timeout: 15_000, interval: 50 },
     )
 
-    // Verify Brevo ONLY received visitor welcome emails (never STAFF_EMAIL)
+    // Verify Brevo ONLY received visitor welcome emails (never the staff)
     expect(mocks.brevoCalls.map((c) => c.body.to[0].email).sort()).toEqual([...TEST_EMAILS].sort())
     for (const call of mocks.brevoCalls) {
       expect(call.method).toBe('POST')
@@ -392,15 +381,15 @@ describe('Full flow integration: Form Submission -> Brevo (user) + Cloudflare Wo
       expect(call.body.subject).not.toMatch(/[\r\n]/)
     }
 
-    const billyWelcome = mocks.brevoCalls.find((c) => c.body.to[0].email === 'billy1ralf@gmail.com')
+    const billyWelcome = mocks.brevoCalls.find((c) => c.body.to[0].email === 'billy@example.com')
     expect(billyWelcome?.body.htmlContent).toContain('Olá, Billy!')
     expect(billyWelcome?.body.htmlContent).toContain('sua decisão por Jesus')
 
-    const silvaniaWelcome = mocks.brevoCalls.find((c) => c.body.to[0].email === 'bibliosilvania@gmail.com')
+    const silvaniaWelcome = mocks.brevoCalls.find((c) => c.body.to[0].email === 'silvania@example.com')
     expect(silvaniaWelcome?.body.htmlContent).toContain('Olá, Silvania!')
     expect(silvaniaWelcome?.body.htmlContent).not.toContain('sua decisão por Jesus')
 
-    const pedroWelcome = mocks.brevoCalls.find((c) => c.body.to[0].email === 'pedroaamaro45@gmail.com')
+    const pedroWelcome = mocks.brevoCalls.find((c) => c.body.to[0].email === 'pedro@example.com')
     expect(pedroWelcome?.body.htmlContent).toContain('Olá, Pedro!')
 
     // Verify Cloudflare Worker received all 3 staff alerts with X-Notify-Secret, unique subjects, and visitor Reply-To
@@ -419,18 +408,18 @@ describe('Full flow integration: Form Submission -> Brevo (user) + Cloudflare Wo
       true,
     )
 
-    // Verify Constant Contact received ONLY the 2 opted-in visitors, NEVER pedroaamaro45@gmail.com
+    // Verify Constant Contact received ONLY the 2 opted-in visitors, NEVER pedro@example.com
     const ctctSignups = mocks.ctctCalls
       .filter((c) => c.path === SIGN_UP_PATH)
       .map((c) => JSON.parse(c.body) as { email_address: string; list_memberships: string[] })
 
     expect(ctctSignups).toHaveLength(2)
-    expect(ctctSignups.map((s) => s.email_address).sort()).toEqual(['bibliosilvania@gmail.com', 'billy1ralf@gmail.com'])
+    expect(ctctSignups.map((s) => s.email_address).sort()).toEqual(['billy@example.com', 'silvania@example.com'])
     for (const signup of ctctSignups) {
       expect(signup.list_memberships).toEqual([CTCT_LIST])
     }
 
-    const pedroConsent = await prisma.marketingConsent.findFirst({ where: { email: 'pedroaamaro45@gmail.com' } })
+    const pedroConsent = await prisma.marketingConsent.findFirst({ where: { email: 'pedro@example.com' } })
     expect(pedroConsent).toBeNull()
   })
 })

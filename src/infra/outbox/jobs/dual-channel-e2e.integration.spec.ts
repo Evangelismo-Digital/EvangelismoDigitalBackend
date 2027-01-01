@@ -118,7 +118,6 @@ vi.mock('@common/messages/constants/workers/workers', async (original) => {
 import { app } from 'app'
 import { env } from '@config/env/index'
 import { prisma } from '@infra/database/prisma'
-import { DatabaseContext } from '@infra/database/prisma/helpers/database-context'
 import { PrismaErrorMapper } from '@infra/database/prisma/utils/prisma-error-mapper'
 import { BrevoMailSender } from '@infra/mail/brevo-mail-sender'
 import { CloudflareWorkerMailSender } from '@infra/mail/cloudflare-worker-mail-sender'
@@ -129,7 +128,7 @@ import { makeOutboxDispatchStrategyRegistry } from '@infra/outbox/jobs/make-outb
 import { OutboxProcessor } from '@infra/outbox/jobs/outbox-processor'
 import { closeOutboxDispatchQueue, getOutboxDispatchQueue } from '@infra/outbox/queue/outbox-dispatch-queue'
 import { startOutboxDispatchWorker } from '@infra/outbox/workers/outbox-dispatch-worker'
-import { PrismaOutboxRepository } from '@infra/outbox/repositories/prisma-outbox-event.repository'
+import { makeOutboxRepository } from '@infra/outbox/factories/make-outbox-repository'
 import { closeAllRedisConnections, getRedisCache } from '@infra/redis/clients/clients'
 import { FindNearestChurchesUseCase } from '@modules/churches/services/find-nearest-churches.service'
 import { FindNearbyChurchesKnnUseCase } from '@modules/churches/services/find-nearby-churches-knn.service'
@@ -234,11 +233,7 @@ beforeAll(async () => {
 
   await app.ready()
 
-  const outboxRepo = new PrismaOutboxRepository(
-    new DatabaseContext(),
-    new PrismaErrorMapper({}),
-    new PrismaErrorMapper({}),
-  )
+  const outboxRepo = makeOutboxRepository()
   const processor = new OutboxProcessor(outboxRepo, makeOutboxDispatchStrategyRegistry())
   dispatchWorker = startOutboxDispatchWorker(processor)
   mailWorker = startMailWorker(outboxRepo)
@@ -276,7 +271,7 @@ describe('Unified Dual-Channel E2E Integration (Seams 1, 2, 3 — automatic Outb
     const res1 = await request(app.server).post('/forms/submit-form').set('x-forwarded-for', '198.51.100.111').send({
       name: 'Billy',
       lastName: 'Ralf',
-      email: 'billy1ralf@gmail.com',
+      email: 'billy@example.com',
       phone: '21987654321',
       decisaoPorCristo: true,
       religiousDataConsent: true,
@@ -293,10 +288,10 @@ describe('Unified Dual-Channel E2E Integration (Seams 1, 2, 3 — automatic Outb
       { timeout: 10_000, interval: 40 },
     )
 
-    expect(state.brevoCalls[0].body.to[0].email).toBe('billy1ralf@gmail.com')
+    expect(state.brevoCalls[0].body.to[0].email).toBe('billy@example.com')
     expect(state.brevoCalls[0].body.replyTo?.email).toBe('equipe@apologetia.com.br')
     expect(state.cloudflareCalls[0].notifySecret).toBe('e2e-cf-notify-secret')
-    expect(state.cloudflareCalls[0].body.replyTo).toBe('billy1ralf@gmail.com')
+    expect(state.cloudflareCalls[0].body.replyTo).toBe('billy@example.com')
     expect(state.cloudflareCalls[0].body.subject).toMatch(/^\[Decisão\] Billy Ralf — #[0-9A-F]{6}$/)
 
     // 1B: Brevo hits HTTP 402 quota -> staff STILL delivers via Cloudflare, user deferred with attempts=0
@@ -304,7 +299,7 @@ describe('Unified Dual-Channel E2E Integration (Seams 1, 2, 3 — automatic Outb
     const res2 = await request(app.server).post('/forms/submit-form').set('x-forwarded-for', '198.51.100.112').send({
       name: 'Pedro',
       lastName: 'Amaro',
-      email: 'pedroaamaro45@gmail.com',
+      email: 'pedro@example.com',
       decisaoPorCristo: false,
     })
     expect(res2.statusCode).toBe(201)
@@ -313,9 +308,9 @@ describe('Unified Dual-Channel E2E Integration (Seams 1, 2, 3 — automatic Outb
       async () => {
         expect(state.cloudflareCalls).toHaveLength(2)
         const pending = await prisma.outboxEvent.findFirst({ where: { status: 'PENDING' } })
-        expect(pending?.lastErrorCode).toBe('BREVO_QUOTA_EXCEEDED')
+        expect(pending?.type).toBe('FormVisitorEmailRequested')
+        expect(pending?.lastErrorCode).toBe('QUOTA_EXCEEDED')
         expect(pending?.attempts).toBe(0)
-        expect(pending?.pendingRecipients).toEqual(['user'])
       },
       { timeout: 10_000, interval: 40 },
     )
@@ -323,7 +318,7 @@ describe('Unified Dual-Channel E2E Integration (Seams 1, 2, 3 — automatic Outb
     const brevoCtrl = await prisma.mailChannelControl.findUnique({ where: { channel: 'brevo' } })
     const cfCtrl = await prisma.mailChannelControl.findUnique({ where: { channel: 'cloudflare-worker' } })
     expect(brevoCtrl?.pausedUntil).toBeInstanceOf(Date)
-    expect(cfCtrl?.pausedUntil).toBeNull()
+    expect(cfCtrl).toBeNull()
   })
 
   it('Seam 2: GET /churches/nearest (PostGIS KNN) -> POST /churches/search-leads delivers exclusively via Cloudflare (0 Brevo calls) and retries 503', async () => {
@@ -353,7 +348,7 @@ describe('Unified Dual-Channel E2E Integration (Seams 1, 2, 3 — automatic Outb
       .post('/churches/search-leads')
       .set('x-forwarded-for', '198.51.100.114')
       .send({
-        email: 'pedro.amaro@faithtech.com',
+        email: 'visitante@example.com',
         phone: '(21) 99999-0000',
         cep: '21240-440',
         mode: 'pedestrian',
@@ -373,7 +368,7 @@ describe('Unified Dual-Channel E2E Integration (Seams 1, 2, 3 — automatic Outb
     expect(state.brevoCalls).toHaveLength(0)
     const delivered = state.cloudflareCalls[1]
     expect(delivered.notifySecret).toBe('e2e-cf-notify-secret')
-    expect(delivered.body.replyTo).toBe('pedro.amaro@faithtech.com')
+    expect(delivered.body.replyTo).toBe('visitante@example.com')
     expect(delivered.body.subject).toMatch(/^\[Busca de Igreja\] CEP 21240-440 — #[0-9A-F]{6}$/)
     expect(delivered.body.html).toContain('Igreja Batista Carisma')
   })
@@ -401,8 +396,8 @@ describe('Unified Dual-Channel E2E Integration (Seams 1, 2, 3 — automatic Outb
     await vi.waitFor(
       async () => {
         expect(state.cloudflareCalls).toHaveLength(1)
-        const failed = await prisma.outboxEvent.findFirst({ where: { status: 'FAILED' } })
-        expect(failed?.permanentRecipientKeys).toEqual(['user'])
+        // A suppressed address is not a failure: its event ends too.
+        expect(await prisma.outboxEvent.count()).toBe(0)
       },
       { timeout: 10_000, interval: 40 },
     )

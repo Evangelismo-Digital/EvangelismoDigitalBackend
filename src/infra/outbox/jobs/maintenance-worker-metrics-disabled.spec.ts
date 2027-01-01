@@ -27,19 +27,16 @@ import type { IMaintenanceJobData } from '@infra/outbox/interfaces/maintenance-j
 
 function makeDeps() {
   return {
-    processor: {
-      processStuckSendingEvents: vi.fn().mockResolvedValue(undefined),
-      processPendingEvents: vi.fn().mockResolvedValue(undefined),
-    },
+    runs: { recordCompletion: vi.fn().mockResolvedValue({ success: true, value: undefined }) },
     maintenance: {
-      sweepExpiredEvents: vi.fn().mockResolvedValue(undefined),
-      purgeOldEvents: vi.fn().mockResolvedValue(undefined),
+      sweepExpiredEvents: vi.fn().mockResolvedValue({ completed: true }),
+      purgeOldEvents: vi.fn().mockResolvedValue({ completed: true }),
     },
     loginData: {
-      eraseOldLoginRecords: vi.fn().mockResolvedValue(undefined),
+      eraseOldLoginRecords: vi.fn().mockResolvedValue({ completed: true }),
       clearExpiredResetLinks: vi.fn().mockResolvedValue(undefined),
     },
-    analyticsRetention: { purgeExpiredData: vi.fn().mockResolvedValue(undefined) },
+    analyticsRetention: { purgeExpiredData: vi.fn().mockResolvedValue({ completed: true }) },
   }
 }
 
@@ -61,7 +58,6 @@ describe('manutenção com métricas desligadas', () => {
     await expect(process(makeJob(QUEUE.JOBS.FIVE_MIN_SWEEP))).resolves.toBeUndefined()
 
     expect(deps.maintenance.sweepExpiredEvents).toHaveBeenCalledOnce()
-    expect(deps.processor.processPendingEvents).not.toHaveBeenCalled()
   })
 
   it('a falha retentável ainda lança para o BullMQ, sem contador de falhas', async () => {

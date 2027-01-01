@@ -3,12 +3,8 @@ import type { SentMessageInfo } from '@infra/mail/interfaces/mail-sender.interfa
 import { MailSender, SendMailRequest } from '@infra/mail/interfaces/mail-sender.interface'
 import { logger } from '@infra/logger'
 import { EMAIL_LOGS } from '@common/messages/constants/email/email'
-import {
-  buildHttpDispatchError,
-  buildHttpSentMessageInfo,
-  isPermanentMailHttpError,
-  sanitizeMailSubject,
-} from './http-mail-helpers'
+import { MailProviderError } from '@infra/mail/errors/mail-provider-error'
+import { buildHttpSentMessageInfo, buildMailProviderError, sanitizeMailSubject } from './http-mail-helpers'
 
 const BREVO_SEND_PATH = '/v3/smtp/email'
 
@@ -37,14 +33,15 @@ interface BrevoSendPayload {
   subject: string
   htmlContent: string
   textContent: string
+  headers?: { idempotencyKey: string }
 }
 
 /**
  * Transactional e-mail sender backed by Brevo's REST API (`POST /v3/smtp/email`).
  *
- * Classifies HTTP 4xx (except 429) as permanent errors (`responseCode: 550`) so
- * the BullMQ mail-worker converts them to `UnrecoverableError` instead of burning
- * retries, while 429, 5xx and network/timeout errors remain transient.
+ * An error answer becomes a `MailProviderError` that says what it means (see
+ * `buildMailProviderError`). Only "unavailable" and no answer at all count towards
+ * opening the circuit: a refused e-mail says nothing about Brevo's health.
  */
 export class BrevoMailSender implements MailSender {
   private readonly breaker: CircuitBreakerPolicy | null
@@ -87,7 +84,7 @@ export class BrevoMailSender implements MailSender {
     })
 
     if (!response.ok) {
-      throw await buildHttpDispatchError('Brevo API', response)
+      throw await buildMailProviderError('Brevo API', response)
     }
 
     return buildHttpSentMessageInfo('Brevo', response, this.config.senderEmail, request.to)
@@ -103,6 +100,8 @@ function buildBrevoPayload(config: BrevoMailSenderConfig, request: SendMailReque
     subject: sanitizeMailSubject(request.subject),
     htmlContent: request.html,
     textContent: request.message,
+    // In the body, not an HTTP header: that is where Brevo reads it (remembered for 30 minutes).
+    ...(request.idempotencyKey ? { headers: { idempotencyKey: request.idempotencyKey } } : {}),
   }
 }
 
@@ -120,7 +119,7 @@ function createBrevoBreaker(cfg: BrevoCircuitBreakerConfig): CircuitBreakerPolic
   }
 
   return circuitBreaker(
-    handleWhen((err) => !isPermanentMailHttpError(err)),
+    handleWhen((err) => !(err instanceof MailProviderError) || err.kind === 'unavailable'),
     {
       halfOpenAfter: cfg.halfOpenAfterMs,
       breaker: new SamplingBreaker({

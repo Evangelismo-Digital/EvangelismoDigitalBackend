@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { CloudflareWorkerMailSender, type CloudflareWorkerMailSenderConfig } from './cloudflare-worker-mail-sender'
-import { isPermanentSmtpError } from './workers/mail-worker'
+import { MailProviderError } from '@infra/mail/errors/mail-provider-error'
 
 const BASE_CONFIG: CloudflareWorkerMailSenderConfig = {
   endpointUrl: 'https://notify.apologetia.com.br/send',
@@ -84,7 +84,7 @@ describe('CloudflareWorkerMailSender', () => {
   })
 
   it.each([undefined, '', '   '])(
-    'fails permanently when secret is %j so BullMQ does not burn retries on misconfiguration',
+    'says the settings are wrong when the secret is %j, so the channel pauses instead of losing the e-mail',
     async (secret) => {
       const fetchMock = vi.fn<typeof fetch>()
       const sender = new CloudflareWorkerMailSender({ ...BASE_CONFIG, secret }, fetchMock)
@@ -93,30 +93,24 @@ describe('CloudflareWorkerMailSender', () => {
 
       expect(error).toBeInstanceOf(Error)
       expect((error as Error).message).toBe('CLOUDFLARE_EMAIL_NOTIFY_SECRET is not configured')
-      expect(isPermanentSmtpError(error)).toBe(true)
+      expect(error).toMatchObject({ kind: 'refused' })
       expect(fetchMock).not.toHaveBeenCalled()
     },
   )
 
-  it.each([400, 401, 403, 404])('marks HTTP %i from Worker relay as permanent', async (status) => {
-    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(jsonResponse(status, { message: 'Unauthorized' }))
-    const sender = new CloudflareWorkerMailSender(BASE_CONFIG, fetchMock)
+  it.each([
+    [422, 'rejected'],
+    [401, 'refused'],
+    [429, 'unavailable'],
+    [502, 'unavailable'],
+  ])('turns HTTP %i of the relay into the error that says "%s"', async (status, kind) => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(jsonResponse(status, { message: 'Reason' }))
 
-    const error = await sender.send(SAMPLE_REQUEST).catch((err: unknown) => err)
+    const error = await new CloudflareWorkerMailSender(BASE_CONFIG, fetchMock)
+      .send(SAMPLE_REQUEST)
+      .catch((e: unknown) => e)
 
-    expect(error).toBeInstanceOf(Error)
-    expect((error as Error).message).toBe(`Cloudflare Email Worker HTTP ${status}: Unauthorized`)
-    expect(isPermanentSmtpError(error)).toBe(true)
-  })
-
-  it.each([429, 500, 502, 503])('treats HTTP %i from Worker relay as transient so BullMQ retries', async (status) => {
-    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(jsonResponse(status, { message: 'Worker busy' }))
-    const sender = new CloudflareWorkerMailSender(BASE_CONFIG, fetchMock)
-
-    const error = await sender.send(SAMPLE_REQUEST).catch((err: unknown) => err)
-
-    expect(error).toBeInstanceOf(Error)
-    expect((error as Error).message).toBe(`Cloudflare Email Worker HTTP ${status}: Worker busy`)
-    expect(isPermanentSmtpError(error)).toBe(false)
+    expect(error).toBeInstanceOf(MailProviderError)
+    expect(error).toMatchObject({ kind, message: `Cloudflare Email Worker HTTP ${status}: Reason` })
   })
 })

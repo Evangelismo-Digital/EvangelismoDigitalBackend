@@ -41,7 +41,7 @@ describe('the outbox:triage command, as a process', { timeout: GIVE_UP_MS + 5_00
   it('ends by itself, with exit code 0, after listing the failed events', async () => {
     const publicId = randomUUID()
     await prisma.outboxEvent.create({
-      data: { publicId, type: 'FormSubmissionCreated', status: 'FAILED', payload: {} },
+      data: { publicId, type: 'FormVisitorEmailRequested', status: 'FAILED', payload: {} },
     })
 
     const { code, killed, output } = await runCommand({}, 'list')

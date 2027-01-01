@@ -1,113 +1,81 @@
 import type { SentMessageInfo } from '@infra/mail/interfaces/mail-sender.interface'
+import { MailProviderError, type MailRefusalKind } from '@infra/mail/errors/mail-provider-error'
+import { HTTP_STATUS } from '@common/constants/http-status'
 
-const HTTP_PERMANENT_CLIENT_MIN = 400
-const HTTP_PERMANENT_CLIENT_MAX = 500
-const HTTP_PAYMENT_REQUIRED = 402
-const HTTP_REQUEST_TIMEOUT = 408
-const HTTP_TOO_MANY_REQUESTS = 429
-const PERMANENT_SMTP_EQUIVALENT_CODE = 550
-const QUOTA_DETAIL_PATTERN = /quota|credit|daily|limit_reached|not_enough_credits/i
+const BETWEEN_WORDS = /([\s"'<>]+)/
+const QUOTA_DETAIL = /quota|credit|daily|limit_reached/i
 
-export interface HttpMailDispatchError extends Error {
-  statusCode?: number
-  responseCode?: number
-  isQuotaExceeded?: boolean
-  retryAfterMs?: number
-}
+/** By error code first: Brevo documents "out of credits" and "wrong key" under status 400 too. */
+const KIND_BY_CODE: ReadonlyMap<string, MailRefusalKind> = new Map([
+  ['duplicate_parameter', 'duplicate'],
+  ['request already processed', 'duplicate'],
+  ['not_enough_credits', 'quota'],
+  ['insufficient credits', 'quota'],
+  ['unauthorized', 'refused'],
+  ['permission_denied', 'refused'],
+  ['account_under_validation', 'refused'],
+  ['authentication failed', 'refused'],
+  ['api-key not found', 'refused'],
+  // "Submitted too frequently": the same request may pass in a moment.
+  ['duplicate_request', 'unavailable'],
+])
+
+const KIND_BY_STATUS: ReadonlyMap<number, MailRefusalKind> = new Map([
+  [401, 'refused'],
+  [402, 'quota'],
+  [403, 'refused'],
+  [404, 'refused'],
+  [405, 'refused'],
+  [408, 'unavailable'],
+])
+
+const isClientError = (status: number) => Math.floor(status / 100) === 4
 
 export function sanitizeMailSubject(subject: string): string {
   return subject.replaceAll('\r', ' ').replaceAll('\n', ' ').trim()
 }
 
-export function isPermanentHttpStatus(status: number): boolean {
-  return (
-    status >= HTTP_PERMANENT_CLIENT_MIN &&
-    status < HTTP_PERMANENT_CLIENT_MAX &&
-    status !== HTTP_PAYMENT_REQUIRED &&
-    status !== HTTP_REQUEST_TIMEOUT &&
-    status !== HTTP_TOO_MANY_REQUESTS
-  )
-}
-
-export function isPermanentMailHttpError(error: unknown): boolean {
-  if (typeof error !== 'object' || error === null) return false
-  const code = (error as HttpMailDispatchError).responseCode
-  return typeof code === 'number' && code >= 500 && code < 600
-}
-
-function unwrapErrorCandidate(
-  error: unknown,
-): (HttpMailDispatchError & { cause?: unknown; originalError?: unknown }) | null {
-  return typeof error === 'object' && error !== null
-    ? (error as HttpMailDispatchError & { cause?: unknown; originalError?: unknown })
-    : null
-}
-
-function isQuotaHttpResponse(status: number, detail: string): boolean {
-  if (status === HTTP_PAYMENT_REQUIRED) return true
-  return status === HTTP_TOO_MANY_REQUESTS && QUOTA_DETAIL_PATTERN.test(detail)
-}
-
-export function isProviderQuotaError(error: unknown): boolean {
-  const candidate = unwrapErrorCandidate(error)
-  if (!candidate) return false
-  if (candidate.isQuotaExceeded === true) return true
-  return isProviderQuotaError(candidate.cause) || isProviderQuotaError(candidate.originalError)
-}
-
-export function extractRetryAfterMs(error: unknown): number | undefined {
-  const candidate = unwrapErrorCandidate(error)
-  if (!candidate) return undefined
-  if (typeof candidate.retryAfterMs === 'number' && candidate.retryAfterMs > 0) return candidate.retryAfterMs
-  return extractRetryAfterMs(candidate.cause) ?? extractRetryAfterMs(candidate.originalError)
-}
-
-export function createPermanentMailError(message: string): HttpMailDispatchError {
-  const error = new Error(message) as HttpMailDispatchError
-  error.responseCode = PERMANENT_SMTP_EQUIVALENT_CODE
-  return error
-}
-
-function parseRetryAfterMs(headerValue: string | null): number | undefined {
-  if (!headerValue) return undefined
-  const trimmed = headerValue.trim()
-  if (/^\d+$/.test(trimmed)) {
-    const seconds = Number(trimmed)
-    return seconds > 0 ? seconds * 1_000 : undefined
+function kindOf(status: number, code: string, message: string): MailRefusalKind {
+  const known = KIND_BY_CODE.get(code.toLowerCase()) ?? KIND_BY_STATUS.get(status)
+  if (known) return known
+  if (status === HTTP_STATUS.TOO_MANY_REQUESTS) {
+    return QUOTA_DETAIL.test(`${code} ${message}`) ? 'quota' : 'unavailable'
   }
-  const dateMs = Date.parse(trimmed)
-  if (Number.isNaN(dateMs)) return undefined
-  const delta = dateMs - Date.now()
-  return delta > 0 ? delta : undefined
+  return isClientError(status) ? 'rejected' : 'unavailable'
 }
 
-export async function readHttpErrorDetail(response: Response): Promise<string> {
+function parseRetryAfterMs(header: string | null): number | undefined {
+  if (!header) return undefined
+  const seconds = Number(header)
+  const waitMs = Number.isNaN(seconds) ? Date.parse(header) - Date.now() : seconds * 1_000
+  return waitMs > 0 ? waitMs : undefined
+}
+
+async function readRefusal(response: Response): Promise<{ code: string; message: string }> {
+  const text = (value: unknown) => (typeof value === 'string' ? value : '')
   try {
-    const data = (await response.json()) as { message?: unknown; code?: unknown }
-    if (typeof data.message === 'string') return data.message
-    if (typeof data.code === 'string') return data.code
-    return ''
+    const body = (await response.json()) as { code?: unknown; message?: unknown } | null
+    return { code: text(body?.code), message: text(body?.message) }
   } catch {
-    return ''
+    return { code: '', message: '' }
   }
 }
 
-export async function buildHttpDispatchError(providerName: string, response: Response): Promise<HttpMailDispatchError> {
-  const detail = await readHttpErrorDetail(response)
-  const suffix = detail ? `: ${detail}` : ''
-  const error = new Error(`${providerName} HTTP ${response.status}${suffix}`) as HttpMailDispatchError
-  error.statusCode = response.status
-  if (isPermanentHttpStatus(response.status)) {
-    error.responseCode = PERMANENT_SMTP_EQUIVALENT_CODE
-  }
-  if (isQuotaHttpResponse(response.status, detail)) {
-    error.isQuotaExceeded = true
-  }
-  const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'))
-  if (retryAfterMs !== undefined) {
-    error.retryAfterMs = retryAfterMs
-  }
-  return error
+function withoutAddresses(text: string): string {
+  const words = text.split(BETWEEN_WORDS)
+  return words.map((word) => (word.includes('@') ? '[e-mail]' : word)).join('')
+}
+
+/** The provider's own words may quote the recipient, and this message goes to logs and Sentry. */
+export async function buildMailProviderError(provider: string, response: Response): Promise<MailProviderError> {
+  const { code, message } = await readRefusal(response)
+  const detail = withoutAddresses([code, message].filter(Boolean).join(' '))
+  const answer = `${provider} HTTP ${response.status}`
+  return new MailProviderError(
+    detail ? `${answer}: ${detail}` : answer,
+    kindOf(response.status, code, message),
+    parseRetryAfterMs(response.headers.get('retry-after')),
+  )
 }
 
 export async function buildHttpSentMessageInfo(

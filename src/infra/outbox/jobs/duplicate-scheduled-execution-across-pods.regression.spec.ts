@@ -61,15 +61,12 @@ function makeSharedRedis() {
 
 function makeDeps() {
   return {
-    processor: {
-      processStuckSendingEvents: vi.fn().mockResolvedValue(undefined),
-      processPendingEvents: vi.fn().mockResolvedValue(undefined),
-    },
+    runs: { recordCompletion: vi.fn().mockResolvedValue({ success: true, value: undefined }) },
     maintenance: {
-      sweepExpiredEvents: vi.fn().mockResolvedValue(undefined),
-      purgeOldEvents: vi.fn().mockResolvedValue(undefined),
+      sweepExpiredEvents: vi.fn().mockResolvedValue({ completed: true }),
+      purgeOldEvents: vi.fn().mockResolvedValue({ completed: true }),
     },
-    analyticsRetention: { purgeExpiredData: vi.fn().mockResolvedValue(undefined) },
+    analyticsRetention: { purgeExpiredData: vi.fn().mockResolvedValue({ completed: true }) },
   }
 }
 
@@ -83,7 +80,7 @@ describe('regressão: execução agendada duplicada entre pods', () => {
    * quinze agendamentos no total. Agendadores desduplicados por id mantêm cinco,
    * não importa quantos pods subam.
    */
-  it('três pods agendando resultam em CINCO agendadores, não quinze', async () => {
+  it('três pods agendando resultam em QUATRO agendadores, não quinze', async () => {
     const { schedulers, makePod } = makeSharedRedis()
 
     await startMaintenanceScheduler(makePod())
@@ -116,8 +113,6 @@ describe('regressão: execução agendada duplicada entre pods', () => {
 
     expect(deps.maintenance.sweepExpiredEvents).not.toHaveBeenCalled()
     expect(deps.maintenance.purgeOldEvents).not.toHaveBeenCalled()
-    expect(deps.processor.processPendingEvents).not.toHaveBeenCalled()
-    expect(deps.processor.processStuckSendingEvents).not.toHaveBeenCalled()
     expect(deps.analyticsRetention.purgeExpiredData).not.toHaveBeenCalled()
   })
 
@@ -140,6 +135,5 @@ describe('regressão: execução agendada duplicada entre pods', () => {
     await process(job)
 
     expect(deps.maintenance.sweepExpiredEvents).toHaveBeenCalledOnce()
-    expect(deps.processor.processPendingEvents).not.toHaveBeenCalled()
   })
 })

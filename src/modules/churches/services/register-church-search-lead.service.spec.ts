@@ -22,7 +22,7 @@ describe('RegisterChurchSearchLeadUseCase', () => {
     occurredAt: NOW,
     sendingAt: undefined,
     expiresAt: undefined,
-    pendingRecipients: [],
+    dispatchVersion: 0,
   }
 
   beforeEach(() => {

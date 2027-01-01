@@ -55,14 +55,14 @@ describe('apologetia-email-router worker.email()', () => {
   it('fans out an incoming email to every unique verified destination with anti-loop header', async () => {
     const { message, forwards } = createFakeMessage()
     const env: EmailWorkerEnv = {
-      STAFF_DESTINATIONS: ' apologeticabrasiladmin@gmail.com , peritomoacir1@gmail.com , APOLOGETICABRASILADMIN@GMAIL.COM ',
+      STAFF_DESTINATIONS: ' ana@example.com , bruno@example.com , ANA@EXAMPLE.COM ',
     }
 
     await worker.email(message, env, dummyCtx)
 
     assert.deepEqual(
       forwards.map((call) => call.to),
-      ['apologeticabrasiladmin@gmail.com', 'peritomoacir1@gmail.com'],
+      ['ana@example.com', 'bruno@example.com'],
     )
     for (const call of forwards) {
       assert.equal(call.headers?.get(FORWARDED_HEADER), '1')
@@ -77,7 +77,7 @@ describe('apologetia-email-router worker.email()', () => {
       }),
     })
     const env: EmailWorkerEnv = {
-      STAFF_DESTINATIONS: 'apologeticabrasiladmin@gmail.com,peritomoacir1@gmail.com',
+      STAFF_DESTINATIONS: 'ana@example.com,bruno@example.com',
     }
 
     await worker.email(message, env, dummyCtx)
@@ -90,14 +90,14 @@ describe('apologetia-email-router worker.email()', () => {
       to: 'equipe@apologetia.com.br',
     })
     const env: EmailWorkerEnv = {
-      STAFF_DESTINATIONS: 'equipe@apologetia.com.br,apologeticabrasiladmin@gmail.com',
+      STAFF_DESTINATIONS: 'equipe@apologetia.com.br,ana@example.com',
     }
 
     await worker.email(message, env, dummyCtx)
 
     assert.deepEqual(
       forwards.map((call) => call.to),
-      ['apologeticabrasiladmin@gmail.com'],
+      ['ana@example.com'],
     )
   })
 
@@ -105,19 +105,19 @@ describe('apologetia-email-router worker.email()', () => {
     const delivered: string[] = []
     const { message } = createFakeMessage({
       async forward(rcptTo: string) {
-        if (rcptTo === 'peritomoacir1@gmail.com') {
+        if (rcptTo === 'bruno@example.com') {
           throw new Error('Destination address not verified')
         }
         delivered.push(rcptTo)
       },
     })
     const env: EmailWorkerEnv = {
-      STAFF_DESTINATIONS: 'peritomoacir1@gmail.com,apologeticabrasiladmin@gmail.com',
+      STAFF_DESTINATIONS: 'bruno@example.com,ana@example.com',
     }
 
     await worker.email(message, env, dummyCtx)
 
-    assert.deepEqual(delivered, ['apologeticabrasiladmin@gmail.com'])
+    assert.deepEqual(delivered, ['ana@example.com'])
   })
 
   it('rejects cleanly when no valid destinations are configured', async () => {
@@ -139,7 +139,7 @@ describe('apologetia-email-router worker.fetch() POST /send (backend-only secret
   const baseEnv = () => {
     const { sent, binding } = createFakeSendBinding()
     const env: EmailWorkerEnv = {
-      STAFF_DESTINATIONS: 'apologeticabrasiladmin@gmail.com,peritomoacir1@gmail.com',
+      STAFF_DESTINATIONS: 'ana@example.com,bruno@example.com',
       NOTIFY_SECRET: SECRET,
       EMAIL: binding,
     }
@@ -203,7 +203,7 @@ describe('apologetia-email-router worker.fetch() POST /send (backend-only secret
     assert.equal(sent.length, 1)
     assert.deepEqual(sent[0], {
       from: { email: 'equipe@apologetia.com.br', name: 'ApologetIA' },
-      to: ['apologeticabrasiladmin@gmail.com', 'peritomoacir1@gmail.com'],
+      to: ['ana@example.com', 'bruno@example.com'],
       replyTo: 'maria@email.com',
       subject: 'Busca de igreja - CEP 24020-085',
       html: '<html><body><h1>Nova busca</h1></body></html>',
@@ -232,5 +232,58 @@ describe('apologetia-email-router worker.fetch() POST /send (backend-only secret
     )
     assert.equal(oldPublic.status, 404)
     assert.equal(sent.length, 0)
+  })
+
+  describe('when the e-mail cannot be sent', () => {
+    const relay = async (env: Partial<EmailWorkerEnv>) =>
+      worker.fetch(
+        new Request('https://notify.apologetia.com.br/send', {
+          method: 'POST',
+          headers: { [NOTIFY_SECRET_HEADER]: 'secret-value' },
+          body: JSON.stringify({ subject: 'Assunto', html: '<p>Oi</p>', text: 'Oi' }),
+        }),
+        { NOTIFY_SECRET: 'secret-value', STAFF_DESTINATIONS: 'ana@example.com', ...env },
+        dummyCtx,
+      )
+    const failing = (code?: string) => ({
+      EMAIL: {
+        send: async () => {
+          throw Object.assign(new Error('refused for ana@example.com'), code ? { code } : {})
+        },
+      },
+    })
+
+    for (const [code, status] of [
+      ['E_SENDER_NOT_VERIFIED', 403],
+      ['E_RECIPIENT_NOT_ALLOWED', 403],
+      ['E_ACCOUNT_SUSPENDED', 403],
+      ['E_VALIDATION_ERROR', 422],
+      ['E_CONTENT_TOO_LARGE', 422],
+      ['E_RATE_LIMIT_EXCEEDED', 429],
+      ['E_DAILY_LIMIT_EXCEEDED', 429],
+      ['E_DELIVERY_FAILED', 502],
+      ['E_INTERNAL_SERVER_ERROR', 502],
+    ] as const) {
+      it(`answers ${status} to ${code}, with the code and no address`, async () => {
+        const response = await relay(failing(code))
+
+        assert.equal(response.status, status)
+        assert.deepEqual(await response.json(), { success: false, code })
+      })
+    }
+
+    it('answers 502 to an error it does not know', async () => {
+      const response = await relay(failing())
+
+      assert.equal(response.status, 502)
+      assert.deepEqual(await response.json(), { success: false, code: 'E_UNKNOWN' })
+    })
+
+    it('answers 403 without destinations or without the e-mail service: the settings are wrong', async () => {
+      const { binding } = createFakeSendBinding()
+
+      assert.equal((await relay({ EMAIL: binding, STAFF_DESTINATIONS: '' })).status, 403)
+      assert.equal((await relay({ EMAIL: undefined })).status, 403)
+    })
   })
 })

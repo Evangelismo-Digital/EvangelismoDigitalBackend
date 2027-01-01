@@ -23,7 +23,6 @@ type UpsertCall = [string, { pattern?: string; tz?: string }, { name?: string; d
 function makeQueue() {
   return {
     upsertJobScheduler: vi.fn().mockResolvedValue(undefined),
-    removeJobScheduler: vi.fn().mockResolvedValue(true),
   } as unknown as Queue<IMaintenanceJobData>
 }
 
@@ -31,7 +30,7 @@ function upsertCalls(queue: Queue<IMaintenanceJobData>): UpsertCall[] {
   return vi.mocked(queue.upsertJobScheduler).mock.calls as unknown as UpsertCall[]
 }
 
-describe('startMaintenanceScheduler (UTC explicit, without midnight-scan)', () => {
+describe('startMaintenanceScheduler (UTC explicit)', () => {
   let queue: ReturnType<typeof makeQueue>
 
   beforeEach(() => {
@@ -39,10 +38,9 @@ describe('startMaintenanceScheduler (UTC explicit, without midnight-scan)', () =
     queue = makeQueue()
   })
 
-  it('registra exatamente os quatro agendadores ativos em UTC e remove o legado midnight-scan', async () => {
+  it('registra exatamente os quatro agendadores ativos em UTC', async () => {
     await startMaintenanceScheduler(queue)
 
-    expect(queue.removeJobScheduler).toHaveBeenCalledWith(QUEUE.SCHEDULER_IDS.MIDNIGHT_SCAN)
     expect(upsertCalls(queue).map(([id, opts, template]) => [id, opts.pattern, opts.tz, template?.name])).toEqual([
       [QUEUE.SCHEDULER_IDS.FIVE_MIN_SWEEP, CRON_SCHEDULES.EVERY_FIVE_MINUTES, 'UTC', QUEUE.JOBS.FIVE_MIN_SWEEP],
       [QUEUE.SCHEDULER_IDS.RETENTION_PURGE, CRON_SCHEDULES.RETENTION_PURGE_UTC, 'UTC', QUEUE.JOBS.RETENTION_PURGE],

@@ -1,26 +1,16 @@
 import { describe, it, expect } from 'vitest'
 import { PasswordResetDispatchStrategy } from './password-reset-dispatch.strategy'
-import { IOutboxEvent, IOutboxEventStatus } from '@infra/outbox/repositories/outbox-repository.interface'
+import { IOutboxEvent } from '@infra/outbox/repositories/outbox-repository.interface'
 import { isOk, isErr } from '@common/utils/result'
 import { InvalidPasswordResetPayloadError } from '@modules/auth/errors/invalid-password-reset-payload-error'
 import { EMAIL_CONSTANTS } from '@common/messages/constants/email/email'
 import { PASSWORD_RESET_CONSTANTS } from '@common/messages/constants/auth/password-reset'
+import { anOutboxEvent } from '../../../testing/an-outbox-event'
 
 const expiresAt = new Date(Date.now() + 15 * 60 * 1000)
 
 function makeEvent(payload: Record<string, unknown>): IOutboxEvent {
-  return {
-    id: 1,
-    publicId: 'evt-1',
-    type: 'PasswordResetRequested',
-    status: IOutboxEventStatus.PENDING,
-    payload,
-    attempts: 0,
-    occurredAt: new Date(),
-    sendingAt: undefined,
-    expiresAt,
-    pendingRecipients: [],
-  }
+  return anOutboxEvent({ type: 'PasswordResetRequested', payload, expiresAt })
 }
 
 const basePayload = {
@@ -40,9 +30,11 @@ describe('PasswordResetDispatchStrategy', async () => {
     expect(isOk(result)).toBe(true)
     if (!isOk(result)) return
 
-    expect(result.value.emails).toHaveLength(1)
-    const [email] = result.value.emails
+    const { email } = result.value
     expect(email.to).toBe('joao@test.com')
+    expect(email.channel).toBe('brevo')
+    // Marks it as asked for, so an old spam complaint does not lock the person out.
+    expect(email.requestedByRecipient).toBe(true)
     expect(email.subject).toBe(EMAIL_CONSTANTS.PASSWORD_RECOVERY_SUBJECT)
     expect(email.context).toEqual({ type: 'password-reset', recipient: 'user' })
   })
@@ -53,7 +45,7 @@ describe('PasswordResetDispatchStrategy', async () => {
     expect(isOk(result)).toBe(true)
     if (!isOk(result)) return
 
-    const [email] = result.value.emails
+    const { email } = result.value
     expect(email.message).toContain('token-cru-abc123')
     expect(email.html).toContain('token-cru-abc123')
   })
@@ -67,6 +59,17 @@ describe('PasswordResetDispatchStrategy', async () => {
     expect(result.value.jobOptions).toEqual({
       attempts: PASSWORD_RESET_CONSTANTS.JOB_ATTEMPTS,
       backoff: { type: 'fixed', delay: PASSWORD_RESET_CONSTANTS.JOB_BACKOFF_DELAY_MS },
+    })
+  })
+
+  it.each([
+    ['from the event', new Date('2027-01-01T15:30:00Z'), '2027-01-01T18:00:00Z', '12:30'],
+    ['from the payload when the event has none', undefined, '2027-01-01T18:00:00Z', '15:00'],
+  ])('tells until when the link works, in Brasília time, %s', async (_source, expiresAt, tokenExpiresAt, time) => {
+    const event = { ...makeEvent({ ...basePayload, tokenExpiresAt }), expiresAt }
+
+    expect(await strategy.buildDispatch(event)).toMatchObject({
+      value: { email: { message: expect.stringContaining(time) as string } },
     })
   })
 

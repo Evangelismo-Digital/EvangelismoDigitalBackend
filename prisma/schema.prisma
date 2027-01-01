@@ -188,23 +188,21 @@ model ConstantContactCredential {
   @@map("constant_contact_credentials")
 }
 
+/// Um evento = um e-mail para um destinatário.
 model OutboxEvent {
-  id                     Int               @id @default(autoincrement())
-  publicId               String            @unique @default(uuid(7)) @map("public_id")
-  type                   String
-  status                 OutboxEventStatus @default(PENDING) @map("status")
-  payload                Json
-  attempts               Int               @default(0)
-  dispatchVersion        Int               @default(0) @map("dispatch_version")
-  occurredAt             DateTime          @default(now()) @map("ocurred_at")
-  sendingAt              DateTime?         @map("sending_at")
-  nextAttemptAt          DateTime?         @map("next_attempt_at")
-  failedAt               DateTime?         @map("failed_at")
-  expiresAt              DateTime?         @map("expires_at")
-  lastErrorCode          String?           @map("last_error_code")
-  // Vazio = despacha o lote completo; não-vazio = re-tenta apenas estas chaves/destinatários (retry seletivo)
-  pendingRecipients      String[]          @default([]) @map("pending_recipients")
-  permanentRecipientKeys String[]          @default([]) @map("permanent_recipient_keys")
+  id              Int               @id @default(autoincrement())
+  publicId        String            @unique @default(uuid(7)) @map("public_id")
+  type            String
+  status          OutboxEventStatus @default(PENDING) @map("status")
+  payload         Json
+  attempts        Int               @default(0)
+  dispatchVersion Int               @default(0) @map("dispatch_version")
+  occurredAt      DateTime          @default(now()) @map("ocurred_at")
+  sendingAt       DateTime?         @map("sending_at")
+  nextAttemptAt   DateTime?         @map("next_attempt_at")
+  failedAt        DateTime?         @map("failed_at")
+  expiresAt       DateTime?         @map("expires_at")
+  lastErrorCode   String?           @map("last_error_code")
 
   @@index([status, occurredAt])
   @@index([status, sendingAt])
@@ -224,6 +222,15 @@ model MailChannelControl {
   updatedAt           DateTime  @updatedAt @map("updated_at")
 
   @@map("mail_channel_control")
+}
+
+/// Última conclusão de cada limpeza agendada. No Postgres porque o Redis é volátil: é o que
+/// permite rodar na inicialização uma limpeza perdida e manter o alerta de atraso após um restart.
+model MaintenanceRun {
+  phase           String   @id
+  lastCompletedAt DateTime @map("last_completed_at")
+
+  @@map("maintenance_runs")
 }
 
 /// Endereços suprimidos via webhook da Brevo (hard_bounce / spam / blocked).

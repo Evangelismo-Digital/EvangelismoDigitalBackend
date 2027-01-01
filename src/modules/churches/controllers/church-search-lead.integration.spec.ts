@@ -59,16 +59,12 @@ import { app } from 'app'
 import { CloudflareWorkerMailSender } from '@infra/mail/cloudflare-worker-mail-sender'
 import { SendEmailUseCase } from '@infra/mail/services/send-email.service'
 import { prisma } from '@infra/database/prisma'
-import { DatabaseContext } from '@infra/database/prisma/helpers/database-context'
-import { PrismaErrorMapper } from '@infra/database/prisma/utils/prisma-error-mapper'
 import { getMailQueue } from '@infra/mail/queue/mail-queue'
 import { startMailWorker } from '@infra/mail/workers/mail-worker'
-import { OUTBOX_EVENT_TYPES } from '@infra/outbox/interfaces/outbox-event-input'
 import { OutboxProcessor } from '@infra/outbox/jobs/outbox-processor'
-import { OutboxDispatchStrategyRegistry } from '@infra/outbox/jobs/outbox-dispatch-strategy-registry'
-import { PrismaOutboxRepository } from '@infra/outbox/repositories/prisma-outbox-event.repository'
+import { makeOutboxDispatchStrategyRegistry } from '@infra/outbox/jobs/make-outbox-dispatch-registry'
+import { makeOutboxRepository } from '@infra/outbox/factories/make-outbox-repository'
 import { closeAllRedisConnections } from '@infra/redis/clients/clients'
-import { ChurchSearchLeadDispatchStrategy } from '@modules/churches/strategies/church-search-lead-dispatch.strategy'
 
 let server: http.Server
 let worker: ReturnType<typeof startMailWorker>
@@ -103,6 +99,12 @@ function startMockWorkerRelay(): Promise<http.Server> {
   })
 }
 
+/** Sends the only event there is, as the dispatch worker would. */
+async function dispatchSavedEvent() {
+  const { publicId } = await prisma.outboxEvent.findFirstOrThrow()
+  await processor.processByPublicId(publicId)
+}
+
 async function cleanup() {
   await prisma.outboxEvent.deleteMany()
   await getMailQueue().obliterate({ force: true })
@@ -115,15 +117,8 @@ beforeAll(async () => {
 
   await app.ready()
 
-  const outboxRepo = new PrismaOutboxRepository(
-    new DatabaseContext(),
-    new PrismaErrorMapper({}),
-    new PrismaErrorMapper({}),
-  )
-  const registry = new OutboxDispatchStrategyRegistry([
-    [OUTBOX_EVENT_TYPES.CHURCH_SEARCH_LEAD_CREATED, new ChurchSearchLeadDispatchStrategy('equipe@apologetia.com.br')],
-  ])
-  processor = new OutboxProcessor(outboxRepo, registry)
+  const outboxRepo = makeOutboxRepository()
+  processor = new OutboxProcessor(outboxRepo, makeOutboxDispatchStrategyRegistry())
   worker = startMailWorker(outboxRepo)
 })
 
@@ -161,7 +156,7 @@ describe('POST /churches/search-leads (integration: HTTP -> Outbox -> BullMQ -> 
     expect(res.statusCode).toBe(202)
     expect(res.body).toEqual({ ok: true })
 
-    await processor.processPendingEvents()
+    await dispatchSavedEvent()
 
     await vi.waitFor(
       async () => {
@@ -197,7 +192,7 @@ describe('POST /churches/search-leads (integration: HTTP -> Outbox -> BullMQ -> 
 
     expect(res.statusCode).toBe(202)
 
-    await processor.processPendingEvents()
+    await dispatchSavedEvent()
 
     await vi.waitFor(
       async () => {

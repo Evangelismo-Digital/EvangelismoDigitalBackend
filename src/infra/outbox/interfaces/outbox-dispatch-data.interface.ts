@@ -2,11 +2,11 @@ import { IMailJobData } from '@infra/mail/interfaces/mail-job-data.interface'
 
 export interface IOutboxDispatchData {
   publicId: string
-  emails: IMailJobData[]
-  /** Monotonic claim version so stale callbacks can never overwrite a newer claim. */
-  dispatchVersion?: number
-  /** Outbox cycle number (1..MAX_DISPATCH_ATTEMPTS) of this claim. */
-  attemptNumber?: number
-  /** ISO string (dados de job são serializados como JSON). Presente apenas em eventos expiráveis. */
+  email: IMailJobData
+  /** The claim this job belongs to: a job of an older claim can never change the event. */
+  dispatchVersion: number
+  /** Outbox cycle of this claim (1..MAX_DISPATCH_ATTEMPTS). */
+  attemptNumber: number
+  /** ISO string (job data is serialised as JSON). Only on events that expire. */
   expiresAt?: string
 }

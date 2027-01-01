@@ -199,23 +199,23 @@ groups:
     rules:
       - alert: SmtpDispatchFailure
         expr: |
-          sum(increase(emails_failed_total{error_type="smtp"}[15m]))
+          sum(increase(emails_failed_total{error_type="provider"}[15m]))
             / clamp_min(sum(increase(emails_sent_total[15m])) + sum(increase(emails_failed_total[15m])), 1) > 0.2
         for: 10m
         labels:
           severity: warning
         annotations:
-          summary: 'Taxa de falha de envio SMTP acima de 20%'
-          description: 'Mais de 20% das tentativas de envio de e-mail falharam por erro SMTP na janela de 15 minutos.'
+          summary: 'Mais de 20% dos envios de e-mail recusados pelo provedor'
+          description: 'A Brevo ou o worker da Cloudflare respondeu com erro a mais de 20% das tentativas em 15 minutos. O motivo está nos logs do worker ("Falha ao enviar o e-mail").'
 
       - alert: EmailInfraFailure
-        expr: increase(emails_failed_total{error_type="infra"}[15m]) > 0
+        expr: increase(emails_failed_total{error_type="no_answer"}[15m]) > 0
         for: 5m
         labels:
           severity: warning
         annotations:
-          summary: 'Falhas de infraestrutura no envio de e-mail'
-          description: 'Falhas classificadas como "infra" no envio de e-mail nos últimos 15 minutos.'
+          summary: 'Provedor de e-mail sem responder'
+          description: 'Tentativas de envio terminaram sem resposta (rede, tempo esgotado ou circuito aberto) nos últimos 15 minutos.'
 
       - alert: EmailPermanentRejectionRate
         expr: increase(emails_permanent_rejections_total[15m]) > 5
@@ -223,8 +223,8 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: 'Detecção de rejeições permanentes SMTP (5xx/EENVELOPE)'
-          description: 'Mais de 5 rejeições permanentes (destinatários inválidos ou caixas inexistentes) nos últimos 15 minutos.'
+          summary: 'Muitos e-mails recusados de vez pelo provedor'
+          description: 'Mais de 5 e-mails que o provedor nunca vai aceitar (endereço ou conteúdo inválido) nos últimos 15 minutos.'
 
       - alert: OutboxRevertFailed
         expr: increase(outbox_events_revert_failed_total[15m]) > 0
@@ -248,8 +248,17 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: 'Evento do outbox marcado como FAILED terminal (poison message)'
-          description: 'Evento(s) excederam o limite de tentativas de dispatch e foram marcados como FAILED terminal na última hora.'
+          summary: 'Um e-mail não foi entregue e não será mais tentado ({{ $labels.reason }})'
+          description: 'PROVIDER_PERMANENT: o provedor recusou. TRANSIENT_EXHAUSTED: falhou em todos os ciclos. PAYLOAD_INVALID: defeito nosso. Veja quais com "outbox:triage list" e, corrigida a causa, use "retry". São apagados após 7 dias.'
+
+      # Só redefinição de senha vence. Enquanto a cota diária da Brevo estiver esgotada, todas se perdem.
+      - alert: PasswordResetLost
+        expr: sum by (reason) (increase(outbox_events_expired_total[1h])) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: 'Redefinição de senha venceu sem ser enviada ({{ $labels.reason }})'
+          description: 'Alguém pediu para redefinir a senha e não recebeu o e-mail. channel_paused: a Brevo está pausada (cota ou credencial). too_late: o worker ficou parado por mais tempo que a validade do link.'
 
       - alert: OutboxDispatchEnqueueFailing
         expr: increase(outbox_dispatch_enqueue_failed_total[10m]) > 0
@@ -290,9 +299,11 @@ groups:
           summary: 'Fase de manutenção repetindo com frequência ({{ $labels.phase }})'
           description: 'A fase "{{ $labels.phase }}" vem falhando e sendo repetida pelo BullMQ; ela ainda se recupera, mas a causa (Redis/banco instável) deve ser investigada antes de esgotar as tentativas.'
 
-      # O valor nasce no início do worker: uma fase que nunca concluiu também alerta.
+      # O worker publica ao iniciar o valor guardado no banco; uma fase que nunca concluiu vale 0 e também alerta.
       - alert: MaintenanceCleanupOverdue
         expr: time() - max by (phase) (maintenance_phase_last_success_timestamp_seconds) > 26 * 3600
+        # Ao iniciar, o worker executa a limpeza perdida: só alerta se ela não terminar.
+        for: 15m
         labels:
           severity: critical
         annotations:
@@ -300,7 +311,8 @@ groups:
           description: 'As limpezas rodam todo dia. Sem elas, dados vencidos, inclusive pessoais, continuam no banco: verifique o worker, o Redis e os erros da fase nos logs.'
 
       - alert: MaintenanceSchedulerStalled
-        expr: increase(outbox_cron_runs_total{phase="five_min_sweep"}[30m]) == 0
+        # A soma: com vários workers, cada execução acontece em um só.
+        expr: sum(increase(outbox_cron_runs_total{phase="five_min_sweep"}[30m])) == 0
         for: 15m
         labels:
           severity: critical
@@ -347,13 +359,22 @@ groups:
           description: 'O atraso p95 até a republicação na classe {{ $labels.class }} excedeu 120s nos últimos 15 minutos.'
 
       - alert: MailChannelPaused
-        expr: max by (channel) (mail_channel_paused) > 0
+        expr: max by (channel) (mail_channel_paused{reason="QUOTA_EXCEEDED"}) > 0
         for: 5m
         labels:
           severity: warning
         annotations:
-          summary: 'Canal de e-mail "{{ $labels.channel }}" pausado por cota ou indisponibilidade'
-          description: 'O canal {{ $labels.channel }} está pausado em MailChannelControl; envios válidos aguardam a retomada automática sem queimar tentativas.'
+          summary: 'Canal de e-mail "{{ $labels.channel }}" pausado: cota esgotada'
+          description: 'Os e-mails deste canal esperam, sem gastar tentativas, e voltam sozinhos quando a cota renovar. Redefinições de senha vencem antes disso (veja PasswordResetLost).'
+
+      - alert: MailChannelCredentialsRefused
+        expr: max by (channel) (mail_channel_paused{reason="CREDENTIALS_REFUSED"}) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'Canal de e-mail "{{ $labels.channel }}" parado: credencial ou configuração recusada'
+          description: 'Nenhum e-mail sai por este canal até alguém corrigir. Brevo: confira BREVO_API_KEY e se o IP do servidor está autorizado. Cloudflare: CLOUDFLARE_EMAIL_NOTIFY_SECRET e os segredos do worker. Nada se perde: a cada 15 minutos um e-mail é tentado e, aceito, o canal reabre sozinho.'
 
   # ---------------------------------------------------------------------------
   - name: providers

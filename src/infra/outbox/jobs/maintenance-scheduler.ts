@@ -38,10 +38,6 @@ const MAINTENANCE_SCHEDULES: readonly MaintenanceSchedule[] = [
 export async function startMaintenanceScheduler(
   queue: Queue<IMaintenanceJobData> = getMaintenanceQueue(),
 ): Promise<void> {
-  if (typeof queue.removeJobScheduler === 'function') {
-    await queue.removeJobScheduler(QUEUE.SCHEDULER_IDS.MIDNIGHT_SCAN).catch(() => undefined)
-  }
-
   for (const schedule of MAINTENANCE_SCHEDULES) {
     await queue.upsertJobScheduler(
       schedule.schedulerId,

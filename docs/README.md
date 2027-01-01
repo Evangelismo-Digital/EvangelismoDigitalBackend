@@ -25,10 +25,13 @@ vence** — e o documento está com defeito, não o código.
 
 ## O que está em aberto
 
-O item com maior consequência mora no documento de avaliação do BullMQ: **a
-outbox não tem `claim()`/CAS**, e é esse o pré-requisito real para um segundo
-pod de worker. A manutenção agendada já é segura com N pods (Job Schedulers do
-BullMQ), mas o fan-out de pub/sub do `OutboxSignal` não é.
+A outbox e a manutenção agendada já são seguras com vários workers: o evento é
+reivindicado com um UPDATE condicional e cada tarefa sai uma vez só da fila. A chave
+contra envio duplicado foi provada com a Brevo real (`npm run test:mail:live`).
+
+O webhook da Brevo está cadastrado para `https://api.apologetia.com.br/webhooks/brevo`,
+endereço que ainda não existe: falta apontá-lo para a VPS (ver
+[`adr/0001`](adr/0001-brevo-transactional-suppression-webhook.md)).
 
 ## Convenções
 

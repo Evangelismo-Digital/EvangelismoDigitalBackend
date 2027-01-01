@@ -1,6 +1,7 @@
 import { Job, Worker } from 'bullmq'
-import { OutboxProcessor } from './outbox-processor'
-import { CleanupRunResult, OutboxMaintenance } from './outbox-maintenance'
+import type { IMaintenanceRunRepository } from '@infra/outbox/repositories/maintenance-run.repository'
+import { isErr } from '@common/utils/result'
+import { OutboxMaintenance } from './outbox-maintenance'
 import { AnalyticsRetention } from './analytics-retention'
 import { logger } from '@infra/logger'
 import { captureError } from '@infra/sentry/capture'
@@ -18,23 +19,33 @@ import { attachRedisLogger } from '@infra/redis/connections/redis-bullMQ-connect
 import { logWorkerErrors } from '@infra/redis/connections/log-worker-errors'
 import { IMaintenanceJobData } from '@infra/outbox/interfaces/maintenance-job-data.interface'
 
+/** `completed: false` = it stopped at its time limit, or another worker is on it. That is not a success. */
+interface PhaseResult {
+  readonly completed: boolean
+}
+
 export interface MaintenanceDeps {
-  processor?: OutboxProcessor
+  runs: IMaintenanceRunRepository
   maintenance: OutboxMaintenance
   analyticsRetention: AnalyticsRetention
-  loginData: { eraseOldLoginRecords(): Promise<void>; clearExpiredResetLinks(): Promise<void> }
+  loginData: { eraseOldLoginRecords(): Promise<PhaseResult>; clearExpiredResetLinks(): Promise<void> }
   marketing?: { sweep(): Promise<void>; eraseFinished(): Promise<void> }
 }
 
 interface Phase {
   name: string
-  run: (job: MaintenanceJob) => Promise<unknown>
+  run: (job: MaintenanceJob) => Promise<PhaseResult>
   errorMessage: string
-  onSuccess?: string
   sentryContext?: Record<string, unknown>
 }
 
 type MaintenanceJob = Job<IMaintenanceJobData>
+
+/** For the phases that either finish or throw. */
+async function finishing(work: Promise<void>): Promise<PhaseResult> {
+  await work
+  return { completed: true }
+}
 
 function parseIsoDate(iso: string | undefined): Date | undefined {
   if (!iso) return undefined
@@ -63,7 +74,7 @@ function fiveMinSweepPhases({ maintenance, marketing }: MaintenanceDeps): Phase[
   if (marketing) {
     phases.push({
       name: 'marketing_recovery',
-      run: () => marketing.sweep(),
+      run: () => finishing(marketing.sweep()),
       errorMessage: 'Falha na recuperação de inscrições de marketing',
       sentryContext: { phase: 'marketing_recovery' },
     })
@@ -86,7 +97,7 @@ function retentionPurgePhases({ maintenance, loginData, marketing }: Maintenance
     },
     {
       name: 'reset_links_cleanup',
-      run: () => loginData.clearExpiredResetLinks(),
+      run: () => finishing(loginData.clearExpiredResetLinks()),
       errorMessage: 'Falha ao apagar links de redefinição de senha vencidos',
     },
   ]
@@ -94,7 +105,7 @@ function retentionPurgePhases({ maintenance, loginData, marketing }: Maintenance
   if (marketing) {
     phases.push({
       name: 'marketing_erase_finished',
-      run: () => marketing.eraseFinished(),
+      run: () => finishing(marketing.eraseFinished()),
       errorMessage: 'Falha ao apagar inscrições de marketing finalizadas',
     })
   }
@@ -141,40 +152,37 @@ const PHASE_BUILDERS = new Map<string, (deps: MaintenanceDeps) => Phase[]>([
   [QUEUE.JOBS.EXPIRY_SWEEP_CONTINUATION, expiryContinuationPhases],
 ])
 
-function markFinished({ name }: Phase): void {
-  collectMetricsMaintenanceLastSuccess?.set({ phase: name }, Date.now() / 1000)
+async function markFinished({ name }: Phase, runs: IMaintenanceRunRepository): Promise<void> {
+  const now = new Date()
+  collectMetricsMaintenanceLastSuccess?.set({ phase: name }, now.getTime() / 1000)
+
+  const recorded = await runs.recordCompletion(name, now)
+  // The work is done: at worst a restart runs this cleanup once more.
+  if (isErr(recorded)) logger.warn({ err: recorded.error, phase: name }, 'Conclusão da limpeza não registrada no banco')
 }
 
 function phasesFor(jobName: string, deps: MaintenanceDeps): Phase[] {
   return PHASE_BUILDERS.get(jobName)?.(deps) ?? []
 }
 
+export function phaseNamesOf(jobName: string, deps: MaintenanceDeps): string[] {
+  return phasesFor(jobName, deps).map(({ name }) => name)
+}
+
 function isFinalAttempt(job: MaintenanceJob): boolean {
   return job.attemptsMade + 1 >= (job.opts.attempts ?? 1)
 }
 
-function isCleanupRunResult(value: unknown): value is CleanupRunResult {
-  return typeof value === 'object' && value !== null && 'acquired' in value && 'completed' in value
-}
-
-function shouldMarkComplete(result: unknown): boolean {
-  if (!isCleanupRunResult(result)) return true
-  return result.acquired && result.completed
-}
-
-async function runPhase(phase: Phase, job: MaintenanceJob): Promise<{ error: unknown } | null> {
+async function runPhase(
+  phase: Phase,
+  job: MaintenanceJob,
+  runs: IMaintenanceRunRepository,
+): Promise<{ error: unknown } | null> {
   collectMetricsOutboxCronRuns?.inc({ phase: phase.name })
 
   try {
-    const result = await phase.run(job)
-    if (shouldMarkComplete(result)) {
-      markFinished(phase)
-    }
-
-    if (phase.onSuccess) {
-      logger.info(phase.onSuccess)
-    }
-
+    const { completed } = await phase.run(job)
+    if (completed) await markFinished(phase, runs)
     return null
   } catch (error) {
     reportPhaseFailure(phase, job, error)
@@ -199,10 +207,10 @@ function reportPhaseFailure(phase: Phase, job: MaintenanceJob, error: unknown): 
   }
 }
 
-async function runAllPhases(phases: Phase[], job: MaintenanceJob): Promise<unknown[]> {
+async function runAllPhases(phases: Phase[], job: MaintenanceJob, runs: IMaintenanceRunRepository): Promise<unknown[]> {
   const failures: unknown[] = []
   for (const phase of phases) {
-    const outcome = await runPhase(phase, job)
+    const outcome = await runPhase(phase, job, runs)
     if (outcome) failures.push(outcome.error)
   }
   return failures
@@ -224,7 +232,7 @@ export function createMaintenanceJobProcessor(deps: MaintenanceDeps) {
       return
     }
 
-    const failures = await runAllPhases(phases, job)
+    const failures = await runAllPhases(phases, job, deps.runs)
 
     if (failures.length > 0 && !isFinalAttempt(job)) {
       throw asThrowable(failures)
@@ -232,7 +240,19 @@ export function createMaintenanceJobProcessor(deps: MaintenanceDeps) {
   }
 }
 
+/** Born at 0: `increase()` cannot see the first failure of a series whose first value is 1. */
+function publishZeroes(deps: MaintenanceDeps): void {
+  for (const jobName of PHASE_BUILDERS.keys()) {
+    for (const phase of phaseNamesOf(jobName, deps)) {
+      collectMetricsOutboxCronRuns?.inc({ phase }, 0)
+      collectMetricsOutboxCronFailures?.inc({ phase, outcome: 'retrying' }, 0)
+      collectMetricsOutboxCronFailures?.inc({ phase, outcome: 'exhausted' }, 0)
+    }
+  }
+}
+
 export function startMaintenanceWorker(deps: MaintenanceDeps): Worker<IMaintenanceJobData> {
+  publishZeroes(deps)
   const workerConnection = createWorkerConnection()
   attachRedisLogger(workerConnection, 'MaintenanceWorker')
 

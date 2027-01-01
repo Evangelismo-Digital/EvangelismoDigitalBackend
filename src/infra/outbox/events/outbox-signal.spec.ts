@@ -100,7 +100,7 @@ describe('OutboxSignal', () => {
   describe('subscribe', () => {
     it('inscreve-se com sucesso e processa uma mensagem válida', async () => {
       const onSignal = vi.fn().mockResolvedValue(undefined)
-      const event = { publicId: 'evt-1', type: 'FormSubmissionCreated' }
+      const event = { publicId: 'evt-1', type: 'FormVisitorEmailRequested' }
 
       await OutboxSignal.subscribe(onSignal)
 

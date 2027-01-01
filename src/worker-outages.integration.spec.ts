@@ -14,7 +14,6 @@ import { QUEUE } from '@common/messages/constants/queue/queue'
 import { env } from '@config/env/index'
 import { prisma } from '@infra/database/prisma'
 import { getMailQueue } from '@infra/mail/queue/mail-queue'
-import type { IOutboxEvent } from '@infra/outbox/repositories/outbox-repository.interface'
 import { getMaintenanceQueue } from '@infra/outbox/queue/maintenance-queue'
 import { closeOutboxRecoveryQueue, getOutboxRecoveryQueue } from '@infra/outbox/queue/outbox-recovery-queue'
 import { closeOutboxDispatchQueue, enqueueOutboxDispatch } from '@infra/outbox/queue/outbox-dispatch-queue'
@@ -71,14 +70,14 @@ const eventsLeft = () => prisma.outboxEvent.count()
 const newForm = () =>
   prisma.outboxEvent.create({
     data: {
-      type: 'FormSubmissionCreated',
-      payload: { name: 'Maria', lastName: 'Souza', email: MARIA, decisaoPorCristo: false },
+      type: 'FormVisitorEmailRequested',
+      payload: { name: 'Maria', email: MARIA, decisaoPorCristo: false },
     },
   })
 
 /** What the API does after saving the form. */
 async function submitForm(): Promise<void> {
-  await enqueueOutboxDispatch((await newForm()) as unknown as IOutboxEvent)
+  await enqueueOutboxDispatch(await newForm())
 }
 
 const sweep = () => getOutboxRecoveryQueue().add(QUEUE.JOBS.OUTBOX_RECOVERY, {})

@@ -81,11 +81,10 @@ async function verifyPointToPointDispatch() {
     for (let i = 1; i <= 4; i++) {
       const created = await prisma.outboxEvent.create({
         data: {
-          type: 'FormSubmissionCreated',
+          type: 'FormVisitorEmailRequested',
           status: 'PENDING',
           payload: {
             name: `SmokeTest${i}`,
-            lastName: 'MultiPod',
             email: `smoketest-${Date.now()}-${i}@example.com`,
             decisaoPorCristo: false,
           },
@@ -100,7 +99,7 @@ async function verifyPointToPointDispatch() {
 
     // Enqueue each event to outbox-dispatch-queue
     for (const evt of testEvents) {
-      await queue.add('outbox-dispatch', { publicId: evt.publicId, event: evt }, { jobId: evt.publicId })
+      await queue.add('outbox-dispatch', { publicId: evt.publicId }, { jobId: evt.publicId })
     }
     console.log(`Enqueued ${testEvents.length} jobs to outbox-dispatch-queue.`)
 
@@ -126,7 +125,9 @@ async function verifyPointToPointDispatch() {
         // Verify attempts === 1 for each row
         for (const row of rows) {
           if (row.attempts !== 1) {
-            throw new Error(`Event ${row.publicId} has attempts=${row.attempts} (expected exactly 1). Fan-out detected!`)
+            throw new Error(
+              `Event ${row.publicId} has attempts=${row.attempts} (expected exactly 1). Fan-out detected!`,
+            )
           }
         }
         console.log('✔ All 4 events claimed point-to-point with attempts === 1 (no duplicate attempts, zero fan-out)!')

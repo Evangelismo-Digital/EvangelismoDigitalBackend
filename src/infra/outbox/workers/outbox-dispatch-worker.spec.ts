@@ -37,26 +37,14 @@ vi.mock('@infra/sentry/capture', () => ({
 
 import { QUEUE } from '@common/messages/constants/queue/queue'
 import { WORKER_CONSTANTS } from '@common/messages/constants/workers/workers'
-import { IOutboxEvent, IOutboxEventStatus } from '@infra/outbox/repositories/outbox-repository.interface'
 import { OutboxProcessor } from '@infra/outbox/jobs/outbox-processor'
 import { createOutboxDispatchJobProcessor, startOutboxDispatchWorker } from './outbox-dispatch-worker'
 
 describe('outbox-dispatch-worker', () => {
-  const fakeEvent: IOutboxEvent = {
-    id: 1,
-    publicId: 'evt-worker-123',
-    type: 'FormSubmissionCreated',
-    status: IOutboxEventStatus.PENDING,
-    payload: {},
-    attempts: 0,
-    occurredAt: new Date(),
-    sendingAt: undefined,
-    expiresAt: undefined,
-    pendingRecipients: [],
-  }
+  const PUBLIC_ID = 'evt-worker-123'
 
   const mockProcessor = {
-    processSingleEvent: vi.fn(),
+    processByPublicId: vi.fn(),
   } as unknown as OutboxProcessor
 
   beforeEach(() => {
@@ -64,30 +52,30 @@ describe('outbox-dispatch-worker', () => {
   })
 
   describe('createOutboxDispatchJobProcessor', () => {
-    it('processa o evento da mensagem chamando processSingleEvent', async () => {
+    it('processa o evento da mensagem chamando processByPublicId', async () => {
       const jobHandler = createOutboxDispatchJobProcessor(mockProcessor)
       const fakeJob = {
         id: 'job-1',
-        data: { publicId: fakeEvent.publicId, event: fakeEvent },
+        data: { publicId: PUBLIC_ID },
       }
 
       await jobHandler(fakeJob as never)
 
-      expect(mockProcessor.processSingleEvent).toHaveBeenCalledWith(fakeEvent)
+      expect(mockProcessor.processByPublicId).toHaveBeenCalledExactlyOnceWith(PUBLIC_ID)
     })
 
     it('captura erro no Sentry e propaga a exceção para que o BullMQ realize o retry', async () => {
       const jobHandler = createOutboxDispatchJobProcessor(mockProcessor)
       const testError = new Error('Falha no processador')
-      vi.mocked(mockProcessor.processSingleEvent).mockRejectedValueOnce(testError)
+      vi.mocked(mockProcessor.processByPublicId).mockRejectedValueOnce(testError)
 
       const fakeJob = {
         id: 'job-1',
-        data: { publicId: fakeEvent.publicId, event: fakeEvent },
+        data: { publicId: PUBLIC_ID },
       }
 
       await expect(jobHandler(fakeJob as never)).rejects.toThrow(testError)
-      expect(mockCaptureError).toHaveBeenCalledWith(testError, { jobId: 'job-1', publicId: fakeEvent.publicId })
+      expect(mockCaptureError).toHaveBeenCalledWith(testError, { jobId: 'job-1', publicId: PUBLIC_ID })
     })
   })
 

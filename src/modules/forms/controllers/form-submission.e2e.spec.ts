@@ -227,7 +227,7 @@ describe('POST /forms/submit-form — marketing opt-in', () => {
 
     await submit(form)
 
-    const events = await prisma.outboxEvent.findMany({ where: { type: 'FormSubmissionCreated' } })
+    const events = await prisma.outboxEvent.findMany()
     expect(events.filter((event) => JSON.stringify(event.payload).includes(form.email))).toHaveLength(0)
   })
 })

@@ -2,6 +2,7 @@ import 'dotenv/config'
 import { z } from 'zod'
 import ms from 'ms'
 import { ENV_CONSTANTS } from '@common/messages/constants/env/env'
+import { refuseExampleSecretsInProduction } from './example-secrets'
 import { optionalEnv } from './optional-env'
 
 const envSchema = z.object({
@@ -181,9 +182,6 @@ const envSchema = z.object({
 
   // ADMIN EMAIL (also used by Alertmanager; kept as single email)
   ADMIN_EMAIL: z.email(),
-  // Optional single staff routing address (e.g. Cloudflare Email Routing group).
-  // Falls back to ADMIN_EMAIL when empty/unset.
-  STAFF_EMAIL: optionalEnv(z.email()),
 
   // Seed data (dev/local only — override for anything beyond a throwaway local DB)
   SEED_ADMIN_PASSWORD: z.string().min(8).default('ChangeMe123!SeedAdmin'),
@@ -283,7 +281,7 @@ const envSchema = z.object({
   CTCT_AUTH_TOKEN_URL: optionalEnv(z.url()),
 })
 
-const _env = envSchema.safeParse(process.env)
+const _env = envSchema.superRefine(refuseExampleSecretsInProduction).safeParse(process.env)
 
 if (!_env.success) {
   // `process.stderr`, not `console`: this runs at import time and the logger

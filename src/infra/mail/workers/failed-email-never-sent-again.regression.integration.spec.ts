@@ -28,17 +28,15 @@ vi.mock('@common/messages/constants/workers/workers', async (original) => {
   return { WORKER_CONSTANTS: { ...WORKER_CONSTANTS, QUEUE: { ...WORKER_CONSTANTS.QUEUE, BACKOFF_DELAY_MS: 10 } } }
 })
 
-import { DatabaseContext } from '@infra/database/prisma/helpers/database-context'
 import { prisma } from '@infra/database/prisma'
-import { PrismaErrorMapper } from '@infra/database/prisma/utils/prisma-error-mapper'
 import { getMailQueue } from '@infra/mail/queue/mail-queue'
 import { makeOutboxDispatchStrategyRegistry } from '@infra/outbox/jobs/make-outbox-dispatch-registry'
 import { OutboxProcessor } from '@infra/outbox/jobs/outbox-processor'
-import { PrismaOutboxRepository } from '@infra/outbox/repositories/prisma-outbox-event.repository'
+import { makeOutboxRepository } from '@infra/outbox/factories/make-outbox-repository'
 import { closeAllRedisConnections } from '@infra/redis/clients/clients'
 import { startMailWorker } from './mail-worker'
 
-const outbox = new PrismaOutboxRepository(new DatabaseContext(), new PrismaErrorMapper({}), new PrismaErrorMapper({}))
+const outbox = makeOutboxRepository()
 const processor = new OutboxProcessor(outbox, makeOutboxDispatchStrategyRegistry())
 const worker = startMailWorker(outbox)
 
@@ -48,8 +46,8 @@ const up = async () => ({ messageId: 'ok' })
 const newForm = (email: string) =>
   prisma.outboxEvent.create({
     data: {
-      type: 'FormSubmissionCreated',
-      payload: { name: 'Maria', lastName: 'Souza', email, decisaoPorCristo: false },
+      type: 'FormVisitorEmailRequested',
+      payload: { name: 'Maria', email, decisaoPorCristo: false },
     },
   })
 const statusOf = async (publicId: string) =>
@@ -60,10 +58,10 @@ const sentTo = (email: string) =>
   )
 const until = (check: () => Promise<void>) => vi.waitFor(check, { timeout: 5_000, interval: 20 })
 
-/** Simula a passagem da janela de backoff e executa a varredura de pendentes. */
+/** Simula o fim da espera e despacha de novo o que está pendente. */
 const sweep = async () => {
   await prisma.outboxEvent.updateMany({ data: { nextAttemptAt: null } })
-  await processor.processPendingEvents()
+  for (const { publicId } of await prisma.outboxEvent.findMany()) await processor.processByPublicId(publicId)
 }
 
 beforeEach(async () => {

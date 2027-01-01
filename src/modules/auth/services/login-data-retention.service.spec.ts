@@ -22,7 +22,7 @@ describe('LoginDataRetention', () => {
   it('erases login records batch by batch (500 rows) until one comes back incomplete, and logs the total', async () => {
     deleteOlderThan.mockResolvedValueOnce(ok(500)).mockResolvedValueOnce(ok(500)).mockResolvedValueOnce(ok(3))
 
-    await retention.eraseOldLoginRecords()
+    expect(await retention.eraseOldLoginRecords()).toEqual({ completed: true })
 
     // 184 days before: never less than 6 calendar months.
     const cutoff = new Date('2026-06-25T03:00:00Z')
@@ -50,7 +50,8 @@ describe('LoginDataRetention', () => {
       return ok(500)
     })
 
-    await bounded.eraseOldLoginRecords()
+    // Not done: the overdue alert must see it if this happens every night.
+    expect(await bounded.eraseOldLoginRecords()).toEqual({ completed: false })
 
     // First batch takes 30s (< 60s budget) -> pauses once and runs a second batch.
     // Second batch hits 60s (=== budgetMs) -> must NOT pause and must stop loop.

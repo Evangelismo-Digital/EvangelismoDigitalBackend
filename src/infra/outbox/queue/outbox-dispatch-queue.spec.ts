@@ -41,7 +41,7 @@ vi.mock('@infra/metrics/outbox-metrics', () => ({
 }))
 
 import { QUEUE } from '@common/messages/constants/queue/queue'
-import { IOutboxEvent, IOutboxEventStatus } from '@infra/outbox/repositories/outbox-repository.interface'
+import { anOutboxEvent } from '../../../testing/an-outbox-event'
 import { logger } from '@infra/logger'
 
 async function loadModule() {
@@ -54,18 +54,8 @@ describe('outbox-dispatch-queue', () => {
   let enqueueOutboxDispatch: (typeof import('./outbox-dispatch-queue.js'))['enqueueOutboxDispatch']
   let closeOutboxDispatchQueue: (typeof import('./outbox-dispatch-queue.js'))['closeOutboxDispatchQueue']
 
-  const fakeEvent: IOutboxEvent = {
-    id: 1,
-    publicId: 'evt-cas-123',
-    type: 'FormSubmissionCreated',
-    status: IOutboxEventStatus.PENDING,
-    payload: {},
-    attempts: 0,
-    occurredAt: new Date(),
-    sendingAt: undefined,
-    expiresAt: undefined,
-    pendingRecipients: [],
-  }
+  // A whole event, as the callers pass it: none of its personal data may reach Redis.
+  const fakeEvent = anOutboxEvent({ publicId: 'evt-cas-123' })
 
   beforeEach(async () => {
     vi.clearAllMocks()
@@ -90,6 +80,7 @@ describe('outbox-dispatch-queue', () => {
         backoff: {
           type: 'exponential',
           delay: 5000,
+          jitter: 0.3,
         },
         removeOnComplete: true,
         removeOnFail: true,
@@ -109,11 +100,11 @@ describe('outbox-dispatch-queue', () => {
     it('enfileira evento com jobId determinístico (publicId) para deduplicação e incrementa métrica', async () => {
       mockQueueAdd.mockResolvedValueOnce({})
 
-      await enqueueOutboxDispatch(fakeEvent)
+      expect(await enqueueOutboxDispatch(fakeEvent)).toBe(true)
 
-      expect(mockQueueAdd).toHaveBeenCalledWith(
+      expect(mockQueueAdd).toHaveBeenCalledExactlyOnceWith(
         QUEUE.JOBS.OUTBOX_DISPATCH,
-        { publicId: fakeEvent.publicId, event: fakeEvent },
+        { publicId: fakeEvent.publicId },
         { jobId: fakeEvent.publicId },
       )
       expect(mockMetricInc).toHaveBeenCalledOnce()
@@ -123,7 +114,7 @@ describe('outbox-dispatch-queue', () => {
     it('trata falha de enfileiramento sem lançar exceção (fire-and-forget), loga aviso e incrementa métrica de falha', async () => {
       mockQueueAdd.mockRejectedValueOnce(new Error('Redis indisponível'))
 
-      await expect(enqueueOutboxDispatch(fakeEvent)).resolves.toBeUndefined()
+      await expect(enqueueOutboxDispatch(fakeEvent)).resolves.toBe(false)
 
       expect(logger.warn).toHaveBeenCalledWith(
         expect.objectContaining({ publicId: fakeEvent.publicId }),
@@ -131,6 +122,19 @@ describe('outbox-dispatch-queue', () => {
       )
       expect(mockMetricFailInc).toHaveBeenCalledOnce()
       expect(mockMetricInc).not.toHaveBeenCalled()
+    })
+
+    it('desiste e conta a falha quando o Redis não responde, em vez de esperar para sempre', async () => {
+      const timeout = new AbortController()
+      vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(timeout.signal)
+      mockQueueAdd.mockReturnValueOnce(new Promise(() => undefined))
+
+      const enqueued = enqueueOutboxDispatch(fakeEvent)
+      timeout.abort()
+
+      expect(await enqueued).toBe(false)
+      expect(AbortSignal.timeout).toHaveBeenCalledExactlyOnceWith(2_000)
+      expect(mockMetricFailInc).toHaveBeenCalledOnce()
     })
   })
 

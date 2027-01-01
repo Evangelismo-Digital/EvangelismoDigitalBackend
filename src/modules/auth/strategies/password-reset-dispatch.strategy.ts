@@ -54,17 +54,15 @@ export class PasswordResetDispatchStrategy implements IOutboxDispatchStrategy {
     const html = await renderForgotPasswordHtml(name, `${env.FRONTEND_URL}/reset-password/${token}`, expiresAtFormatted)
 
     return ok({
-      emails: [
-        {
-          to: email,
-          recipientKey: 'user',
-          channel: 'brevo',
-          subject: EMAIL_CONSTANTS.PASSWORD_RECOVERY_SUBJECT,
-          message: forgotPasswordTextTemplate(name, token, expiresAtFormatted),
-          context: { type: 'password-reset', recipient: 'user' },
-          html,
-        },
-      ],
+      email: {
+        to: email,
+        channel: 'brevo',
+        requestedByRecipient: true,
+        subject: EMAIL_CONSTANTS.PASSWORD_RECOVERY_SUBJECT,
+        message: forgotPasswordTextTemplate(name, token, expiresAtFormatted),
+        context: { type: 'password-reset', recipient: 'user' },
+        html,
+      },
       jobOptions: {
         attempts: PASSWORD_RESET_CONSTANTS.JOB_ATTEMPTS,
         backoff: { type: 'fixed', delay: PASSWORD_RESET_CONSTANTS.JOB_BACKOFF_DELAY_MS },

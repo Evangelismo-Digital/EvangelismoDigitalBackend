@@ -4,6 +4,7 @@ import { initSentry } from '@infra/sentry/init'
 initSentry()
 
 import { startMaintenanceScheduler } from '@infra/outbox/jobs/maintenance-scheduler'
+import { catchUpMissedCleanups } from '@infra/outbox/jobs/maintenance-catch-up'
 import { startMaintenanceWorker } from '@infra/outbox/jobs/maintenance-worker'
 import { getMaintenanceQueue } from '@infra/outbox/queue/maintenance-queue'
 import { startOutboxRecoveryScheduler } from '@infra/outbox/jobs/outbox-recovery-scheduler'
@@ -14,18 +15,13 @@ import { makeMaintenanceDeps } from '@infra/outbox/factories/make-maintenance-de
 import { makeOutboxDispatchStrategyRegistry } from '@infra/outbox/jobs/make-outbox-dispatch-registry'
 import { logger } from '@infra/logger'
 import { captureError } from '@infra/sentry/capture'
-import { DatabaseContext } from '@infra/database/prisma/helpers/database-context'
 import { closeAllRedisConnections, getRedisForQueue } from '@infra/redis/clients/clients'
 import { restoreOnReconnect } from '@infra/redis/connections/restore-on-reconnect'
 import { startMailWorker } from '@infra/mail/workers/mail-worker'
 import { startOutboxDispatchWorker } from '@infra/outbox/workers/outbox-dispatch-worker'
 import { getOutboxDispatchQueue, closeOutboxDispatchQueue } from '@infra/outbox/queue/outbox-dispatch-queue'
-import { PrismaOutboxRepository } from '@infra/outbox/repositories/prisma-outbox-event.repository'
-import { PrismaErrorMapper } from '@infra/database/prisma/utils/prisma-error-mapper'
-import {
-  outboxDomainPrismaErrorMapping,
-  outboxInfraPrismaErrorMapping,
-} from '@infra/outbox/repositories/errors/outbox-prisma-error-mapping'
+import { makeOutboxRepository } from '@infra/outbox/factories/make-outbox-repository'
+import type { IOutboxRepository } from '@infra/outbox/repositories/outbox-repository.interface'
 import { Worker } from 'bullmq'
 import { crashShutdown } from '@infra/shutdown/crash-shutdown'
 import closeWithGrace from 'close-with-grace'
@@ -64,23 +60,27 @@ let marketing: MarketingSignupRuntime | null = null
  * - Os agendamentos vivem no Redis via Job Schedulers do BullMQ: 1 job por tique para todo o cluster.
  */
 async function startMaintenance(
-  outboxRepository: PrismaOutboxRepository,
+  outboxRepository: IOutboxRepository,
   outboxProcessor: OutboxProcessor,
   runtime: MarketingSignupRuntime,
 ): Promise<void> {
-  maintenanceWorker = startMaintenanceWorker(makeMaintenanceDeps(outboxRepository, outboxProcessor, runtime))
+  const maintenanceDeps = makeMaintenanceDeps(outboxRepository, runtime)
+  maintenanceWorker = startMaintenanceWorker(maintenanceDeps)
   outboxRecoveryWorker = startOutboxRecoveryWorker(outboxRepository, outboxProcessor)
 
   registerQueue(QUEUE.NAMES.MAINTENANCE, getMaintenanceQueue())
   registerQueue(QUEUE.NAMES.OUTBOX_RECOVERY, getOutboxRecoveryQueue())
 
-  await startMaintenanceScheduler()
-  await startOutboxRecoveryScheduler()
+  // Before the first schedule is written: a Redis lost in the middle of this start must not
+  // leave the process running without its schedules.
   restoreOnReconnect(getRedisForQueue(), async () => {
     await applyMarketingQueueLimits()
     await startMaintenanceScheduler()
     await startOutboxRecoveryScheduler()
   })
+  await startMaintenanceScheduler()
+  await startOutboxRecoveryScheduler()
+  await catchUpMissedCleanups(maintenanceDeps)
 }
 
 /**
@@ -108,10 +108,7 @@ async function bootstrap() {
   try {
     logger.info('Inicializando serviços de background...')
 
-    const dbContext = new DatabaseContext()
-    const outboxDomainErrorMapper = new PrismaErrorMapper(outboxDomainPrismaErrorMapping)
-    const outboxInfraErrorMapper = new PrismaErrorMapper(outboxInfraPrismaErrorMapping)
-    const outboxRepository = new PrismaOutboxRepository(dbContext, outboxDomainErrorMapper, outboxInfraErrorMapper)
+    const outboxRepository = makeOutboxRepository()
 
     worker = startMailWorker(outboxRepository)
     logger.info('Mail worker iniciado')
@@ -140,80 +137,40 @@ async function bootstrap() {
   }
 }
 
-// eslint-disable-next-line max-lines-per-function
+/**
+ * All workers stop taking jobs at the same moment, so an e-mail being sent has the whole
+ * grace period to finish; the queues, which they still write to, close only after them.
+ */
 async function cleanup() {
   // First of all: a signup being tried is put back while the rest shuts down.
   marketing?.stop()
 
-  const tasks: (() => Promise<void> | void)[] = [
-    async () => {
-      if (outboxRecoveryWorker) {
-        await outboxRecoveryWorker.close()
-        logger.info('Outbox recovery worker finalizado')
-      }
-    },
-    async () => {
-      unregisterQueue(QUEUE.NAMES.OUTBOX_RECOVERY)
-      await closeOutboxRecoveryQueue()
-      logger.info('OutboxRecoveryQueue finalizada')
-    },
-    async () => {
-      if (outboxDispatchWorker) {
-        await outboxDispatchWorker.close()
-        logger.info('Outbox dispatch worker finalizado')
-      }
-    },
-    async () => {
-      unregisterQueue(QUEUE.NAMES.OUTBOX_DISPATCH)
-      await closeOutboxDispatchQueue()
-      logger.info('OutboxDispatchQueue finalizada')
-    },
-    async () => {
-      if (marketingSignupWorker) {
-        await marketingSignupWorker.close()
-        logger.info('Marketing signup worker finalizado')
-      }
-    },
-    async () => {
-      unregisterQueue(QUEUE.NAMES.MARKETING_SIGNUP)
-      await closeMarketingSignupQueue()
-      logger.info('MarketingSignupQueue finalizada')
-    },
-    async () => {
-      if (worker) {
-        await worker.close()
-        logger.info('Worker finalizado')
-      }
-    },
-    async () => {
-      if (maintenanceWorker) {
-        await maintenanceWorker.close()
-        logger.info('Worker de manutenção finalizado')
-      }
-    },
-    async () => {
-      unregisterQueue(QUEUE.NAMES.MAIL)
-      await getMailQueue().close()
-      logger.info('MailQueue finalizada')
-    },
-    async () => {
-      unregisterQueue(QUEUE.NAMES.MAINTENANCE)
-      await getMaintenanceQueue().close()
-      logger.info('MaintenanceQueue finalizada')
-    },
-    stopMetricsServer,
-    async () => {
-      await closeAllRedisConnections()
-      logger.info('Conexões Redis finalizadas')
-    },
-  ]
-  for (const task of tasks) {
-    try {
-      await task()
-    } catch (err) {
-      logger.error(err, 'Erro durante o encerramento do worker')
-    }
+  await allSettled('Workers finalizados', [
+    () => worker?.close(),
+    () => outboxDispatchWorker?.close(),
+    () => outboxRecoveryWorker?.close(),
+    () => marketingSignupWorker?.close(),
+    () => maintenanceWorker?.close(),
+  ])
+  for (const name of Object.values(QUEUE.NAMES)) unregisterQueue(name)
+  await allSettled('Filas finalizadas', [
+    () => getMailQueue().close(),
+    closeOutboxDispatchQueue,
+    closeOutboxRecoveryQueue,
+    closeMarketingSignupQueue,
+    () => getMaintenanceQueue().close(),
+  ])
+  await allSettled('Servidor de métricas finalizado', [stopMetricsServer])
+  await allSettled('Conexões Redis finalizadas', [closeAllRedisConnections])
+}
+
+async function allSettled(done: string, tasks: (() => Promise<void> | undefined)[]): Promise<void> {
+  const results = await Promise.allSettled(tasks.map(async (task) => task()))
+  for (const result of results) {
+    if (result.status === 'rejected')
+      logger.error({ err: result.reason as unknown }, 'Erro durante o encerramento do worker')
   }
+  logger.info(done)
 }
 
 closeWithGrace(

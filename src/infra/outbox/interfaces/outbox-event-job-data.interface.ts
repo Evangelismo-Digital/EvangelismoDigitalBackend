@@ -1,6 +1,4 @@
-import { IOutboxEvent } from '@infra/outbox/repositories/outbox-repository.interface'
-
+/** Only a wake-up: the worker reads the event itself, so no payload is copied into Redis. */
 export interface IOutboxEventJobData {
   readonly publicId: string
-  readonly event: IOutboxEvent
 }

@@ -35,10 +35,13 @@ function createMailSender(): MailSender {
   }
 }
 
-// Instância única por processo: o cliente/breaker interno é reutilizado
-// entre jobs do mail-worker (que chama esta factory a cada job).
-const mailSender = createMailSender()
+let mailSender: MailSender | null = null
 
+/**
+ * Instância única por processo: o cliente/breaker interno é reutilizado
+ * entre jobs do mail-worker (que chama esta factory a cada job).
+ */
 export function makeSendEmailUseCase() {
+  mailSender ??= createMailSender()
   return new SendEmailUseCase(mailSender)
 }

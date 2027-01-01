@@ -10,6 +10,7 @@ export enum IOutboxEventStatus {
 
 export type IOutBoxEventInputData = { status: IOutboxEventStatus } & OutboxEventInput
 
+/** One e-mail to be sent. */
 export interface IOutboxEvent {
   id: number
   publicId: string
@@ -17,67 +18,57 @@ export interface IOutboxEvent {
   status: IOutboxEventStatus
   payload: unknown
   attempts: number
-  dispatchVersion?: number
+  /** Grows at every claim: whoever holds an older one can no longer change the event. */
+  dispatchVersion: number
   occurredAt: Date
-  sendingAt: Date | undefined
+  sendingAt?: Date
   nextAttemptAt?: Date
   failedAt?: Date
-  expiresAt: Date | undefined
+  expiresAt?: Date
   lastErrorCode?: string
-  pendingRecipients: string[]
-  permanentRecipientKeys?: string[]
 }
 
 export interface OutboxClaimFilter {
   readonly publicId: string
   readonly fromStatus: IOutboxEventStatus
-  readonly expectedVersion?: number
+  readonly expectedVersion: number
+  readonly maxAttempts: number
+  readonly now: Date
+  /** Only for an event already in SENDING: since when it must have been there. */
   readonly stuckBefore?: Date
-  readonly maxAttempts?: number
-  readonly now?: Date
-  readonly allowFutureAttempt?: boolean
 }
 
 export interface OutboxRevertToPendingParams {
   readonly publicId: string
   readonly expectedVersion: number
+  /** `null` = it may go at once. */
   readonly nextAttemptAt: Date | null
-  readonly lastErrorCode?: string
-  readonly decrementAttempt?: boolean
-  readonly pendingRecipients?: string[]
-  readonly permanentRecipientKeys?: string[]
+  readonly lastErrorCode: string
+  /** The e-mail was never tried (paused channel), so the cycle does not count. */
+  readonly refundAttempt?: boolean
 }
 
 export interface OutboxTerminalFailParams {
   readonly publicId: string
-  readonly expectedVersion?: number
-  readonly fromStatus?: IOutboxEventStatus
-  readonly lastErrorCode: string
-  readonly failedAt?: Date
-  readonly pendingRecipients?: string[]
-  readonly permanentRecipientKeys?: string[]
-}
-
-export interface OutboxRecipientProgressParams {
-  readonly publicId: string
+  readonly fromStatus: IOutboxEventStatus
   readonly expectedVersion: number
-  readonly pendingRecipients: string[]
-  readonly permanentRecipientKeys?: string[]
+  readonly lastErrorCode: string
+  readonly failedAt: Date
 }
 
-export interface OutboxPendingDueQuery {
+interface OutboxPageQuery {
+  readonly limit: number
+  readonly afterId?: number
+  readonly onlyExpiring?: boolean
+}
+
+export interface OutboxPendingDueQuery extends OutboxPageQuery {
   readonly now: Date
   readonly occurredBefore?: Date
-  readonly limit: number
-  readonly afterId?: number
-  readonly onlyExpiring?: boolean
 }
 
-export interface OutboxStuckCursorQuery {
+export interface OutboxStuckQuery extends OutboxPageQuery {
   readonly stuckBefore: Date
-  readonly limit: number
-  readonly afterId?: number
-  readonly onlyExpiring?: boolean
 }
 
 export interface OutboxBacklogMetrics {
@@ -86,29 +77,27 @@ export interface OutboxBacklogMetrics {
   readonly stuckSendingCount: number
 }
 
+/** `hasMore`: the batch came full, so another one is needed, however many rows it erased. */
+export interface OutboxBatchDeletion {
+  readonly deleted: number
+  readonly hasMore: boolean
+}
+
+/** Every write that answers a boolean says whether the event was still the caller's to change. */
 export interface IOutboxRepository {
   create(data: IOutBoxEventInputData): Promise<Result<IOutboxEvent, AppError>>
-  findPending(limit: number): Promise<Result<IOutboxEvent[], AppError>>
-  findPendingDue?(query: OutboxPendingDueQuery): Promise<Result<IOutboxEvent[], AppError>>
-  findStuck(stuckBefore: Date, limit: number): Promise<Result<IOutboxEvent[], AppError>>
-  findStuckCursor?(query: OutboxStuckCursorQuery): Promise<Result<IOutboxEvent[], AppError>>
-  findFailed(limit: number): Promise<Result<IOutboxEvent[], AppError>>
   findByPublicId(publicId: string): Promise<Result<IOutboxEvent | null, AppError>>
-  retryFailed(publicId: string): Promise<Result<boolean, AppError>>
+  findPendingDue(query: OutboxPendingDueQuery): Promise<Result<IOutboxEvent[], AppError>>
+  findStuck(query: OutboxStuckQuery): Promise<Result<IOutboxEvent[], AppError>>
+  findFailed(limit: number): Promise<Result<IOutboxEvent[], AppError>>
   claim(filter: OutboxClaimFilter): Promise<Result<boolean, AppError>>
-  revertSendingToPending?(params: OutboxRevertToPendingParams): Promise<Result<boolean, AppError>>
-  markTerminalFailed?(params: OutboxTerminalFailParams): Promise<Result<boolean, AppError>>
-  deleteByVersion?(publicId: string, expectedVersion: number): Promise<Result<boolean, AppError>>
-  updateRecipientProgress?(params: OutboxRecipientProgressParams): Promise<Result<boolean, AppError>>
-  updateStatus(publicId: string, status: IOutboxEventStatus): Promise<Result<void, AppError>>
-  updatePendingRecipients(publicId: string, pendingRecipients: string[]): Promise<Result<void, AppError>>
+  revertSendingToPending(params: OutboxRevertToPendingParams): Promise<Result<boolean, AppError>>
+  markTerminalFailed(params: OutboxTerminalFailParams): Promise<Result<boolean, AppError>>
+  retryFailed(publicId: string): Promise<Result<boolean, AppError>>
+  deleteByVersion(publicId: string, expectedVersion: number): Promise<Result<boolean, AppError>>
   delete(publicId: string): Promise<Result<void, AppError>>
-  deleteExpired(now: Date, batchSize: number): Promise<Result<number, AppError>>
-  deleteFailedOlderThan(cutoff: Date, batchSize: number): Promise<Result<number, AppError>>
-  deleteOlderThan(
-    cutoff: Date,
-    batchSize: number,
-  ): Promise<Result<{ deleted: number; byStatus: Partial<Record<IOutboxEventStatus, number>> }, AppError>>
-  countValidOlderThan?(cutoff: Date): Promise<Result<{ pending: number; sending: number }, AppError>>
-  getBacklogMetrics?(now: Date, stuckThresholdMs: number): Promise<Result<OutboxBacklogMetrics, AppError>>
+  deleteExpired(now: Date, batchSize: number): Promise<Result<OutboxBatchDeletion, AppError>>
+  deleteFailedOlderThan(cutoff: Date, batchSize: number): Promise<Result<OutboxBatchDeletion, AppError>>
+  countValidOlderThan(cutoff: Date): Promise<Result<{ pending: number; sending: number }, AppError>>
+  getBacklogMetrics(now: Date, stuckThresholdMs: number): Promise<Result<OutboxBacklogMetrics, AppError>>
 }

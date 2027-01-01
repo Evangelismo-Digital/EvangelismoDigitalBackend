@@ -84,7 +84,7 @@ describe('RedisRateLimiter (integration, real Redis token bucket)', () => {
 const { lowPolicies, mockFactory } = vi.hoisted(() => {
   const mockExecute = vi.fn().mockResolvedValue({
     success: true,
-    value: { sanitizedFormSubmission: { name: 'x' }, outboxEvent: { publicId: 'evt', payload: {} } },
+    value: { sanitizedFormSubmission: { name: 'x' }, outboxEvents: [{ publicId: 'evt', payload: {} }] },
   })
   return {
     lowPolicies: {

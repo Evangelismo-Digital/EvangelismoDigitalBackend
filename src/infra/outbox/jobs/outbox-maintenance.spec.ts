@@ -19,10 +19,12 @@ vi.mock('@infra/distributed-lock/distributed-lock', () => ({
 const mockCleanupBatchesInc = vi.fn()
 const mockCleanupContinuationsInc = vi.fn()
 const mockMaintenanceDeletedInc = vi.fn()
+const mockExpiredInc = vi.fn()
 
 vi.mock('@infra/metrics/outbox-metrics', () => ({
   collectMetricsOutboxCleanupBatches: { inc: (...args: unknown[]) => mockCleanupBatchesInc(...args) },
   collectMetricsOutboxCleanupContinuations: { inc: (...args: unknown[]) => mockCleanupContinuationsInc(...args) },
+  collectMetricsOutboxEventsExpired: { inc: (...args: unknown[]) => mockExpiredInc(...args) },
   collectMetricsOutboxMaintenanceDeleted: { inc: (...args: unknown[]) => mockMaintenanceDeletedInc(...args) },
 }))
 
@@ -42,10 +44,12 @@ class InfraTestError extends InfrastructureError {
   }
 }
 
+const batchOf = (deleted: number) => ({ deleted, hasMore: deleted === OUTBOX_CONSTANTS.RETENTION.BATCH_SIZE })
+
 function makeRepository() {
   return {
-    deleteExpired: vi.fn().mockResolvedValue(ok(0)),
-    deleteFailedOlderThan: vi.fn().mockResolvedValue(ok(0)),
+    deleteExpired: vi.fn().mockResolvedValue(ok(batchOf(0))),
+    deleteFailedOlderThan: vi.fn().mockResolvedValue(ok(batchOf(0))),
     countValidOlderThan: vi.fn().mockResolvedValue(ok({ pending: 0, sending: 0 })),
   }
 }
@@ -99,19 +103,6 @@ describe('OutboxMaintenance (Seam 2B: incremental cleanup, budget, continuation 
       expect(logger.warn).not.toHaveBeenCalled()
     })
 
-    it('succeeds safely when countValidOlderThan is not implemented on the repository', async () => {
-      const minimalRepo = {
-        deleteExpired: vi.fn(),
-        deleteFailedOlderThan: vi.fn(),
-      }
-      const m = new OutboxMaintenance(minimalRepo as unknown as IOutboxRepository)
-
-      const result = await m.purgeOldEvents()
-
-      expect(result).toEqual({ acquired: true, completed: true, deleted: 0, batches: 0, continued: false })
-      expect(logger.warn).not.toHaveBeenCalled()
-    })
-
     it('propagates errors from countValidOlderThan and releases the lock', async () => {
       const infraError = new InfraTestError()
       repository.countValidOlderThan.mockResolvedValueOnce(err(infraError))
@@ -132,7 +123,7 @@ describe('OutboxMaintenance (Seam 2B: incremental cleanup, budget, continuation 
 
   describe('sweepExpiredEvents & purgeFailedEvents (T13: 500-row batches, jittered pause, budget & continuation)', () => {
     it('deletes in 500-row batches with jittered pause until partial batch finishes cleanly', async () => {
-      repository.deleteFailedOlderThan.mockResolvedValueOnce(ok(BATCH)).mockResolvedValueOnce(ok(15))
+      repository.deleteFailedOlderThan.mockResolvedValueOnce(ok(batchOf(BATCH))).mockResolvedValueOnce(ok(batchOf(15)))
       const sleepFn = vi.fn().mockResolvedValue(undefined)
       const scheduleContinuation = vi.fn().mockResolvedValue(undefined)
 
@@ -162,7 +153,7 @@ describe('OutboxMaintenance (Seam 2B: incremental cleanup, budget, continuation 
     it('uses FAILED_DAYS ago as default cutoff and stays silent on zero deletions', async () => {
       vi.useFakeTimers({ now: new Date('2026-12-30T08:00:00.000Z') })
       try {
-        repository.deleteFailedOlderThan.mockResolvedValueOnce(ok(0))
+        repository.deleteFailedOlderThan.mockResolvedValueOnce(ok(batchOf(0)))
 
         const result = await maintenance.purgeFailedEvents()
 
@@ -192,7 +183,7 @@ describe('OutboxMaintenance (Seam 2B: incremental cleanup, budget, continuation 
     })
 
     it('logs EXPIRY_SWEEP_DELETED with counts only when deleted > 0 and formats default roundId/continuation for expiry sweep', async () => {
-      repository.deleteExpired.mockResolvedValueOnce(ok(0))
+      repository.deleteExpired.mockResolvedValueOnce(ok(batchOf(0)))
       await maintenance.sweepExpiredEvents()
       expect(logger.info).not.toHaveBeenCalled()
       expect(mockMaintenanceDeletedInc).not.toHaveBeenCalled()
@@ -203,7 +194,7 @@ describe('OutboxMaintenance (Seam 2B: incremental cleanup, budget, continuation 
       mockRelease.mockResolvedValue(undefined)
 
       const cutoff = new Date('2026-12-30T12:34:56.789Z')
-      repository.deleteExpired.mockResolvedValueOnce(ok(BATCH))
+      repository.deleteExpired.mockResolvedValueOnce(ok(batchOf(BATCH)))
       const scheduleContinuation = vi.fn().mockResolvedValue(undefined)
       const perfSpy = vi.spyOn(performance, 'now').mockReturnValueOnce(0).mockReturnValueOnce(61_000)
 
@@ -237,7 +228,7 @@ describe('OutboxMaintenance (Seam 2B: incremental cleanup, budget, continuation 
     it('uses real setTimeout default sleepFn when sleepFn option is omitted', async () => {
       vi.useFakeTimers()
       try {
-        repository.deleteExpired.mockResolvedValueOnce(ok(BATCH)).mockResolvedValueOnce(ok(5))
+        repository.deleteExpired.mockResolvedValueOnce(ok(batchOf(BATCH))).mockResolvedValueOnce(ok(batchOf(5)))
 
         const runPromise = maintenance.sweepExpiredEvents({
           pauseMs: 20,
@@ -259,7 +250,7 @@ describe('OutboxMaintenance (Seam 2B: incremental cleanup, budget, continuation 
 
     it('stops at exact budget boundary before next batch when pauseMs is 0, and continues when pauseMs is 0 within budget', async () => {
       // pauseMs = 0 within budget runs all batches without sleeping
-      repository.deleteFailedOlderThan.mockResolvedValueOnce(ok(BATCH)).mockResolvedValueOnce(ok(10))
+      repository.deleteFailedOlderThan.mockResolvedValueOnce(ok(batchOf(BATCH))).mockResolvedValueOnce(ok(batchOf(10)))
       const sleepFn = vi.fn().mockResolvedValue(undefined)
       const scheduleContinuation = vi.fn().mockResolvedValue(undefined)
 
@@ -275,7 +266,7 @@ describe('OutboxMaintenance (Seam 2B: incremental cleanup, budget, continuation 
       expect(scheduleContinuation).not.toHaveBeenCalled()
 
       // pauseMs = 0 hitting exact elapsed === budgetMs stops after batch 1 and increments sequence
-      repository.deleteFailedOlderThan.mockReset().mockResolvedValueOnce(ok(BATCH))
+      repository.deleteFailedOlderThan.mockReset().mockResolvedValueOnce(ok(batchOf(BATCH)))
       let tick = 0
       const exactBudget = await maintenance.purgeFailedEvents(new Date('2026-12-23T00:00:00.000Z'), {
         pauseMs: 0,
@@ -304,7 +295,7 @@ describe('OutboxMaintenance (Seam 2B: incremental cleanup, budget, continuation 
 
     it('stops before sleeping when elapsed + pause equals budgetMs exactly, and never pauses after a partial batch', async () => {
       // Exact boundary: elapsed (750) + pause (250) === budgetMs (1000) -> stop without sleeping
-      repository.deleteFailedOlderThan.mockResolvedValueOnce(ok(BATCH))
+      repository.deleteFailedOlderThan.mockResolvedValueOnce(ok(batchOf(BATCH)))
       const sleepFn = vi.fn().mockResolvedValue(undefined)
       const scheduleContinuation = vi.fn().mockResolvedValue(undefined)
       const ticks = [0, 750]
@@ -324,7 +315,7 @@ describe('OutboxMaintenance (Seam 2B: incremental cleanup, budget, continuation 
       expect(repository.deleteFailedOlderThan).toHaveBeenCalledTimes(1)
 
       // Partial batch (< BATCH) even when elapsed exceeds budget -> completes cleanly without pausing or continuing
-      repository.deleteFailedOlderThan.mockReset().mockResolvedValueOnce(ok(10))
+      repository.deleteFailedOlderThan.mockReset().mockResolvedValueOnce(ok(batchOf(10)))
       scheduleContinuation.mockClear()
       let partialClock = 0
       const partialResult = await maintenance.purgeFailedEvents(new Date('2026-12-23T00:00:00.000Z'), {
@@ -345,7 +336,7 @@ describe('OutboxMaintenance (Seam 2B: incremental cleanup, budget, continuation 
     })
 
     it('stops at 60s time budget on 501+ rows and enqueues one deterministic continuation without colons', async () => {
-      repository.deleteFailedOlderThan.mockResolvedValueOnce(ok(BATCH))
+      repository.deleteFailedOlderThan.mockResolvedValueOnce(ok(batchOf(BATCH)))
       let clock = 0
       const monotonicMs = () => {
         const current = clock
@@ -374,7 +365,7 @@ describe('OutboxMaintenance (Seam 2B: incremental cleanup, budget, continuation 
     })
 
     it('aborts immediately with LockLostError when distributed lock renewal fails mid-batch', async () => {
-      repository.deleteExpired.mockResolvedValueOnce(ok(BATCH)).mockResolvedValueOnce(ok(BATCH))
+      repository.deleteExpired.mockResolvedValueOnce(ok(batchOf(BATCH))).mockResolvedValueOnce(ok(batchOf(BATCH)))
       mockRenew.mockResolvedValueOnce(true).mockResolvedValueOnce(false)
 
       await expect(
@@ -392,5 +383,26 @@ describe('OutboxMaintenance (Seam 2B: incremental cleanup, budget, continuation 
       await expect(maintenance.purgeFailedEvents()).rejects.toBe(infraError)
       expect(mockRelease).toHaveBeenCalledOnce()
     })
+  })
+
+  it('goes on after a full batch even when an event in it was reopened meanwhile', async () => {
+    repository.deleteFailedOlderThan
+      .mockResolvedValueOnce(ok({ deleted: BATCH - 1, hasMore: true }))
+      .mockResolvedValueOnce(ok(batchOf(3)))
+
+    const result = await maintenance.purgeFailedEvents(undefined, { pauseMs: 0 })
+
+    expect(result).toMatchObject({ completed: true, deleted: BATCH + 2, batches: 2 })
+  })
+
+  it('counts each expired event as a password reset that was lost, and a purged failure as none', async () => {
+    repository.deleteExpired.mockResolvedValueOnce(ok(batchOf(2)))
+    repository.deleteFailedOlderThan.mockResolvedValueOnce(ok(batchOf(4)))
+
+    await maintenance.sweepExpiredEvents()
+    await maintenance.sweepExpiredEvents()
+    await maintenance.purgeFailedEvents()
+
+    expect(mockExpiredInc).toHaveBeenCalledExactlyOnceWith({ reason: 'too_late' }, 2)
   })
 })
