@@ -4,90 +4,81 @@ import { Result, ok, isErr } from '@common/utils/result'
 import { AppError } from '@common/errors/app-error'
 import { enqueueOutboxDispatch } from '@infra/outbox/queue/outbox-dispatch-queue'
 
-export interface FailedEventSummary {
-  id: number
-  publicId: string
-  type: string
-  status: string
-  attempts: number
-  occurredAt: Date
-  failedAt?: Date
-  lastErrorCode?: string
-  pendingRecipients: string[]
-  permanentRecipientKeys: string[]
-}
+const PAGE_SIZE = 50
+
+/** What an operator needs to decide. Never the payload: it holds personal data. */
+export type FailedEventSummary = Omit<IOutboxEvent, 'payload' | 'sendingAt' | 'nextAttemptAt' | 'dispatchVersion'>
+
+/** `queued`: a worker was told now. `waiting`: the recovery cycle sends it within a minute or two. */
+export type RetryOutcome = 'queued' | 'waiting' | 'not_failed'
 
 function toSummary(event: IOutboxEvent): FailedEventSummary {
-  return {
-    id: event.id,
-    publicId: event.publicId,
-    type: event.type,
-    status: event.status,
-    attempts: event.attempts,
-    occurredAt: event.occurredAt,
-    failedAt: event.failedAt,
-    lastErrorCode: event.lastErrorCode,
-    pendingRecipients: event.pendingRecipients,
-    permanentRecipientKeys: event.permanentRecipientKeys ?? [],
-  }
+  const { id, publicId, type, status, attempts, occurredAt, failedAt, expiresAt, lastErrorCode } = event
+  return { id, publicId, type, status, attempts, occurredAt, failedAt, expiresAt, lastErrorCode }
 }
 
 export async function listFailedOutboxEvents(
   outboxRepository: IOutboxRepository,
-  limit = 50,
+  limit = PAGE_SIZE,
 ): Promise<Result<FailedEventSummary[], AppError>> {
-  const result = await outboxRepository.findFailed(limit)
-  if (isErr(result)) return result
-  return ok(result.value.map(toSummary))
-}
-
-async function enqueueReopenedEvent(
-  outboxRepository: IOutboxRepository,
-  publicId: string,
-): Promise<Result<boolean, AppError>> {
-  const eventResult = await outboxRepository.findByPublicId(publicId)
-  if (isErr(eventResult)) return eventResult
-  if (eventResult.value) void enqueueOutboxDispatch(eventResult.value)
-  return ok(true)
+  const failed = await outboxRepository.findFailed(limit)
+  return isErr(failed) ? failed : ok(failed.value.map(toSummary))
 }
 
 export async function retryFailedOutboxEvent(
   outboxRepository: IOutboxRepository,
   publicId: string,
-  options?: { enqueueImmediately?: boolean },
-): Promise<Result<boolean, AppError>> {
-  const retryResult = await outboxRepository.retryFailed(publicId)
-  if (isErr(retryResult) || !retryResult.value) return retryResult
-  if (options?.enqueueImmediately === false) return ok(true)
-  return enqueueReopenedEvent(outboxRepository, publicId)
+): Promise<Result<RetryOutcome, AppError>> {
+  const reopened = await outboxRepository.retryFailed(publicId)
+  if (isErr(reopened)) return reopened
+  if (!reopened.value) return ok('not_failed')
+  return ok((await enqueueOutboxDispatch({ publicId })) ? 'queued' : 'waiting')
 }
 
 /**
- * Reabertura em massa: move FAILED -> PENDING (com dispatchVersion++) e deixa
- * a fila dedicada de recuperação (30s + pacing 1.5s + backpressure) drenar
- * de forma controlada, sem enfileirar uma rajada imediata em loop.
+ * Reabre todos os eventos FAILED e deixa o ciclo de recuperação enviá-los aos poucos,
+ * no ritmo que o provedor aguenta, em vez de enfileirar uma rajada.
  */
 export async function retryAllFailedOutboxEvents(
   outboxRepository: IOutboxRepository,
-  limit = 50,
 ): Promise<Result<number, AppError>> {
-  const failedResult = await outboxRepository.findFailed(limit)
-  if (isErr(failedResult)) return failedResult
+  let total = 0
 
-  let retriedCount = 0
-  for (const event of failedResult.value) {
-    const retried = await retryFailedOutboxEvent(outboxRepository, event.publicId, { enqueueImmediately: false })
-    if (isErr(retried)) return retried
-    if (retried.value) retriedCount += 1
+  for (;;) {
+    const failed = await outboxRepository.findFailed(PAGE_SIZE)
+    if (isErr(failed)) return failed
+
+    const reopened = await reopenPage(outboxRepository, failed.value)
+    if (isErr(reopened)) return reopened
+    // Nothing left, or someone else is reopening them too.
+    if (reopened.value === 0) return ok(total)
+    total += reopened.value
   }
+}
 
-  return ok(retriedCount)
+async function reopenPage(
+  outboxRepository: IOutboxRepository,
+  events: IOutboxEvent[],
+): Promise<Result<number, AppError>> {
+  let count = 0
+  for (const { publicId } of events) {
+    const reopened = await outboxRepository.retryFailed(publicId)
+    if (isErr(reopened)) return reopened
+    if (reopened.value) count += 1
+  }
+  return ok(count)
 }
 
 export async function purgeFailedOutboxEvents(
   outboxRepository: IOutboxRepository,
   cutoff: Date,
-  batchSize = OUTBOX_CONSTANTS.RETENTION.BATCH_SIZE,
 ): Promise<Result<number, AppError>> {
-  return outboxRepository.deleteFailedOlderThan(cutoff, batchSize)
+  let total = 0
+
+  for (;;) {
+    const batch = await outboxRepository.deleteFailedOlderThan(cutoff, OUTBOX_CONSTANTS.RETENTION.BATCH_SIZE)
+    if (isErr(batch)) return batch
+    total += batch.value.deleted
+    if (!batch.value.hasMore) return ok(total)
+  }
 }

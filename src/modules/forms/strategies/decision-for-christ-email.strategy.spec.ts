@@ -1,9 +1,9 @@
+import { STAFF_LIST } from '@infra/mail/interfaces/mail-sender.interface'
 import { describe, it, expect, beforeEach } from 'vitest'
 import { DecisionForChristEmailStrategy } from './decision-for-christ-email.strategy'
 import { FormPayload } from '@modules/forms/dto/form-payload.type'
 import { isOk, isErr } from '@common/utils/result'
 import { InvalidFormPayloadError } from '@modules/forms/errors/invalid-form-payload-error'
-import { env } from '@config/env/index'
 
 describe('DecisionForChristEmailStrategy', async () => {
   let strategy: DecisionForChristEmailStrategy
@@ -51,12 +51,12 @@ describe('DecisionForChristEmailStrategy', async () => {
       ipAddress: '203.0.113.7',
     }
 
-    it('async builds an internal email addressed to ADMIN_EMAIL with all fields', async () => {
+    it('async builds an internal email addressed to the staff list with all fields', async () => {
       const result = await strategy.buildStaffEmail(complete)
 
       expect(isOk(result)).toBe(true)
       if (!isOk(result)) return
-      expect(result.value.to).toBe(env.ADMIN_EMAIL)
+      expect(result.value.to).toBe(STAFF_LIST)
       expect(result.value.context).toEqual({ type: 'decision-for-Christ', recipient: 'internal' })
       expect(result.value.message).toContain('203.0.113.7')
       // lastName and location must reach the HTML body

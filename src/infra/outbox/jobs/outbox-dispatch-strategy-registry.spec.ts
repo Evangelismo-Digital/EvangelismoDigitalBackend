@@ -5,14 +5,14 @@ import { IOutboxDispatchStrategy } from '@infra/outbox/interfaces/outbox-dispatc
 import { isOk, isErr, ok } from '@common/utils/result'
 
 const stubStrategy: IOutboxDispatchStrategy = {
-  buildDispatch: async () => ok({ emails: [] }),
+  buildDispatch: async () => ok({ email: { to: '', channel: 'brevo', subject: '', message: '', html: '' } }),
 }
 
 describe('OutboxDispatchStrategyRegistry', () => {
   it('resolve retorna a estratégia registrada para o tipo', () => {
-    const registry = new OutboxDispatchStrategyRegistry([['FormSubmissionCreated', stubStrategy]])
+    const registry = new OutboxDispatchStrategyRegistry([['FormVisitorEmailRequested', stubStrategy]])
 
-    const result = registry.resolve('FormSubmissionCreated')
+    const result = registry.resolve('FormVisitorEmailRequested')
 
     expect(isOk(result)).toBe(true)
     if (!isOk(result)) return
@@ -20,7 +20,7 @@ describe('OutboxDispatchStrategyRegistry', () => {
   })
 
   it('resolve retorna err(UnknownOutboxEventTypeError) para tipo não registrado', () => {
-    const registry = new OutboxDispatchStrategyRegistry([['FormSubmissionCreated', stubStrategy]])
+    const registry = new OutboxDispatchStrategyRegistry([['FormVisitorEmailRequested', stubStrategy]])
 
     const result = registry.resolve('TipoInexistente')
 

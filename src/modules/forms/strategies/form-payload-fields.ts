@@ -3,7 +3,7 @@ import { Result, ok, err, isErr } from '@common/utils/result'
 import { AppError } from '@common/errors/app-error'
 import { InvalidFormPayloadError } from '@modules/forms/errors/invalid-form-payload-error'
 import { IMailJobData } from '@infra/mail/interfaces/mail-job-data.interface'
-import { env } from '@config/env/index'
+import { STAFF_LIST } from '@infra/mail/interfaces/mail-sender.interface'
 import { formatPhone } from '@common/utils/phone'
 
 /**
@@ -98,7 +98,6 @@ export async function buildUserMailJob(
     message,
     html,
     to: email,
-    recipientKey: 'user',
     channel: 'brevo',
     context: { type, recipient: 'user' },
   })
@@ -112,15 +111,9 @@ export interface StaffMailJobContent {
   replyTo?: string
 }
 
-export function resolveStaffRecipient(recipient?: string): string {
-  const candidate = (recipient ?? env.STAFF_EMAIL ?? '').trim()
-  return candidate || env.ADMIN_EMAIL
-}
-
-export function buildStaffMailJob(content: StaffMailJobContent, recipient = resolveStaffRecipient()): IMailJobData {
+export function buildStaffMailJob(content: StaffMailJobContent): IMailJobData {
   return {
-    to: recipient,
-    recipientKey: 'staff',
+    to: STAFF_LIST,
     channel: 'cloudflare-worker',
     ...(content.replyTo ? { replyTo: content.replyTo } : {}),
     subject: content.subject,

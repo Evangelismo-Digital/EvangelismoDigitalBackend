@@ -1,12 +1,17 @@
 import { OUTBOX_CONSTANTS } from '@common/messages/constants/outbox/outbox'
-import { OUTBOX_EVENT_TYPES } from '@infra/outbox/interfaces/outbox-event-input'
-import { IOutboxEvent, IOutboxRepository } from '@infra/outbox/repositories/outbox-repository.interface'
-import { IMailChannelControlRepository } from '@infra/mail/repositories/mail-channel-control-repository.interface'
-import { isErr } from '@common/utils/result'
+import { channelOfEventType } from '@infra/outbox/interfaces/outbox-event-input'
+import type { IOutboxEvent, IOutboxRepository } from '@infra/outbox/repositories/outbox-repository.interface'
+import type {
+  IMailChannelControlRepository,
+  MailChannelState,
+} from '@infra/mail/repositories/mail-channel-control-repository.interface'
+import { MAIL_CHANNELS, type MailChannel } from '@infra/mail/interfaces/mail-sender.interface'
+import type { AppError } from '@common/errors/app-error'
+import { isErr, type Result } from '@common/utils/result'
 import { logger } from '@infra/logger'
 import { OutboxProcessor } from './outbox-processor'
 import { computeRecoveryBudget, MailQueuePressureSnapshot, RecoveryBudget } from './outbox-recovery-backpressure'
-import { deleteEventSafely } from '@infra/mail/workers/mail-batch-outcome'
+import { CandidateQueue, type RecoveryClass, type RecoveryCursorKey } from './outbox-recovery-candidates'
 import {
   collectMetricsMailChannelPaused,
   collectMetricsOutboxOldestDueAge,
@@ -18,28 +23,32 @@ import {
   collectMetricsOutboxStuckSendingGauge,
 } from '@infra/metrics/outbox-metrics'
 
-export type RecoveryClass = 'pending' | 'stuck'
+const { RECOVERY, THRESHOLDS } = OUTBOX_CONSTANTS
+const PAUSE_REASONS = ['QUOTA_EXCEEDED', 'CREDENTIALS_REFUSED'] as const
 
+/** Every method throws when Redis does not answer. */
 export interface OutboxQueueInspector {
   inspectMailQueue(): Promise<MailQueuePressureSnapshot>
-  hasLiveJob(publicId: string): Promise<'live' | 'absent' | 'unknown'>
-  getIdempotencyStatus(publicId: string): Promise<'completed' | 'processing' | 'none' | 'unknown'>
+  hasLiveJob(publicId: string): Promise<boolean>
+  getSendStatus(publicId: string): Promise<'completed' | 'processing' | 'none'>
 }
 
 export interface OutboxRecoveryPacing {
-  tryAcquireSlot(ttlMs: number): Promise<'acquired' | 'busy' | 'error'>
+  /** `false` = another dispatch happened less than `ttlMs` ago. Throws when Redis does not answer. */
+  tryAcquireSlot(ttlMs: number): Promise<boolean>
   sleep(ms: number): Promise<void>
 }
 
+/** Losing a cursor only changes the order of the next cycle, so these never throw. */
 export interface OutboxRecoveryCursorStore {
-  get(cls: RecoveryClass): Promise<number | undefined>
-  set(cls: RecoveryClass, lastId: number | undefined): Promise<void>
+  get(key: RecoveryCursorKey): Promise<number | undefined>
+  set(key: RecoveryCursorKey, lastId: number | undefined): Promise<void>
 }
 
 export interface OutboxRecoveryDeps {
   outboxRepository: IOutboxRepository
-  processor: OutboxProcessor
-  channelControl?: IMailChannelControlRepository
+  processor: Pick<OutboxProcessor, 'processEvent'>
+  channelControl: IMailChannelControlRepository
   queueInspector: OutboxQueueInspector
   pacing: OutboxRecoveryPacing
   cursorStore: OutboxRecoveryCursorStore
@@ -48,58 +57,91 @@ export interface OutboxRecoveryDeps {
 }
 
 export interface OutboxRecoveryCycleReport {
+  /** Everything the cycle set out to read and do was done. Only then does it count as a success. */
   healthy: boolean
   dispatchedPending: number
   dispatchedStuck: number
   skippedLive: number
   skippedPausedChannel: number
   reconciledCompleted: number
-  admittedTotal: number
 }
 
-function isBrevoOnlyEvent(event: IOutboxEvent): boolean {
-  if (event.type === OUTBOX_EVENT_TYPES.PASSWORD_RESET_REQUESTED) return true
-  if (event.type === OUTBOX_EVENT_TYPES.CHURCH_SEARCH_LEAD_CREATED) return false
-  return event.pendingRecipients.length > 0 && event.pendingRecipients.every((k) => k === 'user')
-}
-
-function eligibilityTimeMs(event: IOutboxEvent, cls: RecoveryClass): number {
-  if (cls === 'stuck' && event.sendingAt) {
-    return event.sendingAt.getTime() + OUTBOX_CONSTANTS.THRESHOLDS.STUCK_SENDING_MS
-  }
-  const minPending = event.occurredAt.getTime() + OUTBOX_CONSTANTS.THRESHOLDS.PENDING_MIN_AGE_MS
-  return Math.max(minPending, event.nextAttemptAt?.getTime() ?? 0)
-}
-
-interface AdmissionState {
-  now: Date
-  stuckBefore: Date
-  brevoPaused: boolean
-  startMono: number
+interface Cycle {
+  readonly now: Date
+  readonly stuckBefore: Date
+  readonly startedAt: number
+  readonly report: OutboxRecoveryCycleReport
+  readonly queues: Record<RecoveryClass, CandidateQueue>
+  /** How many waiting e-mails each channel may still get in this cycle. */
+  readonly allowance: Map<MailChannel, number>
+  readonly signal: AbortSignal | undefined
   budget: RecoveryBudget
-  pendingList: IOutboxEvent[]
-  stuckList: IOutboxEvent[]
-  pendingIdx: number
-  stuckIdx: number
   turn: RecoveryClass
-  report: OutboxRecoveryCycleReport
 }
 
-function ageSeconds(now: Date, timestamp: Date | null): number {
-  return timestamp ? Math.max(0, (now.getTime() - timestamp.getTime()) / 1000) : 0
+function unwrap<T>(result: Result<T, AppError>): T {
+  if (isErr(result)) throw result.error
+  return result.value
 }
 
+const other = (cls: RecoveryClass): RecoveryClass => (cls === 'pending' ? 'stuck' : 'pending')
+const totalDispatched = ({ dispatchedPending, dispatchedStuck }: OutboxRecoveryCycleReport) =>
+  dispatchedPending + dispatchedStuck
+
+function ageSeconds(now: Date, since: Date | null): number {
+  return since ? Math.max(0, (now.getTime() - since.getTime()) / 1_000) : 0
+}
+
+function eligibleSince(event: IOutboxEvent, cls: RecoveryClass): Date {
+  if (cls === 'stuck' && event.sendingAt) {
+    return new Date(event.sendingAt.getTime() + THRESHOLDS.STUCK_SENDING_MS)
+  }
+  const oldEnough = event.occurredAt.getTime() + THRESHOLDS.PENDING_MIN_AGE_MS
+  return new Date(Math.max(oldEnough, event.nextAttemptAt?.getTime() ?? 0))
+}
+
+function recordSuccess(report: OutboxRecoveryCycleReport, now: Date): void {
+  report.healthy = true
+  collectMetricsOutboxRecoveryLastSuccess?.set(now.getTime() / 1_000)
+}
+
+function countEvent(cls: RecoveryClass, outcome: string): void {
+  collectMetricsOutboxRecoveryEvents?.inc({ class: cls, outcome })
+}
+
+/** Both reasons, always: a gauge that is not written again would keep the old one paused. */
+function publishPause(channel: MailChannel, state: MailChannelState): void {
+  const reason = state.status === 'paused' ? state.reason : null
+  for (const known of PAUSE_REASONS) {
+    collectMetricsMailChannelPaused?.set({ channel, reason: known }, known === reason ? 1 : 0)
+  }
+}
+
+/** A paused channel gets nothing; one whose probe is due gets the single e-mail that finds out. */
+function allowanceOf(state: MailChannelState): number {
+  if (state.status === 'open') return Number.POSITIVE_INFINITY
+  return state.probeDue ? 1 : 0
+}
+
+/**
+ * The safety net of the outbox, every 30 s: dispatches what no worker picked up (Redis was
+ * down, a wait is over) and what stopped halfway (a worker died). It goes slowly on
+ * purpose, and slower the fuller the mail queue is, so a backlog never delays new e-mails.
+ */
 export class OutboxRecoveryService {
   private readonly nowFn: () => Date
   private readonly monotonicFn: () => number
+  /** Alternates between cycles: with room for a single e-mail, neither class waits forever. */
+  private firstTurn: RecoveryClass = 'pending'
 
   constructor(private readonly deps: OutboxRecoveryDeps) {
     this.nowFn = deps.now ?? (() => new Date())
     this.monotonicFn = deps.monotonicMs ?? (() => performance.now())
   }
 
-  async runCycle(): Promise<OutboxRecoveryCycleReport> {
-    const endTimer = collectMetricsOutboxRecoveryCycleDuration?.startTimer()
+  /** `signal` stops the cycle between two e-mails, so the worker can shut down in time. */
+  async runCycle(signal?: AbortSignal): Promise<OutboxRecoveryCycleReport> {
+    const stopTimer = collectMetricsOutboxRecoveryCycleDuration?.startTimer()
     const report: OutboxRecoveryCycleReport = {
       healthy: false,
       dispatchedPending: 0,
@@ -107,257 +149,191 @@ export class OutboxRecoveryService {
       skippedLive: 0,
       skippedPausedChannel: 0,
       reconciledCompleted: 0,
-      admittedTotal: 0,
     }
 
     try {
       const now = this.nowFn()
-      await this.publishBacklogMetrics(now)
-      const brevoPaused = await this.isBrevoPaused(now)
-
-      const snapshot = await this.deps.queueInspector.inspectMailQueue()
-      const budget = computeRecoveryBudget(snapshot)
-      if (!snapshot.healthy) return report
-
-      report.healthy = true
-      if (budget.maxTotal > 0) {
-        await this.admitCandidates(now, budget, brevoPaused, report)
-      }
-
-      collectMetricsOutboxRecoveryLastSuccess?.set(now.getTime() / 1000)
-      return report
+      await this.recover(now, report, signal)
+      if (!signal?.aborted) recordSuccess(report, now)
+    } catch (err) {
+      // Not rethrown: the next cycle starts in 30 s, and the alert watches the last success.
+      logger.error({ err }, 'Ciclo de recuperação da outbox interrompido por falha')
     } finally {
-      endTimer?.()
+      stopTimer?.()
     }
+    return report
   }
 
-  private async admitCandidates(
-    now: Date,
-    initialBudget: RecoveryBudget,
-    brevoPaused: boolean,
-    report: OutboxRecoveryCycleReport,
-  ): Promise<void> {
-    const stuckBefore = new Date(now.getTime() - OUTBOX_CONSTANTS.THRESHOLDS.STUCK_SENDING_MS)
-    const state: AdmissionState = {
+  private async recover(now: Date, report: OutboxRecoveryCycleReport, signal?: AbortSignal): Promise<void> {
+    await this.publishBacklog(now)
+    const allowance = await this.readChannels(now)
+    const budget = computeRecoveryBudget(await this.deps.queueInspector.inspectMailQueue())
+    if (budget.maxTotal === 0) return
+
+    const stuckBefore = new Date(now.getTime() - THRESHOLDS.STUCK_SENDING_MS)
+    const queues = {
+      pending: await this.loadPending(now, budget.priorityOnly),
+      stuck: await this.loadStuck(stuckBefore, budget.priorityOnly),
+    }
+    const startedAt = this.monotonicFn()
+    const cycle: Cycle = {
       now,
       stuckBefore,
-      brevoPaused,
-      startMono: this.monotonicFn(),
-      budget: initialBudget,
-      pendingList: await this.fetchCandidates('pending', now, stuckBefore, initialBudget.priorityOnly),
-      stuckList: await this.fetchCandidates('stuck', now, stuckBefore, initialBudget.priorityOnly),
-      pendingIdx: 0,
-      stuckIdx: 0,
-      turn: 'pending',
+      startedAt,
       report,
+      queues,
+      allowance,
+      signal,
+      budget,
+      turn: this.firstTurn,
     }
+    this.firstTurn = other(this.firstTurn)
 
-    await this.runAdmissionLoop(state)
-    await this.updateCursor('pending', state.pendingList, state.pendingIdx)
-    await this.updateCursor('stuck', state.stuckList, state.stuckIdx)
-  }
-
-  private async runAdmissionLoop(state: AdmissionState): Promise<void> {
-    while (state.report.admittedTotal < state.budget.maxTotal && this.hasTimeRemaining(state.startMono)) {
-      const next = this.pickNextCandidate(state)
-      if (!next) return
-
-      const keepGoing = await this.processCandidate(next.event, next.cls, state)
-      if (!keepGoing) return
-
-      const nextBudget = await this.refreshBudgetIfNeeded(state.report.admittedTotal, state.budget)
-      Object.assign(state, { budget: nextBudget })
-      if (nextBudget.maxTotal === 0) return
+    try {
+      await this.dispatchCandidates(cycle)
+    } finally {
+      await queues.pending.saveCursor(this.deps.cursorStore)
+      await queues.stuck.saveCursor(this.deps.cursorStore)
     }
   }
 
-  private async refreshBudgetIfNeeded(admittedTotal: number, current: RecoveryBudget): Promise<RecoveryBudget> {
-    if (admittedTotal === 0 || admittedTotal % OUTBOX_CONSTANTS.RECOVERY.PRESSURE_RECHECK_EVERY !== 0) return current
-    const recheck = await this.deps.queueInspector.inspectMailQueue()
-    return computeRecoveryBudget(recheck)
+  private async dispatchCandidates(cycle: Cycle): Promise<void> {
+    let goOn = true
+    while (goOn && this.mayContinue(cycle)) goOn = await this.dispatchNext(cycle)
   }
 
-  private pickNextCandidate(state: AdmissionState): { cls: RecoveryClass; event: IOutboxEvent } | null {
-    const order: RecoveryClass[] = state.turn === 'pending' ? ['pending', 'stuck'] : ['stuck', 'pending']
-    for (const cls of order) {
-      const picked = this.tryPickClass(cls, state)
-      if (picked) {
-        state.turn = cls === 'pending' ? 'stuck' : 'pending'
-        return { cls, event: picked }
-      }
-    }
-    return null
+  /** `false` = the cycle is over: no candidate, no time or no room left. */
+  private async dispatchNext(cycle: Cycle): Promise<boolean> {
+    const cls = this.nextClass(cycle)
+    const event = cls && cycle.queues[cls].peek()
+    if (!cls || !event) return false
+
+    cycle.turn = other(cls)
+    const before = totalDispatched(cycle.report)
+    if (!(await this.handle(event, cls, cycle))) return false
+    // Only now: a candidate the cycle never got to is the first of the next one.
+    cycle.queues[cls].advance()
+    return totalDispatched(cycle.report) === before || this.stillHasRoom(cycle)
   }
 
-  private tryPickClass(cls: RecoveryClass, state: AdmissionState): IOutboxEvent | null {
-    if (cls === 'pending') {
-      if (state.pendingIdx >= state.pendingList.length || state.report.dispatchedPending >= state.budget.pendingMax) {
-        return null
-      }
-      const event = state.pendingList[state.pendingIdx]
-      state.pendingIdx += 1
-      return event
-    }
-    if (state.stuckIdx >= state.stuckList.length || state.report.dispatchedStuck >= state.budget.stuckMax) {
-      return null
-    }
-    const event = state.stuckList[state.stuckIdx]
-    state.stuckIdx += 1
-    return event
+  private mayContinue({ signal, startedAt, report, budget }: Cycle): boolean {
+    return !signal?.aborted && this.hasTime(startedAt) && totalDispatched(report) < budget.maxTotal
   }
 
-  private async processCandidate(event: IOutboxEvent, cls: RecoveryClass, state: AdmissionState): Promise<boolean> {
-    const preflight = await this.preflightCandidate(event, cls, state)
-    if (preflight !== 'reclaim') return preflight === 'continue'
+  private hasTime(startedAt: number): boolean {
+    return this.monotonicFn() - startedAt < RECOVERY.CYCLE_BUDGET_MS
+  }
 
-    if (!(await this.waitForPacingSlot(state.startMono))) return false
+  private nextClass({ turn, queues, report, budget }: Cycle): RecoveryClass | undefined {
+    const hasRoom: Record<RecoveryClass, boolean> = {
+      pending: report.dispatchedPending < budget.pendingMax,
+      stuck: report.dispatchedStuck < budget.stuckMax,
+    }
+    return [turn, other(turn)].find((cls) => hasRoom[cls] && queues[cls].peek() !== undefined)
+  }
 
-    const outcome = await this.deps.processor.processEventWithOutcome(
-      event,
-      cls === 'stuck' ? state.stuckBefore : undefined,
-    )
-    collectMetricsOutboxRecoveryEvents?.inc({ class: cls, outcome })
+  /** Looks at the mail queue again every few dispatches: it may be filling up. */
+  private async stillHasRoom(cycle: Cycle): Promise<boolean> {
+    if (totalDispatched(cycle.report) % RECOVERY.PRESSURE_RECHECK_EVERY !== 0) return true
 
-    if (outcome === 'dispatched') this.recordDispatched(cls, event, state)
+    const budget = computeRecoveryBudget(await this.deps.queueInspector.inspectMailQueue())
+    // The candidates at hand were not chosen for a queue this full.
+    if (budget.priorityOnly !== cycle.budget.priorityOnly) return false
+    cycle.budget = budget
     return true
   }
 
-  private async preflightCandidate(
-    event: IOutboxEvent,
-    cls: RecoveryClass,
-    state: AdmissionState,
-  ): Promise<'reclaim' | 'continue' | 'abort'> {
-    if (state.brevoPaused && isBrevoOnlyEvent(event)) {
-      state.report.skippedPausedChannel += 1
-      collectMetricsOutboxRecoveryEvents?.inc({ class: cls, outcome: 'deferred' })
-      return 'continue'
-    }
-    const liveAction = await this.checkLiveJobState(event.publicId, cls, state.report)
-    if (liveAction !== 'absent') return liveAction
-    return cls === 'stuck' ? this.checkStuckIdempotency(event, state.report) : 'reclaim'
+  /** `false` = out of time before this event's turn came. */
+  private async handle(event: IOutboxEvent, cls: RecoveryClass, cycle: Cycle): Promise<boolean> {
+    if (await this.skip(event, cls, cycle)) return true
+    if (!(await this.waitForSlot(cycle))) return false
+
+    const outcome = await this.deps.processor.processEvent(event, cls === 'stuck' ? cycle.stuckBefore : undefined)
+    countEvent(cls, outcome)
+    if (outcome === 'dispatched') this.recordDispatched(event, cls, cycle)
+    return true
   }
 
-  private async checkLiveJobState(
-    publicId: string,
-    cls: RecoveryClass,
-    report: OutboxRecoveryCycleReport,
-  ): Promise<'absent' | 'continue' | 'abort'> {
-    const liveState = await this.deps.queueInspector.hasLiveJob(publicId)
-    if (liveState === 'unknown') return 'abort'
-    if (liveState === 'live') {
-      report.skippedLive += 1
-      collectMetricsOutboxRecoveryEvents?.inc({ class: cls, outcome: 'live' })
-      return 'continue'
+  private async skip(event: IOutboxEvent, cls: RecoveryClass, cycle: Cycle): Promise<boolean> {
+    if (cls === 'pending' && this.isChannelClosed(event, cycle)) {
+      cycle.report.skippedPausedChannel += 1
+      countEvent(cls, 'channel_paused')
+      return true
     }
-    return 'absent'
+    if (await this.isBeingHandled(event, cls)) {
+      cycle.report.skippedLive += 1
+      countEvent(cls, 'live')
+      return true
+    }
+    return cls === 'stuck' && (await this.eraseIfSent(event, cycle.report))
   }
 
-  private recordDispatched(cls: RecoveryClass, event: IOutboxEvent, state: AdmissionState): void {
-    state.report.admittedTotal += 1
-    if (cls === 'pending') state.report.dispatchedPending += 1
-    else state.report.dispatchedStuck += 1
-    const delaySeconds = Math.max(0, (state.now.getTime() - eligibilityTimeMs(event, cls)) / 1000)
-    collectMetricsOutboxRecoveryDelay?.observe({ class: cls }, delaySeconds)
+  private isChannelClosed({ type }: IOutboxEvent, { allowance }: Cycle): boolean {
+    const channel = channelOfEventType(type)
+    return channel !== undefined && allowance.get(channel) === 0
   }
 
-  private async checkStuckIdempotency(
-    event: IOutboxEvent,
-    report: OutboxRecoveryCycleReport,
-  ): Promise<'reclaim' | 'continue' | 'abort'> {
-    const idem = await this.deps.queueInspector.getIdempotencyStatus(event.publicId)
-    if (idem === 'unknown') return 'abort'
-    if (idem === 'processing') {
-      report.skippedLive += 1
-      collectMetricsOutboxRecoveryEvents?.inc({ class: 'stuck', outcome: 'live' })
-      return 'continue'
-    }
-    if (idem === 'completed') {
-      await deleteEventSafely(this.deps.outboxRepository, event.publicId, event.dispatchVersion)
-      report.reconciledCompleted += 1
-      collectMetricsOutboxRecoveryEvents?.inc({ class: 'stuck', outcome: 'reconciled' })
-      return 'continue'
-    }
-    return 'reclaim'
+  private async isBeingHandled({ publicId }: IOutboxEvent, cls: RecoveryClass): Promise<boolean> {
+    if (await this.deps.queueInspector.hasLiveJob(publicId)) return true
+    return cls === 'stuck' && (await this.deps.queueInspector.getSendStatus(publicId)) === 'processing'
   }
 
-  private async waitForPacingSlot(startMono: number): Promise<boolean> {
-    const spacing = OUTBOX_CONSTANTS.RECOVERY.ADMISSION_SPACING_MS
-    while (this.hasTimeRemaining(startMono)) {
-      const slot = await this.deps.pacing.tryAcquireSlot(spacing)
-      if (slot === 'acquired') return true
-      if (slot === 'error') return false
+  /** The e-mail went out and the worker died before erasing its event. */
+  private async eraseIfSent(event: IOutboxEvent, report: OutboxRecoveryCycleReport): Promise<boolean> {
+    if ((await this.deps.queueInspector.getSendStatus(event.publicId)) !== 'completed') return false
+
+    unwrap(await this.deps.outboxRepository.deleteByVersion(event.publicId, event.dispatchVersion))
+    report.reconciledCompleted += 1
+    countEvent('stuck', 'reconciled')
+    return true
+  }
+
+  private async waitForSlot({ startedAt, signal }: Cycle): Promise<boolean> {
+    const spacing = RECOVERY.ADMISSION_SPACING_MS
+    while (this.hasTime(startedAt) && !signal?.aborted) {
+      if (await this.deps.pacing.tryAcquireSlot(spacing)) return true
       await this.deps.pacing.sleep(Math.min(spacing, 500))
     }
     return false
   }
 
-  private hasTimeRemaining(startMono: number): boolean {
-    return this.monotonicFn() - startMono < OUTBOX_CONSTANTS.RECOVERY.CYCLE_BUDGET_MS
+  private recordDispatched(event: IOutboxEvent, cls: RecoveryClass, { report, allowance, now }: Cycle): void {
+    if (cls === 'pending') report.dispatchedPending += 1
+    else report.dispatchedStuck += 1
+
+    const channel = channelOfEventType(event.type)
+    const left = channel && allowance.get(channel)
+    if (channel && left) allowance.set(channel, left - 1)
+    collectMetricsOutboxRecoveryDelay?.observe({ class: cls }, ageSeconds(now, eligibleSince(event, cls)))
   }
 
-  private async fetchCandidates(
-    cls: RecoveryClass,
-    now: Date,
-    stuckBefore: Date,
-    onlyExpiring: boolean,
-  ): Promise<IOutboxEvent[]> {
-    const afterId = await this.deps.cursorStore.get(cls)
-    const limit = OUTBOX_CONSTANTS.RECOVERY.INSPECT_LIMIT_PER_CLASS
-    const res =
-      cls === 'pending'
-        ? await this.fetchPendingPage(now, limit, afterId, onlyExpiring)
-        : await this.fetchStuckPage(stuckBefore, limit, afterId, onlyExpiring)
+  private async loadPending(now: Date, onlyExpiring: boolean): Promise<CandidateQueue> {
+    const occurredBefore = new Date(now.getTime() - THRESHOLDS.PENDING_MIN_AGE_MS)
+    return CandidateQueue.load('pending', onlyExpiring, this.deps.cursorStore, async (page) =>
+      unwrap(await this.deps.outboxRepository.findPendingDue({ now, occurredBefore, ...page })),
+    )
+  }
 
-    if (isErr(res)) {
-      logger.error({ cls, error: res.error }, 'Falha ao consultar candidatos de recuperação da outbox')
-      return []
+  private async loadStuck(stuckBefore: Date, onlyExpiring: boolean): Promise<CandidateQueue> {
+    return CandidateQueue.load('stuck', onlyExpiring, this.deps.cursorStore, async (page) =>
+      unwrap(await this.deps.outboxRepository.findStuck({ stuckBefore, ...page })),
+    )
+  }
+
+  private async readChannels(now: Date): Promise<Map<MailChannel, number>> {
+    const allowance = new Map<MailChannel, number>()
+    for (const channel of MAIL_CHANNELS) {
+      const state = unwrap(await this.deps.channelControl.getChannelState(channel, now))
+      publishPause(channel, state)
+      allowance.set(channel, allowanceOf(state))
     }
-    return res.value
+    return allowance
   }
 
-  private fetchPendingPage(now: Date, limit: number, afterId: number | undefined, onlyExpiring: boolean) {
-    if (!this.deps.outboxRepository.findPendingDue) return this.deps.outboxRepository.findPending(limit)
-    return this.deps.outboxRepository.findPendingDue({
-      now,
-      occurredBefore: new Date(now.getTime() - OUTBOX_CONSTANTS.THRESHOLDS.PENDING_MIN_AGE_MS),
-      limit,
-      afterId,
-      onlyExpiring,
-    })
-  }
-
-  private fetchStuckPage(stuckBefore: Date, limit: number, afterId: number | undefined, onlyExpiring: boolean) {
-    if (!this.deps.outboxRepository.findStuckCursor) return this.deps.outboxRepository.findStuck(stuckBefore, limit)
-    return this.deps.outboxRepository.findStuckCursor({ stuckBefore, limit, afterId, onlyExpiring })
-  }
-
-  private async updateCursor(cls: RecoveryClass, list: IOutboxEvent[], processedCount: number): Promise<void> {
-    const limit = OUTBOX_CONSTANTS.RECOVERY.INSPECT_LIMIT_PER_CLASS
-    if (list.length < limit && processedCount >= list.length) {
-      await this.deps.cursorStore.set(cls, undefined)
-      return
-    }
-    const lastProcessed = processedCount > 0 ? list[processedCount - 1] : undefined
-    if (lastProcessed) {
-      await this.deps.cursorStore.set(cls, lastProcessed.id)
-    }
-  }
-
-  private async isBrevoPaused(now: Date): Promise<boolean> {
-    if (!this.deps.channelControl) return false
-    const res = await this.deps.channelControl.getChannelState('brevo', now)
-    const paused = !isErr(res) && res.value.paused
-    collectMetricsMailChannelPaused?.set({ channel: 'brevo' }, paused ? 1 : 0)
-    return paused
-  }
-
-  private async publishBacklogMetrics(now: Date): Promise<void> {
-    if (!this.deps.outboxRepository.getBacklogMetrics) return
-    const res = await this.deps.outboxRepository.getBacklogMetrics(now, OUTBOX_CONSTANTS.THRESHOLDS.STUCK_SENDING_MS)
-    if (isErr(res)) return
-
-    collectMetricsOutboxOldestPendingAge?.set(ageSeconds(now, res.value.oldestPendingOccurredAt))
-    collectMetricsOutboxOldestDueAge?.set(ageSeconds(now, res.value.oldestDueAt))
-    collectMetricsOutboxStuckSendingGauge?.set(res.value.stuckSendingCount)
+  private async publishBacklog(now: Date): Promise<void> {
+    const backlog = unwrap(await this.deps.outboxRepository.getBacklogMetrics(now, THRESHOLDS.STUCK_SENDING_MS))
+    collectMetricsOutboxOldestPendingAge?.set(ageSeconds(now, backlog.oldestPendingOccurredAt))
+    collectMetricsOutboxOldestDueAge?.set(ageSeconds(now, backlog.oldestDueAt))
+    collectMetricsOutboxStuckSendingGauge?.set(backlog.stuckSendingCount)
   }
 }

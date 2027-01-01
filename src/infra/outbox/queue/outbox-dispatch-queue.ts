@@ -4,12 +4,13 @@ import { getRedisForQueue } from '@infra/redis/clients/clients'
 import { attachRedisLogger } from '@infra/redis/connections/redis-bullMQ-connection'
 import { Queue } from 'bullmq'
 import { IOutboxEventJobData } from '@infra/outbox/interfaces/outbox-event-job-data.interface'
-import { IOutboxEvent } from '@infra/outbox/repositories/outbox-repository.interface'
 import {
   collectMetricsOutboxDispatchEnqueued,
   collectMetricsOutboxDispatchEnqueueFailed,
 } from '@infra/metrics/outbox-metrics'
 import { WORKER_LOGS } from '@common/messages/constants/logs/worker'
+import { WORKER_CONSTANTS } from '@common/messages/constants/workers/workers'
+import { withEnqueueTimeout } from './enqueue-timeout'
 
 let outboxDispatchQueueInstance: Queue<IOutboxEventJobData> | null = null
 
@@ -22,10 +23,11 @@ export function getOutboxDispatchQueue(): Queue<IOutboxEventJobData> {
     outboxDispatchQueueInstance = new Queue<IOutboxEventJobData>(QUEUE.NAMES.OUTBOX_DISPATCH, {
       connection: redisForQueue,
       defaultJobOptions: {
-        attempts: 3,
+        attempts: WORKER_CONSTANTS.QUEUE.JOB_ATTEMPTS,
         backoff: {
-          type: 'exponential',
+          type: WORKER_CONSTANTS.QUEUE.BACKOFF_TYPE,
           delay: 5000,
+          jitter: WORKER_CONSTANTS.QUEUE.BACKOFF_JITTER,
         },
         removeOnComplete: true,
         removeOnFail: true,
@@ -40,20 +42,18 @@ export function getOutboxDispatchQueue(): Queue<IOutboxEventJobData> {
   return outboxDispatchQueueInstance
 }
 
-export async function enqueueOutboxDispatch(event: IOutboxEvent): Promise<void> {
+/** Asks a worker to send this event now. Never throws; `false` = the recovery cycle will pick it up. */
+export async function enqueueOutboxDispatch({ publicId }: IOutboxEventJobData): Promise<boolean> {
   try {
-    const queue = getOutboxDispatchQueue()
-    await queue.add(
-      QUEUE.JOBS.OUTBOX_DISPATCH,
-      { publicId: event.publicId, event },
-      {
-        jobId: event.publicId,
-      },
+    await withEnqueueTimeout(
+      getOutboxDispatchQueue().add(QUEUE.JOBS.OUTBOX_DISPATCH, { publicId }, { jobId: publicId }),
     )
     collectMetricsOutboxDispatchEnqueued?.inc()
+    return true
   } catch (err) {
     collectMetricsOutboxDispatchEnqueueFailed?.inc()
-    logger.warn({ err, publicId: event.publicId }, 'Falha ao enfileirar evento de outbox na fila outbox-dispatch')
+    logger.warn({ err, publicId }, 'Falha ao enfileirar evento de outbox na fila outbox-dispatch')
+    return false
   }
 }
 

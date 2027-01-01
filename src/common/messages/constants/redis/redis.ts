@@ -4,6 +4,7 @@ export const REDIS_CONSTANTS = {
   },
   KEYS: {
     IDEMPOTENCY_EMAIL_PREFIX: 'idempotency:email:',
+    EMAIL_REFUSALS_PREFIX: 'refusals:email:',
     RATE_LIMIT_PREFIX: 'ratelimit:v1:',
   },
 } as const

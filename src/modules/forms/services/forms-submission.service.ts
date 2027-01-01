@@ -15,8 +15,8 @@ import { MarketingConsentRecorder } from '@modules/marketing/services/marketing-
 export interface CreatedForm {
   kind: 'created'
   sanitizedFormSubmission: FormPayload
-  /** `null` when the form's own e-mails are muted (FORMS_NOTIFICATION_EMAILS_ENABLED=false). */
-  outboxEvent: IOutboxEvent | null
+  /** One per e-mail; empty when the form's own e-mails are muted (FORMS_NOTIFICATION_EMAILS_ENABLED=false). */
+  outboxEvents: IOutboxEvent[]
   /** The signup to ring the marketing worker for after commit; `null` without an explicit opt-in. */
   marketingSignup: DueSignup | null
 }
@@ -95,7 +95,7 @@ export class FormsSubmissionUseCase {
     return isErr(signup) ? signup : ok({ kind: 'already_submitted', marketingSignup: signup.value })
   }
 
-  /** Same transaction as the form: the consent and the outbox event exist if, and only if, the form does. */
+  /** Same transaction as the form: the consent and the outbox events exist if, and only if, the form does. */
   private async registerSideEffects(
     formSubmission: IFormSubmission,
     request: IFormSubmissionInputData,
@@ -108,15 +108,15 @@ export class FormsSubmissionUseCase {
       return consentResult
     }
 
-    const outboxEvent = await this.registerNotification(sanitizedFormSubmission)
-    if (isErr(outboxEvent)) {
-      return outboxEvent
+    const outboxEvents = await this.registerNotifications(sanitizedFormSubmission)
+    if (isErr(outboxEvents)) {
+      return outboxEvents
     }
 
     return ok({
       kind: 'created',
       sanitizedFormSubmission,
-      outboxEvent: outboxEvent.value,
+      outboxEvents: outboxEvents.value,
       marketingSignup: consentResult.value,
     })
   }
@@ -140,28 +140,35 @@ export class FormsSubmissionUseCase {
   /**
    * 3. Side-effect seguro (Outbox Pattern)
    *
-   * Grava o evento em 'outbox_events' NA MESMA TRANSAÇÃO do formulário. O
-   * ipAddress fica fora do payload persistido: é dado sensível e desnecessário
-   * para o e-mail.
+   * Grava um evento por e-mail (visitante e equipe) em 'outbox_events' NA MESMA
+   * TRANSAÇÃO do formulário. O ipAddress fica fora do payload persistido: é dado
+   * sensível e desnecessário para o e-mail.
    */
-  private async registerNotification(
-    sanitizedFormSubmission: SanitizedFormSubmission,
-  ): Promise<Result<IOutboxEvent | null, AppError>> {
+  private async registerNotifications(form: SanitizedFormSubmission): Promise<Result<IOutboxEvent[], AppError>> {
     if (!this.options.notificationEmailsEnabled) {
-      return ok(null)
+      return ok([])
     }
 
-    return this.eventRegistration.register({
-      type: OUTBOX_EVENT_TYPES.FORM_SUBMISSION_CREATED,
+    const visitor = await this.eventRegistration.register({
+      type: OUTBOX_EVENT_TYPES.FORM_VISITOR_EMAIL_REQUESTED,
+      payload: { name: form.name, email: form.email, decisaoPorCristo: form.decisaoPorCristo },
+    })
+    if (isErr(visitor)) return visitor
+
+    const staff = await this.eventRegistration.register({
+      type: OUTBOX_EVENT_TYPES.FORM_STAFF_EMAIL_REQUESTED,
       payload: {
-        name: sanitizedFormSubmission.name,
-        lastName: sanitizedFormSubmission.lastName,
-        email: sanitizedFormSubmission.email,
-        phone: sanitizedFormSubmission.phone,
-        decisaoPorCristo: sanitizedFormSubmission.decisaoPorCristo,
-        location: sanitizedFormSubmission.location,
+        name: form.name,
+        lastName: form.lastName,
+        email: form.email,
+        phone: form.phone,
+        decisaoPorCristo: form.decisaoPorCristo,
+        location: form.location,
       },
     })
+    if (isErr(staff)) return staff
+
+    return ok([visitor.value, staff.value])
   }
 }
 

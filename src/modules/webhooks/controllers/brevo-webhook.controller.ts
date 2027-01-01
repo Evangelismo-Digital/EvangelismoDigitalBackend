@@ -40,6 +40,14 @@ function normalizeWebhookEvent(value: unknown): string {
   return typeof value === 'string' ? value.toLowerCase() : ''
 }
 
+/** Without the secret every notice is refused, and Brevo does not send a refused one again. */
+export function warnIfBrevoWebhookIsOff(): void {
+  if (env.BREVO_WEBHOOK_SECRET) return
+  logger.warn(
+    'BREVO_WEBHOOK_SECRET ausente: os avisos da Brevo (endereço inválido, spam) serão recusados e a lista de supressão não será atualizada.',
+  )
+}
+
 export async function brevoWebhookController(request: FastifyRequest<{ Body: BrevoWebhookBody }>, reply: FastifyReply) {
   const headerVal = request.headers['x-brevo-webhook-secret']
   const provided = typeof headerVal === 'string' ? headerVal : undefined
@@ -59,7 +67,9 @@ export async function brevoWebhookController(request: FastifyRequest<{ Body: Bre
 
   if (isErr(result)) {
     logger.error({ err: result.error, reason }, 'Falha ao persistir supressão de e-mail recebida via webhook Brevo')
-    return reply.status(HTTP_STATUS.INTERNAL_SERVER_ERROR).send({ ok: false })
+    // The only status Brevo tries again: any 5xx, or another 4xx, discards the notice for good.
+    // https://developers.brevo.com/docs/retry-mechanism
+    return reply.status(HTTP_STATUS.TOO_MANY_REQUESTS).send({ ok: false })
   }
 
   logger.warn({ reason, sourceEventId }, 'Endereço adicionado à lista de supressão via webhook Brevo')

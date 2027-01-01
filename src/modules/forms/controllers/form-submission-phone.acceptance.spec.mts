@@ -38,7 +38,7 @@ describeFeature(feature, ({ Scenario, BeforeAllScenarios, AfterAllScenarios, Bef
     // `ok(...)` by hand: a wildcard path alias does not resolve from an ESM (.mts) file under nodenext.
     mockExecute.mockImplementation(async (input: Record<string, unknown>) => ({
       success: true,
-      value: { sanitizedFormSubmission: { ...input, phone: input.phone ?? null }, outboxEvent: { publicId: 'evt' } },
+      value: { sanitizedFormSubmission: { ...input, phone: input.phone ?? null }, outboxEvents: [{ publicId: 'evt' }] },
     }))
   })
 

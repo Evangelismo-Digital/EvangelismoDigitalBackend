@@ -56,6 +56,8 @@ import { OUTBOX_LOGS } from '@common/messages/constants/logs/outbox'
 import { ANALYTICS_LOGS } from '@common/messages/constants/analytics/analytics'
 import { QUEUE } from '@common/messages/constants/queue/queue'
 import { WORKER_CONSTANTS } from '@common/messages/constants/workers/workers'
+import { err, ok } from '@common/utils/result'
+import { DatabaseQueryError } from '@common/errors/infrastructure/database-query-error'
 import type { Job } from 'bullmq'
 import type { IMaintenanceJobData } from '@infra/outbox/interfaces/maintenance-job-data.interface'
 
@@ -63,6 +65,7 @@ const ATTEMPTS = 3
 
 function makeDeps() {
   return {
+    runs: { recordCompletion: vi.fn().mockResolvedValue(ok(undefined)), lastCompletions: vi.fn() },
     maintenance: {
       sweepExpiredEvents: vi
         .fn()
@@ -75,10 +78,10 @@ function makeDeps() {
         .mockResolvedValue({ acquired: true, completed: true, deleted: 0, batches: 1, continued: false }),
     },
     analyticsRetention: {
-      purgeExpiredData: vi.fn().mockResolvedValue(undefined),
+      purgeExpiredData: vi.fn().mockResolvedValue({ completed: true }),
     },
     loginData: {
-      eraseOldLoginRecords: vi.fn().mockResolvedValue(undefined),
+      eraseOldLoginRecords: vi.fn().mockResolvedValue({ completed: true }),
       clearExpiredResetLinks: vi.fn().mockResolvedValue(undefined),
     },
   }
@@ -197,16 +200,6 @@ describe('createMaintenanceJobProcessor', () => {
     expect(mockLastSuccessSet).not.toHaveBeenCalled()
 
     deps.maintenance.purgeFailedEvents.mockResolvedValueOnce({
-      acquired: false,
-      completed: true,
-      deleted: 0,
-      batches: 0,
-      continued: false,
-    })
-    await process(makeJob(QUEUE.JOBS.FAILED_JOBS_CLEANUP))
-    expect(mockLastSuccessSet).not.toHaveBeenCalled()
-
-    deps.maintenance.purgeFailedEvents.mockResolvedValueOnce({
       acquired: true,
       completed: true,
       deleted: 10,
@@ -217,11 +210,33 @@ describe('createMaintenanceJobProcessor', () => {
     expect(mockLastSuccessSet).toHaveBeenCalledExactlyOnceWith({ phase: 'failed_jobs_cleanup' }, 1_798_264_800)
 
     mockLastSuccessSet.mockClear()
-    deps.analyticsRetention.purgeExpiredData.mockResolvedValueOnce(null as unknown as void)
+    // Its time ran out, or another worker had the lock: not a success either.
+    deps.analyticsRetention.purgeExpiredData.mockResolvedValueOnce({ completed: false })
+    await process(makeJob(QUEUE.JOBS.ANALYTICS_RETENTION))
+    expect(mockLastSuccessSet).not.toHaveBeenCalled()
     await process(makeJob(QUEUE.JOBS.ANALYTICS_RETENTION))
     expect(mockLastSuccessSet).toHaveBeenCalledExactlyOnceWith({ phase: 'analytics_retention' }, 1_798_264_800)
+    // The same moment is kept in the database, for after a restart.
+    expect(deps.runs.recordCompletion.mock.calls).toEqual([
+      ['reset_links_cleanup', new Date('2026-12-26T06:00:00Z')],
+      ['failed_jobs_cleanup', new Date('2026-12-26T06:00:00Z')],
+      ['analytics_retention', new Date('2026-12-26T06:00:00Z')],
+    ])
 
     vi.useRealTimers()
+  })
+
+  it('is still a success when only the date could not be stored', async () => {
+    const failure = new DatabaseQueryError(new Error('db down'))
+    deps.runs.recordCompletion.mockResolvedValue(err(failure))
+
+    await process(makeJob(QUEUE.JOBS.ANALYTICS_RETENTION))
+
+    expect(mockFailuresInc).not.toHaveBeenCalled()
+    expect(logger.warn).toHaveBeenCalledExactlyOnceWith(
+      { err: failure, phase: 'analytics_retention' },
+      'Conclusão da limpeza não registrada no banco',
+    )
   })
 
   describe('varredura de 5 minutos (expiry + marketing, sem five_min_pending)', () => {
@@ -393,6 +408,15 @@ describe('createMaintenanceJobProcessor', () => {
 describe('startMaintenanceWorker', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+  })
+
+  it('publishes every phase at 0 when it starts, so an alert sees the first failure', () => {
+    startMaintenanceWorker(makeDeps() as unknown as MaintenanceDeps)
+
+    expect(mockRunsInc).toHaveBeenCalledWith({ phase: 'five_min_sweep' }, 0)
+    expect(mockRunsInc).toHaveBeenCalledWith({ phase: 'failed_jobs_cleanup' }, 0)
+    expect(mockFailuresInc).toHaveBeenCalledWith({ phase: 'analytics_retention', outcome: 'retrying' }, 0)
+    expect(mockFailuresInc).toHaveBeenCalledWith({ phase: 'analytics_retention', outcome: 'exhausted' }, 0)
   })
 
   it('instancia o Worker sem inicializar sucesso artificial no boot', () => {

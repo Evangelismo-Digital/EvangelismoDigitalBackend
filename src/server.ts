@@ -10,6 +10,7 @@ import { captureError } from '@infra/sentry/capture'
 import closeWithGrace from 'close-with-grace'
 import { crashShutdown } from '@infra/shutdown/crash-shutdown'
 import { startMetricsServer, stopMetricsServer } from './metrics-server'
+import { warnIfBrevoWebhookIsOff } from '@modules/webhooks/controllers/brevo-webhook.controller'
 import {
   reportConstantContactConfig,
   resolveConstantContactConfig,
@@ -56,6 +57,7 @@ async function start() {
     logger.info(`Servidor iniciado com sucesso! Escutando na porta: ${env.APP_PORT}`)
     // The API only records consents (against CTCT_LIST_ID); the worker syncs them.
     reportConstantContactConfig(resolveConstantContactConfig(env), logger)
+    warnIfBrevoWebhookIsOff()
 
     // Metrics server is auxiliary: a bind failure must not take down the API.
     try {

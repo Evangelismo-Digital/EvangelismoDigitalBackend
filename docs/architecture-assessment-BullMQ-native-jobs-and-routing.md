@@ -4,6 +4,10 @@
 > `refactor/native-bullmq-functions` branch. It supersedes previous drafts and aligns directly with the
 > source code as of commit `2f90160`.
 >
+> **Changed on 2026-12-31:** one outbox event is now one e-mail (Part 2B is no longer needed for that), an e-mail left in
+> `SENDING` is taken over after 5 minutes, not 15, and there are four maintenance schedules, not five. Where this
+> document disagrees, `CLAUDE.md` ("Background jobs") is right.
+>
 > ### Summary of Subsystems & Refactor Scope
 >
 > | Component                                             | Status          | Action in this Refactor                                                                                                                                                                                                                   |
@@ -157,7 +161,7 @@ In `src/messages/constants/workers/workers.ts`:
 - A job is only stalled if the process abruptly crashes without unlocking.
 - With `lockDuration = 60s` and `stalledInterval = 30s`, a stalled job is picked up by BullMQ in under 90 seconds.
 - Across 3 attempts with exponential backoff ($10\text{s} + 20\text{s} + 40\text{s}$), the absolute worst-case active life is $\approx 250$ seconds.
-- Therefore, `STUCK_SENDING_MS = 900_000` (15 minutes) provides a healthy $\approx 3.6\times$ safety margin and will not prematurely reclaim running jobs.
+- `STUCK_SENDING_MS` is `300_000` (5 minutes): recovery only takes over an event after checking that no job for it is alive, so the limit does not need a wide margin.
 
 #### 2A.2 Forensic Job Retention (Defects 6 & 8)
 

@@ -187,6 +187,18 @@ export default defineConfig(({ mode }) => {
         {
           extends: true,
           test: {
+            // LIVE check of Brevo and the Cloudflare relay: sends two real
+            // e-mails. Opt-in only: `npm run test:mail:live`. Deliberately
+            // absent from every CI allowlist.
+            name: 'mail-live',
+            dir: 'src/infra/mail',
+            include: ['**/*.live.spec.ts'],
+            testTimeout: 40_000,
+          },
+        },
+        {
+          extends: true,
+          test: {
             name: 'unit-geo-provider',
             dir: 'src/infra/providers/geo-provider',
           },
@@ -250,6 +262,7 @@ export default defineConfig(({ mode }) => {
             exclude: [
               '**/*.integration.spec.ts',
               '**/*.redis-integration.spec.ts',
+              '**/*.live.spec.ts',
               'infra/providers/**/*.spec.ts',
               'infra/cache/**/*.spec.ts',
               'infra/rate-limiter/**/*.spec.ts',

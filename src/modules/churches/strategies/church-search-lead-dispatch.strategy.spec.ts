@@ -1,26 +1,17 @@
 import { describe, it, expect } from 'vitest'
 import { ChurchSearchLeadDispatchStrategy } from './church-search-lead-dispatch.strategy'
-import { IOutboxEvent, IOutboxEventStatus } from '@infra/outbox/repositories/outbox-repository.interface'
+import { IOutboxEvent } from '@infra/outbox/repositories/outbox-repository.interface'
 import { isOk, isErr } from '@common/utils/result'
 import { InvalidFormPayloadError } from '@modules/forms/errors/invalid-form-payload-error'
+import { STAFF_LIST } from '@infra/mail/interfaces/mail-sender.interface'
+import { anOutboxEvent } from '../../../testing/an-outbox-event'
 
 function makeEvent(payload: Record<string, unknown>, publicId = '01a2c8e7-2914-724c-878b-f907d47e278c'): IOutboxEvent {
-  return {
-    id: 1,
-    publicId,
-    type: 'ChurchSearchLeadCreated',
-    status: IOutboxEventStatus.PENDING,
-    payload,
-    attempts: 0,
-    occurredAt: new Date('2026-12-30T21:15:00.000Z'),
-    sendingAt: undefined,
-    expiresAt: undefined,
-    pendingRecipients: [],
-  }
+  return anOutboxEvent({ publicId, type: 'ChurchSearchLeadCreated', payload })
 }
 
 describe('ChurchSearchLeadDispatchStrategy', () => {
-  const strategy = new ChurchSearchLeadDispatchStrategy('equipe@apologetia.com.br')
+  const strategy = new ChurchSearchLeadDispatchStrategy()
 
   it('builds a single cloudflare-worker channel email with ApologetIA HTML, replyTo, and formatted fields', async () => {
     const result = await strategy.buildDispatch(
@@ -36,10 +27,8 @@ describe('ChurchSearchLeadDispatchStrategy', () => {
 
     expect(isOk(result)).toBe(true)
     if (!isOk(result)) return
-    expect(result.value.emails).toHaveLength(1)
-    const [mail] = result.value.emails
-    expect(mail.to).toBe('equipe@apologetia.com.br')
-    expect(mail.recipientKey).toBe('staff')
+    const mail = result.value.email
+    expect(mail.to).toBe(STAFF_LIST)
     expect(mail.replyTo).toBe('maria@email.com')
     expect(mail.channel).toBe('cloudflare-worker')
     expect(mail.subject).toBe('[Busca de Igreja] CEP 24020-085 — #7E278C')
@@ -75,11 +64,11 @@ describe('ChurchSearchLeadDispatchStrategy', () => {
 
     expect(isOk(hyphenated)).toBe(true)
     if (!isOk(hyphenated)) return
-    expect(hyphenated.value.emails[0].replyTo).toBe('maria@email.com')
-    expect(hyphenated.value.emails[0].subject).toBe('[Busca de Igreja] CEP 24020-085 — #7E278C')
-    expect(hyphenated.value.emails[0].message).toContain('Email: maria@email.com')
-    expect(hyphenated.value.emails[0].message).toContain('Igreja mais próxima: Igreja Central')
-    expect(hyphenated.value.emails[0].message).toContain('Data/Hora (BRT): 15/06/2026, 12:30:45')
+    expect(hyphenated.value.email.replyTo).toBe('maria@email.com')
+    expect(hyphenated.value.email.subject).toBe('[Busca de Igreja] CEP 24020-085 — #7E278C')
+    expect(hyphenated.value.email.message).toContain('Email: maria@email.com')
+    expect(hyphenated.value.email.message).toContain('Igreja mais próxima: Igreja Central')
+    expect(hyphenated.value.email.message).toContain('Data/Hora (BRT): 15/06/2026, 12:30:45')
 
     const nonEightDigit = await strategy.buildDispatch(
       makeEvent({
@@ -92,8 +81,8 @@ describe('ChurchSearchLeadDispatchStrategy', () => {
 
     expect(isOk(nonEightDigit)).toBe(true)
     if (!isOk(nonEightDigit)) return
-    expect(nonEightDigit.value.emails[0].message).toContain('CEP: 24020\n')
-    expect(nonEightDigit.value.emails[0].message).toContain('Data/Hora (BRT): 30/12/2026, 18:15:00')
+    expect(nonEightDigit.value.email.message).toContain('CEP: 24020\n')
+    expect(nonEightDigit.value.email.message).toContain('Data/Hora (BRT): 30/12/2026, 18:15:00')
 
     const invalidDate = await strategy.buildDispatch(
       makeEvent({
@@ -106,7 +95,7 @@ describe('ChurchSearchLeadDispatchStrategy', () => {
 
     expect(isOk(invalidDate)).toBe(true)
     if (!isOk(invalidDate)) return
-    expect(invalidDate.value.emails[0].message).toContain('Data/Hora (BRT): 30/12/2026, 18:15:00')
+    expect(invalidDate.value.email.message).toContain('Data/Hora (BRT): 30/12/2026, 18:15:00')
   })
 
   it('produces distinct subjects for two searches on the same CEP so Gmail never threads them together', async () => {
@@ -123,9 +112,9 @@ describe('ChurchSearchLeadDispatchStrategy', () => {
 
     expect(isOk(first) && isOk(second)).toBe(true)
     if (!isOk(first) || !isOk(second)) return
-    expect(first.value.emails[0].subject).toBe('[Busca de Igreja] CEP 24020-085 — #7E278C')
-    expect(second.value.emails[0].subject).toBe('[Busca de Igreja] CEP 24020-085 — #AB1234')
-    expect(first.value.emails[0].subject).not.toBe(second.value.emails[0].subject)
+    expect(first.value.email.subject).toBe('[Busca de Igreja] CEP 24020-085 — #7E278C')
+    expect(second.value.email.subject).toBe('[Busca de Igreja] CEP 24020-085 — #AB1234')
+    expect(first.value.email.subject).not.toBe(second.value.email.subject)
   })
 
   it('renders fallback copy when phone and nearestChurchName are absent', async () => {
@@ -142,7 +131,7 @@ describe('ChurchSearchLeadDispatchStrategy', () => {
 
     expect(isOk(result)).toBe(true)
     if (!isOk(result)) return
-    const [mail] = result.value.emails
+    const mail = result.value.email
     expect(mail.html).toContain('não informado')
     expect(mail.html).toContain('nenhuma encontrada')
     expect(mail.html).toContain('por transporte')

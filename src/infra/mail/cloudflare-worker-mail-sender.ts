@@ -1,10 +1,6 @@
 import type { MailSender, SendMailRequest, SentMessageInfo } from '@infra/mail/interfaces/mail-sender.interface'
-import {
-  buildHttpDispatchError,
-  buildHttpSentMessageInfo,
-  createPermanentMailError,
-  sanitizeMailSubject,
-} from './http-mail-helpers'
+import { MailProviderError } from '@infra/mail/errors/mail-provider-error'
+import { buildHttpSentMessageInfo, buildMailProviderError, sanitizeMailSubject } from './http-mail-helpers'
 
 const NOTIFY_SECRET_HEADER = 'X-Notify-Secret'
 
@@ -18,7 +14,8 @@ export interface CloudflareWorkerMailSenderConfig {
 /**
  * Staff notification sender backed by the private Cloudflare Email Worker relay
  * (`POST /send` authenticated via `X-Notify-Secret`). Uses Cloudflare Email Sending
- * to verified staff addresses at zero Brevo quota cost.
+ * to verified staff addresses at zero Brevo quota cost. The addresses live only in a
+ * secret of the relay, so none is sent to it.
  */
 export class CloudflareWorkerMailSender implements MailSender {
   constructor(
@@ -29,7 +26,7 @@ export class CloudflareWorkerMailSender implements MailSender {
   async send(request: SendMailRequest): Promise<SentMessageInfo> {
     const secret = this.config.secret?.trim() ?? ''
     if (!secret) {
-      throw createPermanentMailError('CLOUDFLARE_EMAIL_NOTIFY_SECRET is not configured')
+      throw new MailProviderError('CLOUDFLARE_EMAIL_NOTIFY_SECRET is not configured', 'refused')
     }
 
     const response = await this.fetchImpl(this.config.endpointUrl, {
@@ -49,7 +46,7 @@ export class CloudflareWorkerMailSender implements MailSender {
     })
 
     if (!response.ok) {
-      throw await buildHttpDispatchError('Cloudflare Email Worker', response)
+      throw await buildMailProviderError('Cloudflare Email Worker', response)
     }
 
     return buildHttpSentMessageInfo('CloudflareWorker', response, this.config.senderEmail, request.to)

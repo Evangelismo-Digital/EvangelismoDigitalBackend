@@ -1,15 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest'
-import {
-  buildHttpDispatchError,
-  buildHttpSentMessageInfo,
-  createPermanentMailError,
-  extractRetryAfterMs,
-  isPermanentHttpStatus,
-  isPermanentMailHttpError,
-  isProviderQuotaError,
-  readHttpErrorDetail,
-  sanitizeMailSubject,
-} from './http-mail-helpers'
+import { MailProviderError, type MailRefusalKind } from '@infra/mail/errors/mail-provider-error'
+import { buildHttpSentMessageInfo, buildMailProviderError, sanitizeMailSubject } from './http-mail-helpers'
 
 function makeResponse(status: number, body?: unknown, headers?: Record<string, string>): Response {
   const payload = typeof body === 'string' ? body : body === undefined ? '' : JSON.stringify(body)
@@ -31,205 +22,81 @@ describe('http-mail-helpers', () => {
     })
   })
 
-  describe('isPermanentHttpStatus', () => {
-    it('treats 4xx statuses as permanent except 402, 408, and 429', () => {
-      expect(isPermanentHttpStatus(200)).toBe(false)
-      expect(isPermanentHttpStatus(399)).toBe(false)
-      expect(isPermanentHttpStatus(400)).toBe(true)
-      expect(isPermanentHttpStatus(401)).toBe(true)
-      expect(isPermanentHttpStatus(402)).toBe(false)
-      expect(isPermanentHttpStatus(403)).toBe(true)
-      expect(isPermanentHttpStatus(404)).toBe(true)
-      expect(isPermanentHttpStatus(408)).toBe(false)
-      expect(isPermanentHttpStatus(422)).toBe(true)
-      expect(isPermanentHttpStatus(429)).toBe(false)
-      expect(isPermanentHttpStatus(499)).toBe(true)
-      expect(isPermanentHttpStatus(500)).toBe(false)
-      expect(isPermanentHttpStatus(503)).toBe(false)
-    })
-  })
+  describe('buildMailProviderError', () => {
+    const errorFor = (status: number, body?: unknown, headers?: Record<string, string>) =>
+      buildMailProviderError('Brevo API', makeResponse(status, body, headers))
 
-  describe('isPermanentMailHttpError', () => {
-    it('returns false for non-objects and null', () => {
-      expect(isPermanentMailHttpError(null)).toBe(false)
-      expect(isPermanentMailHttpError(undefined)).toBe(false)
-      expect(isPermanentMailHttpError('550')).toBe(false)
-      expect(isPermanentMailHttpError(550)).toBe(false)
-      expect(isPermanentMailHttpError(true)).toBe(false)
-    })
+    it.each<[MailRefusalKind, number, unknown?]>([
+      ['rejected', 400],
+      ['rejected', 400, { code: 'invalid_parameter', message: 'daily quota' }],
+      ['rejected', 422],
+      ['rejected', 499],
+      ['refused', 401],
+      ['refused', 403],
+      ['refused', 404],
+      ['refused', 405],
+      ['refused', 400, { code: 'unauthorized' }],
+      ['refused', 400, { code: 'permission_denied' }],
+      ['refused', 400, { code: 'account_under_validation' }],
+      ['refused', 400, { code: 'Authentication failed' }],
+      ['refused', 400, { code: 'api-key not found' }],
+      ['quota', 402],
+      ['quota', 400, { code: 'not_enough_credits' }],
+      ['quota', 400, { code: 'Insufficient credits' }],
+      ['quota', 429, { message: 'QUOTA exceeded' }],
+      ['quota', 429, { code: 'E_DAILY_LIMIT_EXCEEDED' }],
+      ['quota', 429, { message: 'credit exhausted' }],
+      ['quota', 429, { message: 'limit_reached' }],
+      ['duplicate', 400, { code: 'duplicate_parameter' }],
+      ['duplicate', 400, { code: 'Request already processed' }],
+      ['unavailable', 400, { code: 'duplicate_request' }],
+      ['unavailable', 408],
+      ['unavailable', 429, { message: 'Slow down' }],
+      ['unavailable', 500, { message: 'credit limit_reached' }],
+      ['unavailable', 503],
+      ['unavailable', 304, undefined],
+    ])('reads "%s" from HTTP %i %j', async (kind, status, body) => {
+      const response = { status, headers: new Headers(), json: async () => body } as unknown as Response
 
-    it('returns true only when responseCode is a number in [500, 600)', () => {
-      expect(isPermanentMailHttpError({})).toBe(false)
-      expect(isPermanentMailHttpError({ responseCode: '550' })).toBe(false)
-      expect(isPermanentMailHttpError({ responseCode: 499 })).toBe(false)
-      expect(isPermanentMailHttpError({ responseCode: 500 })).toBe(true)
-      expect(isPermanentMailHttpError({ responseCode: 550 })).toBe(true)
-      expect(isPermanentMailHttpError({ responseCode: 599 })).toBe(true)
-      expect(isPermanentMailHttpError({ responseCode: 600 })).toBe(false)
-      expect(isPermanentMailHttpError({ responseCode: 601 })).toBe(false)
-    })
-  })
-
-  describe('isProviderQuotaError', () => {
-    it('returns false for primitives, null, and non-quota objects', () => {
-      expect(isProviderQuotaError(null)).toBe(false)
-      expect(isProviderQuotaError(undefined)).toBe(false)
-      expect(isProviderQuotaError('quota')).toBe(false)
-      expect(isProviderQuotaError(402)).toBe(false)
-      expect(isProviderQuotaError({})).toBe(false)
-      expect(isProviderQuotaError({ isQuotaExceeded: false })).toBe(false)
-      expect(isProviderQuotaError({ isQuotaExceeded: 'true' })).toBe(false)
+      expect((await buildMailProviderError('Brevo API', response)).kind).toBe(kind)
     })
 
-    it('detects direct and nested cause/originalError quota flags', () => {
-      expect(isProviderQuotaError({ isQuotaExceeded: true })).toBe(true)
-      expect(isProviderQuotaError({ cause: { isQuotaExceeded: true } })).toBe(true)
-      expect(isProviderQuotaError({ originalError: { isQuotaExceeded: true } })).toBe(true)
-      expect(isProviderQuotaError({ cause: { originalError: { isQuotaExceeded: true } } })).toBe(true)
-      expect(isProviderQuotaError({ cause: { isQuotaExceeded: false }, originalError: null })).toBe(false)
-    })
-  })
+    it('says who answered, the status, and the provider reason when there is one', async () => {
+      const error = await errorFor(400, { code: 'invalid_parameter', message: 'Invalid sender' })
 
-  describe('extractRetryAfterMs', () => {
-    it('returns undefined for primitives, null, invalid types, and non-positive values', () => {
-      expect(extractRetryAfterMs(null)).toBeUndefined()
-      expect(extractRetryAfterMs(undefined)).toBeUndefined()
-      expect(extractRetryAfterMs('5000')).toBeUndefined()
-      expect(extractRetryAfterMs(5000)).toBeUndefined()
-      expect(extractRetryAfterMs({})).toBeUndefined()
-      expect(extractRetryAfterMs({ retryAfterMs: 0 })).toBeUndefined()
-      expect(extractRetryAfterMs({ retryAfterMs: -100 })).toBeUndefined()
-      expect(extractRetryAfterMs({ retryAfterMs: '5000' })).toBeUndefined()
+      expect(error).toBeInstanceOf(MailProviderError)
+      expect(error.name).toBe('MailProviderError')
+      expect(error.message).toBe('Brevo API HTTP 400: invalid_parameter Invalid sender')
+      expect((await errorFor(400, { message: 'Invalid sender' })).message).toBe('Brevo API HTTP 400: Invalid sender')
+      expect((await errorFor(500, { code: 5, message: {} })).message).toBe('Brevo API HTTP 500')
+      expect((await errorFor(502, 'not json')).message).toBe('Brevo API HTTP 502')
+      expect((await errorFor(500, 'null')).message).toBe('Brevo API HTTP 500')
     })
 
-    it('extracts positive retryAfterMs directly or from cause/originalError', () => {
-      expect(extractRetryAfterMs({ retryAfterMs: 5_000 })).toBe(5_000)
-      expect(extractRetryAfterMs({ cause: { retryAfterMs: 3_000 } })).toBe(3_000)
-      expect(extractRetryAfterMs({ originalError: { retryAfterMs: 4_000 } })).toBe(4_000)
-      expect(extractRetryAfterMs({ cause: { retryAfterMs: 3_000 }, originalError: { retryAfterMs: 4_000 } })).toBe(
-        3_000,
-      )
-      expect(extractRetryAfterMs({ cause: {}, originalError: {} })).toBeUndefined()
-    })
-  })
+    it('never repeats the address the provider quotes: this text goes to logs and Sentry', async () => {
+      const error = await errorFor(400, {
+        message: 'email "maria.souza+x@example.com" is not valid, <joao@example.com>',
+      })
 
-  describe('createPermanentMailError', () => {
-    it('creates an Error tagged with responseCode 550', () => {
-      const error = createPermanentMailError('Missing secret')
-
-      expect(error).toBeInstanceOf(Error)
-      expect(error.message).toBe('Missing secret')
-      expect(error.responseCode).toBe(550)
-      expect(isPermanentMailHttpError(error)).toBe(true)
-    })
-  })
-
-  describe('readHttpErrorDetail', () => {
-    it('prefers string message, falls back to string code, and returns empty string otherwise', async () => {
-      expect(await readHttpErrorDetail(makeResponse(400, { message: 'Bad email', code: 'invalid_param' }))).toBe(
-        'Bad email',
-      )
-      expect(await readHttpErrorDetail(makeResponse(400, { message: 123, code: 'invalid_param' }))).toBe(
-        'invalid_param',
-      )
-      expect(await readHttpErrorDetail(makeResponse(402, { code: 'not_enough_credits' }))).toBe('not_enough_credits')
-      expect(await readHttpErrorDetail(makeResponse(500, { code: 500 }))).toBe('')
-      expect(await readHttpErrorDetail(makeResponse(500, {}))).toBe('')
-      expect(await readHttpErrorDetail(makeResponse(502, 'plain text error'))).toBe('')
-    })
-  })
-
-  describe('buildHttpDispatchError', () => {
-    it('builds detailed permanent error message without quota or retryAfterMs flags', async () => {
-      const err = await buildHttpDispatchError('Brevo API', makeResponse(400, { message: 'Invalid email' }))
-
-      expect(err.message).toBe('Brevo API HTTP 400: Invalid email')
-      expect(err.statusCode).toBe(400)
-      expect(err.responseCode).toBe(550)
-      expect(err.isQuotaExceeded).toBeUndefined()
-      expect('retryAfterMs' in err).toBe(false)
+      expect(error.message).toBe('Brevo API HTTP 400: email "[e-mail]" is not valid, <[e-mail]>')
     })
 
-    it('omits detail suffix when response body has no string message or code', async () => {
-      const err = await buildHttpDispatchError('Brevo API', makeResponse(500, 'not json'))
+    it.each<[string, number | undefined]>([
+      ['120', 120_000],
+      ['0', undefined],
+      ['-5', undefined],
+      ['abc120', undefined],
+      ['Wed, 30 Dec 2026 12:05:00 GMT', 300_000],
+      ['Wed, 30 Dec 2026 12:00:00 GMT', undefined],
+      ['Wed, 30 Dec 2026 11:55:00 GMT', undefined],
+    ])('reads how long to wait from "Retry-After: %s"', async (header, expected) => {
+      vi.useFakeTimers({ now: new Date('2026-12-30T12:00:00.000Z') })
 
-      expect(err.message).toBe('Brevo API HTTP 500')
-      expect(err.statusCode).toBe(500)
-      expect(err.responseCode).toBeUndefined()
-      expect(err.isQuotaExceeded).toBeUndefined()
+      expect((await errorFor(429, {}, { 'Retry-After': header })).retryAfterMs).toBe(expected)
     })
 
-    it('marks HTTP 402 and quota-matching HTTP 429 as quota errors, ignoring quota keywords on other statuses', async () => {
-      const err402 = await buildHttpDispatchError('Brevo API', makeResponse(402, {}))
-      expect(err402.isQuotaExceeded).toBe(true)
-      expect(err402.responseCode).toBeUndefined()
-
-      const err400QuotaText = await buildHttpDispatchError('Brevo API', makeResponse(400, { message: 'daily quota' }))
-      expect(err400QuotaText.isQuotaExceeded).toBeUndefined()
-
-      const err500QuotaText = await buildHttpDispatchError(
-        'Brevo API',
-        makeResponse(500, { message: 'credit limit_reached' }),
-      )
-      expect(err500QuotaText.isQuotaExceeded).toBeUndefined()
-
-      const err429RateLimit = await buildHttpDispatchError('Brevo API', makeResponse(429, { message: 'Slow down' }))
-      expect(err429RateLimit.isQuotaExceeded).toBeUndefined()
-
-      for (const detail of ['QUOTA exceeded', 'not_enough_credits', 'daily cap', 'credit exhausted', 'limit_reached']) {
-        const err429Quota = await buildHttpDispatchError('Brevo API', makeResponse(429, { message: detail }))
-        expect(err429Quota.isQuotaExceeded).toBe(true)
-      }
-    })
-
-    it('parses Retry-After numeric seconds and HTTP dates with exact boundary handling', async () => {
-      vi.useFakeTimers()
-      vi.setSystemTime(new Date('2026-12-30T12:00:00.000Z'))
-
-      const paddedSeconds = await buildHttpDispatchError(
-        'Brevo API',
-        makeResponse(429, {}, { 'Retry-After': '  120  ' }),
-      )
-      expect(paddedSeconds.retryAfterMs).toBe(120_000)
-
-      const zeroSeconds = await buildHttpDispatchError('Brevo API', makeResponse(429, {}, { 'Retry-After': '0' }))
-      expect(zeroSeconds.retryAfterMs).toBeUndefined()
-
-      const prefixGarbage = await buildHttpDispatchError(
-        'Brevo API',
-        makeResponse(429, {}, { 'Retry-After': 'abc120' }),
-      )
-      expect(prefixGarbage.retryAfterMs).toBeUndefined()
-
-      const suffixGarbage = await buildHttpDispatchError(
-        'Brevo API',
-        makeResponse(429, {}, { 'Retry-After': '120abc' }),
-      )
-      expect(suffixGarbage.retryAfterMs).toBeUndefined()
-
-      const invalidDate = await buildHttpDispatchError(
-        'Brevo API',
-        makeResponse(429, {}, { 'Retry-After': 'not-a-date' }),
-      )
-      expect(invalidDate.retryAfterMs).toBeUndefined()
-
-      const futureDate = await buildHttpDispatchError(
-        'Brevo API',
-        makeResponse(429, {}, { 'Retry-After': 'Wed, 30 Dec 2026 12:05:00 GMT' }),
-      )
-      expect(futureDate.retryAfterMs).toBe(300_000)
-
-      const exactNowDate = await buildHttpDispatchError(
-        'Brevo API',
-        makeResponse(429, {}, { 'Retry-After': 'Wed, 30 Dec 2026 12:00:00 GMT' }),
-      )
-      expect(exactNowDate.retryAfterMs).toBeUndefined()
-
-      const pastDate = await buildHttpDispatchError(
-        'Brevo API',
-        makeResponse(429, {}, { 'Retry-After': 'Wed, 30 Dec 2026 11:55:00 GMT' }),
-      )
-      expect(pastDate.retryAfterMs).toBeUndefined()
+    it('has no wait without the header', async () => {
+      expect((await errorFor(429)).retryAfterMs).toBeUndefined()
     })
   })
 

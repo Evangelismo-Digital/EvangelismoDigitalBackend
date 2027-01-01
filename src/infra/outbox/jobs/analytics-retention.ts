@@ -38,8 +38,10 @@ export class AnalyticsRetention {
 
   constructor(private readonly analyticsRepository: AnalyticsRepository) {}
 
-  async purgeExpiredData(): Promise<void> {
-    await withDistributedLock({
+  /** `completed` only when every table has nothing left to erase. */
+  async purgeExpiredData(): Promise<{ completed: boolean }> {
+    let hasMore = false
+    const acquired = await withDistributedLock({
       lockKey: ANALYTICS_CONSTANTS.LOCK_KEYS.ANALYTICS_RETENTION,
       ttlMs: this.LOCK_TTL_MS,
       work: async (renew) => {
@@ -52,6 +54,7 @@ export class AnalyticsRetention {
           const purged = await this.purgeInBatches(target, renew)
           deleted[target.table] = purged.deleted
           if (purged.error) failures.push(purged.error)
+          hasMore ||= purged.hasMore
         }
 
         logger.info({ deleted }, ANALYTICS_LOGS.RETENTION_DONE)
@@ -59,6 +62,7 @@ export class AnalyticsRetention {
         if (failures.length > 0) throw failures[0]
       },
     })
+    return { completed: acquired && !hasMore }
   }
 
   private targets(): RetentionTarget[] {
@@ -96,7 +100,7 @@ export class AnalyticsRetention {
   private async purgeInBatches(
     target: RetentionTarget,
     renew: () => Promise<void>,
-  ): Promise<{ deleted: number; error?: AppError }> {
+  ): Promise<{ deleted: number; hasMore: boolean; error?: AppError }> {
     const cutoff = new Date(Date.now() - ms(`${target.days}d`))
     const startedAt = performance.now()
     let deleted = 0
@@ -108,9 +112,9 @@ export class AnalyticsRetention {
 
       if (isErr(result)) {
         logger.error({ error: result.error, table: target.table }, ANALYTICS_LOGS.RETENTION_ERROR)
-        return { deleted, error: result.error }
+        return { deleted, hasMore: true, error: result.error }
       }
-      if (result.value === 0) break
+      if (result.value === 0) return { deleted, hasMore: false }
 
       deleted += result.value
       collectMetricsAnalyticsRetentionDeleted?.inc({ table: target.table }, result.value)
@@ -118,6 +122,6 @@ export class AnalyticsRetention {
       await renew()
     }
 
-    return { deleted }
+    return { deleted, hasMore: true }
   }
 }

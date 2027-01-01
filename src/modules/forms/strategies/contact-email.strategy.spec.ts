@@ -1,9 +1,9 @@
+import { STAFF_LIST } from '@infra/mail/interfaces/mail-sender.interface'
 import { describe, it, expect, beforeEach } from 'vitest'
 import { ContactEmailStrategy } from './contact-email.strategy'
 import { FormPayload } from '@modules/forms/dto/form-payload.type'
 import { isOk, isErr } from '@common/utils/result'
 import { InvalidFormPayloadError } from '@modules/forms/errors/invalid-form-payload-error'
-import { env } from '@config/env/index'
 
 const CONTACT = { name: 'João', lastName: 'Lima', email: 'joao@test.com' }
 
@@ -55,7 +55,7 @@ describe('ContactEmailStrategy', async () => {
   })
 
   describe('buildStaffEmail', async () => {
-    it('async builds an internal email addressed to ADMIN_EMAIL', async () => {
+    it('async builds an internal email addressed to the staff list', async () => {
       const result = await strategy.buildStaffEmail({
         name: 'João',
         lastName: 'Silva',
@@ -65,7 +65,7 @@ describe('ContactEmailStrategy', async () => {
 
       expect(isOk(result)).toBe(true)
       if (!isOk(result)) return
-      expect(result.value.to).toBe(env.ADMIN_EMAIL)
+      expect(result.value.to).toBe(STAFF_LIST)
       expect(result.value.context).toEqual({ type: 'contact', recipient: 'internal' })
       expect(result.value.message).toContain('203.0.113.9')
       // lastName must reach the HTML body (guards the `|| ''` fallback in getOptionalStringField)

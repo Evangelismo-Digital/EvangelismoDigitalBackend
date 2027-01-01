@@ -39,13 +39,14 @@ export async function formSubmission(request: ZodRequest<{ body: typeof formsSch
   }
 
   // 5. Sucesso
-  const { sanitizedFormSubmission, outboxEvent } = result.value
+  const { sanitizedFormSubmission, outboxEvents } = result.value
 
-  if (outboxEvent) {
-    void enqueueOutboxDispatch(outboxEvent)
+  for (const event of outboxEvents) {
+    void enqueueOutboxDispatch(event)
   }
 
-  logger.info({ sanitizedFormSubmission }, 'Formulário recebido com sucesso')
+  // Só identificadores: o formulário traz dados pessoais e, com consentimento, religiosos.
+  logger.info({ outboxEventIds: outboxEvents.map((event) => event.publicId) }, 'Formulário recebido com sucesso')
 
   return reply.code(HTTP_STATUS.CREATED).send({
     sanitizedFormSubmission,

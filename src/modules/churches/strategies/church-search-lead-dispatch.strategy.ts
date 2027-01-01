@@ -8,7 +8,7 @@ import { IOutboxEvent } from '@infra/outbox/repositories/outbox-repository.inter
 import { Result, ok, err } from '@common/utils/result'
 import { AppError } from '@common/errors/app-error'
 import { InvalidFormPayloadError } from '@modules/forms/errors/invalid-form-payload-error'
-import { resolveStaffRecipient } from '@modules/forms/strategies/form-payload-fields'
+import { STAFF_LIST } from '@infra/mail/interfaces/mail-sender.interface'
 import { ApologetiaChurchSearchStaffEmail } from '@infra/mail/templates/react/apologetia-church-search-staff'
 import { buildStaffSubject } from '@infra/mail/staff-subject'
 import { formatPhone } from '@common/utils/phone'
@@ -92,8 +92,6 @@ function buildPlainTextMessage(lead: ParsedChurchSearchLead): string {
  * mobile-first do ApologetIA e envia pelo canal `cloudflare-worker` (0 créditos Brevo).
  */
 export class ChurchSearchLeadDispatchStrategy implements IOutboxDispatchStrategy {
-  constructor(private readonly staffRecipient?: string) {}
-
   async buildDispatch(event: IOutboxEvent): Promise<Result<IOutboxDispatchPlan, AppError>> {
     const parsed = parseChurchSearchLead(event)
     if (!parsed.success) return parsed
@@ -107,18 +105,15 @@ export class ChurchSearchLeadDispatchStrategy implements IOutboxDispatchStrategy
     )
 
     return ok({
-      emails: [
-        {
-          to: resolveStaffRecipient(this.staffRecipient),
-          recipientKey: 'staff',
-          replyTo: lead.email,
-          subject: buildStaffSubject('busca-igreja', `CEP ${lead.cep}`, event.publicId),
-          message: buildPlainTextMessage(lead),
-          html,
-          channel: 'cloudflare-worker',
-          context: { type: 'church-search', recipient: 'internal' },
-        },
-      ],
+      email: {
+        to: STAFF_LIST,
+        replyTo: lead.email,
+        subject: buildStaffSubject('busca-igreja', `CEP ${lead.cep}`, event.publicId),
+        message: buildPlainTextMessage(lead),
+        html,
+        channel: 'cloudflare-worker',
+        context: { type: 'church-search', recipient: 'internal' },
+      },
     })
   }
 }

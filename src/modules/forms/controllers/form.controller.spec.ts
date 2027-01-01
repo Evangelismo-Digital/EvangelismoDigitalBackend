@@ -38,9 +38,9 @@ function submit(reply: FastifyReply) {
   return formSubmission(request, reply)
 }
 
-function succeedWith(outboxEvent: unknown, marketingSignup: unknown) {
+function succeedWith(outboxEvents: unknown[], marketingSignup: unknown) {
   mockExecute.mockResolvedValue(
-    ok({ kind: 'created', sanitizedFormSubmission: SANITIZED, outboxEvent, marketingSignup }),
+    ok({ kind: 'created', sanitizedFormSubmission: SANITIZED, outboxEvents, marketingSignup }),
   )
 }
 
@@ -52,7 +52,7 @@ describe('formSubmission controller', () => {
   })
 
   it('hands the use case the body plus the client address from request.ip', async () => {
-    succeedWith(null, null)
+    succeedWith([], null)
 
     await submit(fakeReply().reply)
 
@@ -60,7 +60,7 @@ describe('formSubmission controller', () => {
   })
 
   it('answers 201 with only the sanitized submission: no outbox event, no signup id', async () => {
-    succeedWith(OUTBOX_EVENT, SIGNUP)
+    succeedWith([OUTBOX_EVENT], SIGNUP)
     const { reply, code, send } = fakeReply()
 
     const answer = await submit(reply)
@@ -71,13 +71,13 @@ describe('formSubmission controller', () => {
     expect(mapError).not.toHaveBeenCalled()
   })
 
-  it('logs the accepted submission with its sanitized payload', async () => {
-    succeedWith(null, null)
+  it('logs which events were created, and nothing the person wrote', async () => {
+    succeedWith([OUTBOX_EVENT], null)
 
     await submit(fakeReply().reply)
 
     expect(logInfo).toHaveBeenCalledExactlyOnceWith(
-      { sanitizedFormSubmission: SANITIZED },
+      { outboxEventIds: [OUTBOX_EVENT.publicId] },
       'Formulário recebido com sucesso',
     )
   })
@@ -97,24 +97,25 @@ describe('formSubmission controller', () => {
     expect(ringMarketingWorker).not.toHaveBeenCalled()
   })
 
-  it('enqueues the outbox dispatch only when the use case produced an event', async () => {
-    succeedWith(OUTBOX_EVENT, null)
+  it('enqueues every event the use case produced, and nothing without one', async () => {
+    const other = { publicId: '01940000-0000-7000-8000-0000000000ff' }
+    succeedWith([OUTBOX_EVENT, other], null)
     await submit(fakeReply().reply)
-    expect(enqueueOutboxDispatch).toHaveBeenCalledExactlyOnceWith(OUTBOX_EVENT)
+    expect(enqueueOutboxDispatch.mock.calls).toEqual([[OUTBOX_EVENT], [other]])
 
     enqueueOutboxDispatch.mockClear()
-    succeedWith(null, null)
+    succeedWith([], null)
     await submit(fakeReply().reply)
     expect(enqueueOutboxDispatch).not.toHaveBeenCalled()
   })
 
   it('enqueues the marketing signup only when a consent was recorded', async () => {
-    succeedWith(null, SIGNUP)
+    succeedWith([], SIGNUP)
     await submit(fakeReply().reply)
     expect(ringMarketingWorker).toHaveBeenCalledExactlyOnceWith(SIGNUP)
 
     ringMarketingWorker.mockClear()
-    succeedWith(OUTBOX_EVENT, null)
+    succeedWith([OUTBOX_EVENT], null)
     await submit(fakeReply().reply)
     expect(ringMarketingWorker).not.toHaveBeenCalled()
   })
@@ -138,7 +139,7 @@ describe('formSubmission controller', () => {
   it('answers without awaiting either hand-off: a stalled queue never holds the response', async () => {
     enqueueOutboxDispatch.mockReturnValue(new Promise(() => {}))
     ringMarketingWorker.mockReturnValue(new Promise(() => {}))
-    succeedWith(OUTBOX_EVENT, SIGNUP)
+    succeedWith([OUTBOX_EVENT], SIGNUP)
     const { reply, code } = fakeReply()
 
     await expect(submit(reply)).resolves.toEqual({ sent: { sanitizedFormSubmission: SANITIZED } })

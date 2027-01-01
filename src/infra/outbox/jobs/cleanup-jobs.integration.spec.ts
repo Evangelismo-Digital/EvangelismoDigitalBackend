@@ -12,6 +12,7 @@ import { QUEUE } from '@common/messages/constants/queue/queue'
 import { prisma } from '@infra/database/prisma'
 import { getRegistry } from '@infra/metrics'
 import { getMailQueue } from '@infra/mail/queue/mail-queue'
+import { catchUpMissedCleanups } from './maintenance-catch-up'
 import { startMaintenanceHarness } from '../../../testing/maintenance-harness'
 
 vi.hoisted(() => {
@@ -22,11 +23,12 @@ const HOUR = 60 * 60 * 1000
 const DAY = 24 * HOUR
 const ago = (ms: number) => new Date(Date.now() - ms)
 
-const { queue, run, stop, emptyQueues } = startMaintenanceHarness()
+const { queue, run, stop, emptyQueues, deps } = startMaintenanceHarness()
 
 async function emptyTables() {
   await prisma.$transaction([
     prisma.outboxEvent.deleteMany(),
+    prisma.maintenanceRun.deleteMany(),
     prisma.formSubmission.deleteMany(),
     prisma.analyticsVisitor.deleteMany(),
     prisma.authenticationAudit.deleteMany(),
@@ -216,7 +218,7 @@ describe('every night at 05:00', () => {
     await prisma.outboxEvent.createMany({
       data: Array.from({ length: 1_200 }, (_, i) => ({
         publicId: `bulk-failed-${i}`,
-        type: 'FormSubmissionCreated' as const,
+        type: 'FormVisitorEmailRequested',
         status: 'FAILED' as const,
         payload: {},
         occurredAt: ago(30 * DAY),
@@ -227,6 +229,32 @@ describe('every night at 05:00', () => {
     await run(QUEUE.JOBS.FAILED_JOBS_CLEANUP)
 
     expect(await prisma.outboxEvent.count()).toBe(0)
+  })
+})
+
+describe('a worker that was off when a cleanup was due', () => {
+  const finished = async () => (await prisma.maintenanceRun.findMany()).map(({ phase }) => phase).sort()
+
+  it('runs it when it starts, and not again at the next start', async () => {
+    await event('failed-last-month', { status: 'FAILED', age: 30 * DAY })
+
+    await catchUpMissedCleanups(deps, queue)
+
+    await vi.waitFor(async () => expect(await finished()).toHaveLength(6), { timeout: 10_000, interval: 50 })
+    expect(await finished()).toEqual([
+      'analytics_retention',
+      'failed_jobs_cleanup',
+      'login_records_purge',
+      'marketing_erase_finished',
+      'reset_links_cleanup',
+      'retention_purge',
+    ])
+    expect(await eventsLeft()).toEqual([])
+
+    const add = vi.spyOn(queue, 'add')
+    await catchUpMissedCleanups(deps, queue)
+    expect(add).not.toHaveBeenCalled()
+    add.mockRestore()
   })
 })
 

@@ -12,116 +12,83 @@ import { IOutboxRepository } from '@infra/outbox/repositories/outbox-repository.
 import { PrismaMailChannelControlRepository } from '@infra/mail/repositories/prisma-mail-channel-control.repository'
 import { OutboxProcessor } from '@infra/outbox/jobs/outbox-processor'
 import {
-  OutboxQueueInspector,
-  OutboxRecoveryCursorStore,
-  OutboxRecoveryPacing,
+  type OutboxRecoveryCursorStore,
+  type OutboxRecoveryPacing,
   OutboxRecoveryService,
-  RecoveryClass,
 } from '@infra/outbox/jobs/outbox-recovery'
+import type { RecoveryCursorKey } from '@infra/outbox/jobs/outbox-recovery-candidates'
 import { OutboxRecoveryJobData } from '@infra/outbox/queue/outbox-recovery-queue'
 import { logger } from '@infra/logger'
 
 const LIVE_JOB_STATES = new Set(['waiting', 'active', 'delayed', 'prioritized', 'waiting-children'])
 const CURSOR_TTL_SECONDS = 300
 
-async function inspectMailQueueSnapshot() {
-  try {
-    const mailQueue = getMailQueue()
-    const [counts, isPaused, readyJobs] = await Promise.all([
-      mailQueue.getJobCounts('waiting', 'prioritized'),
-      mailQueue.isPaused(),
-      mailQueue.getJobs(['waiting', 'prioritized'], 0, 0, true),
-    ])
-    const waitingCount = counts.waiting + counts.prioritized
-    const oldestTs = readyJobs[0]?.timestamp
-    const oldestReadyAgeMs = oldestTs ? Math.max(0, Date.now() - oldestTs) : 0
-    return { waitingCount, oldestReadyAgeMs, isPaused, healthy: true }
-  } catch (err) {
-    logger.warn({ err }, 'Leitura inconclusiva da Mail Queue durante recuperação da outbox')
-    return { waitingCount: 0, oldestReadyAgeMs: 0, isPaused: false, healthy: false }
+async function inspectMailQueue() {
+  const mailQueue = getMailQueue()
+  const [counts, isPaused, readyJobs] = await Promise.all([
+    mailQueue.getJobCounts('waiting', 'prioritized'),
+    mailQueue.isPaused(),
+    mailQueue.getJobs(['waiting', 'prioritized'], 0, 0, true),
+  ])
+  const oldestTs = readyJobs[0]?.timestamp
+  return {
+    waitingCount: counts.waiting + counts.prioritized,
+    oldestReadyAgeMs: oldestTs ? Math.max(0, Date.now() - oldestTs) : 0,
+    isPaused,
   }
 }
 
-async function inspectLiveJob(publicId: string): Promise<'live' | 'absent' | 'unknown'> {
-  try {
-    const [mailJob, dispatchJob] = await Promise.all([
-      getMailQueue().getJob(publicId),
-      getOutboxDispatchQueue().getJob(publicId),
-    ])
-    for (const job of [mailJob, dispatchJob]) {
-      if (job && LIVE_JOB_STATES.has(await job.getState())) return 'live'
+async function hasLiveJob(publicId: string): Promise<boolean> {
+  const jobs = await Promise.all([getMailQueue().getJob(publicId), getOutboxDispatchQueue().getJob(publicId)])
+  for (const job of jobs) {
+    if (job && LIVE_JOB_STATES.has(await job.getState())) return true
+  }
+  return false
+}
+
+async function getSendStatus(publicId: string): Promise<'completed' | 'processing' | 'none'> {
+  const status = await getRedisCache().get(`${REDIS_CONSTANTS.KEYS.IDEMPOTENCY_EMAIL_PREFIX}${publicId}`)
+  return status === 'completed' || status === 'processing' ? status : 'none'
+}
+
+const pacing: OutboxRecoveryPacing = {
+  async tryAcquireSlot(ttlMs) {
+    const key = OUTBOX_CONSTANTS.LOCK_KEYS.OUTBOX_RECOVERY_ADMISSION
+    return (await getRedisCache().set(key, '1', 'PX', ttlMs, 'NX')) === 'OK'
+  },
+  sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+}
+
+const cursorKey = (key: RecoveryCursorKey) => `${OUTBOX_CONSTANTS.LOCK_KEYS.OUTBOX_RECOVERY_CURSOR_PREFIX}${key}`
+
+const cursorStore: OutboxRecoveryCursorStore = {
+  async get(key) {
+    try {
+      const lastId = Number(await getRedisCache().get(cursorKey(key)))
+      return Number.isInteger(lastId) && lastId > 0 ? lastId : undefined
+    } catch {
+      return undefined
     }
-    return 'absent'
-  } catch {
-    return 'unknown'
-  }
+  },
+  async set(key, lastId) {
+    try {
+      if (lastId === undefined) await getRedisCache().del(cursorKey(key))
+      else await getRedisCache().set(cursorKey(key), String(lastId), 'EX', CURSOR_TTL_SECONDS)
+    } catch {
+      // Losing the cursor only affects ordering, never correctness.
+    }
+  },
 }
 
-async function inspectIdempotency(
-  redis: ReturnType<typeof getRedisCache>,
-  publicId: string,
-): Promise<'completed' | 'processing' | 'none' | 'unknown'> {
-  try {
-    const val = await redis.get(`${REDIS_CONSTANTS.KEYS.IDEMPOTENCY_EMAIL_PREFIX}${publicId}`)
-    if (val === 'completed' || val === 'processing') return val
-    return 'none'
-  } catch {
-    return 'unknown'
-  }
-}
-
-function makeLiveQueueInspector(): OutboxQueueInspector {
-  const redis = getRedisCache()
-  return {
-    inspectMailQueue: inspectMailQueueSnapshot,
-    hasLiveJob: inspectLiveJob,
-    getIdempotencyStatus: (publicId) => inspectIdempotency(redis, publicId),
-  }
-}
-
-function makeRedisPacing(): OutboxRecoveryPacing {
-  const redis = getRedisCache()
-  return {
-    async tryAcquireSlot(ttlMs: number) {
-      try {
-        const res = await redis.set(OUTBOX_CONSTANTS.LOCK_KEYS.OUTBOX_RECOVERY_ADMISSION, '1', 'PX', ttlMs, 'NX')
-        return res === 'OK' ? 'acquired' : 'busy'
-      } catch {
-        return 'error'
-      }
-    },
-    sleep(ms: number) {
-      return new Promise((resolve) => setTimeout(resolve, ms))
-    },
-  }
-}
-
-function makeRedisCursorStore(): OutboxRecoveryCursorStore {
-  const redis = getRedisCache()
-  const keyFor = (cls: RecoveryClass) =>
-    cls === 'pending'
-      ? OUTBOX_CONSTANTS.LOCK_KEYS.OUTBOX_RECOVERY_PENDING_CURSOR
-      : OUTBOX_CONSTANTS.LOCK_KEYS.OUTBOX_RECOVERY_STUCK_CURSOR
-
-  return {
-    async get(cls) {
-      try {
-        const val = await redis.get(keyFor(cls))
-        const parsed = val ? Number(val) : Number.NaN
-        return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined
-      } catch {
-        return undefined
-      }
-    },
-    async set(cls, lastId) {
-      try {
-        if (lastId === undefined) await redis.del(keyFor(cls))
-        else await redis.set(keyFor(cls), String(lastId), 'EX', CURSOR_TTL_SECONDS)
-      } catch {
-        // Losing the cursor only affects ordering, never correctness.
-      }
-    },
-  }
+function makeRecoveryService(outboxRepository: IOutboxRepository, processor: OutboxProcessor): OutboxRecoveryService {
+  return new OutboxRecoveryService({
+    outboxRepository,
+    processor,
+    channelControl: new PrismaMailChannelControlRepository(),
+    queueInspector: { inspectMailQueue, hasLiveJob, getSendStatus },
+    pacing,
+    cursorStore,
+  })
 }
 
 export function startOutboxRecoveryWorker(
@@ -131,19 +98,13 @@ export function startOutboxRecoveryWorker(
   const workerConnection = createWorkerConnection()
   attachRedisLogger(workerConnection, 'OutboxRecoveryWorker')
 
-  const service = new OutboxRecoveryService({
-    outboxRepository,
-    processor,
-    channelControl: new PrismaMailChannelControlRepository(),
-    queueInspector: makeLiveQueueInspector(),
-    pacing: makeRedisPacing(),
-    cursorStore: makeRedisCursorStore(),
-  })
+  const service = makeRecoveryService(outboxRepository, processor)
+  const shutdown = new AbortController()
 
   const worker = new Worker<OutboxRecoveryJobData>(
     QUEUE.NAMES.OUTBOX_RECOVERY,
     async () => {
-      await service.runCycle()
+      await service.runCycle(shutdown.signal)
     },
     {
       connection: workerConnection,
@@ -154,6 +115,10 @@ export function startOutboxRecoveryWorker(
   )
 
   logWorkerErrors(worker, 'OutboxRecoveryWorker')
+  // A cycle can take 27 s, longer than the process has to shut down: it stops at the next e-mail.
+  worker.on('closing', () => {
+    shutdown.abort()
+  })
   logger.info('Worker dedicado de recuperação da Outbox iniciado.')
   return worker
 }

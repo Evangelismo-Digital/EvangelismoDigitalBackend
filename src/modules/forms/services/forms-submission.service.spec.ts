@@ -262,6 +262,15 @@ describe('Forms Submission Use Case', async () => {
       expect(result).toEqual(err(failure))
       expect(register).toHaveBeenCalledTimes(1)
     })
+
+    it('returns the failure of the second e-mail too, so the transaction undoes the first', async () => {
+      const failure = new DatabaseQueryError()
+      const register = vi.fn().mockResolvedValueOnce(ok({})).mockResolvedValueOnce(err(failure))
+      const useCase = new FormsSubmissionUseCase(new InMemoryFormsSubmissionRepository(), { register })
+
+      expect(await useCase.execute(form)).toEqual(err(failure))
+      expect(register).toHaveBeenCalledTimes(2)
+    })
   })
 
   describe('notification e-mails and marketing consent', () => {
@@ -297,18 +306,28 @@ describe('Forms Submission Use Case', async () => {
 
       const result = await useCase.execute(form)
 
-      expect(result).toMatchObject({ value: { kind: 'created', outboxEvent: null } })
+      expect(result).toMatchObject({ value: { kind: 'created', outboxEvents: [] } })
       expect(mockEventRegistration.register).not.toHaveBeenCalled()
       expect(formsRepository.items).toHaveLength(1)
     })
 
-    it('still queues the form e-mails when they are enabled', async () => {
+    it('registers one e-mail for the visitor and one for the staff when they are enabled', async () => {
       const { useCase } = setup(true)
 
       const result = await useCase.execute(form)
 
-      expect(result).toMatchObject({ value: { kind: 'created', outboxEvent: { publicId: 'outbox-uuid' } } })
-      expect(mockEventRegistration.register).toHaveBeenCalledTimes(1)
+      expect(result).toMatchObject({
+        value: { kind: 'created', outboxEvents: [{ publicId: 'outbox-uuid' }, { publicId: 'outbox-uuid' }] },
+      })
+      expect(mockEventRegistration.register.mock.calls).toEqual([
+        [
+          {
+            type: 'FormVisitorEmailRequested',
+            payload: { name: 'Maria', email: 'maria@example.com', decisaoPorCristo: false },
+          },
+        ],
+        [{ type: 'FormStaffEmailRequested', payload: { ...form, phone: null, location: null } }],
+      ])
     })
 
     it('saves the opt-in on the form, and a signup to deliver', async () => {

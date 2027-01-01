@@ -4,7 +4,6 @@ export interface MailQueuePressureSnapshot {
   readonly waitingCount: number
   readonly oldestReadyAgeMs: number
   readonly isPaused: boolean
-  readonly healthy: boolean
 }
 
 export interface RecoveryBudget {
@@ -47,7 +46,7 @@ const TIER_BUDGETS: readonly RecoveryBudget[] = [
  * Mail Queue ready count (waiting + prioritized) and oldest ready job age.
  */
 export function computeRecoveryBudget(snapshot: MailQueuePressureSnapshot): RecoveryBudget {
-  if (!snapshot.healthy || snapshot.isPaused) return ZERO_BUDGET
+  if (snapshot.isPaused) return ZERO_BUDGET
   const tier = Math.max(tierFromCount(snapshot.waitingCount), tierFromAge(snapshot.oldestReadyAgeMs))
   return TIER_BUDGETS[tier] ?? ZERO_BUDGET
 }

@@ -4,13 +4,14 @@ import { logger } from '@infra/logger'
 import { withDistributedLock } from '@infra/distributed-lock/with-distributed-lock'
 import { AppError } from '@common/errors/app-error'
 import { Result, isErr } from '@common/utils/result'
-import { IOutboxRepository } from '@infra/outbox/repositories/outbox-repository.interface'
+import type { IOutboxRepository, OutboxBatchDeletion } from '@infra/outbox/repositories/outbox-repository.interface'
 import { OUTBOX_LOGS } from '@common/messages/constants/logs/outbox'
 import { enqueueMaintenanceContinuation } from '@infra/outbox/queue/maintenance-queue'
 import { IMaintenanceJobData } from '@infra/outbox/interfaces/maintenance-job-data.interface'
 import {
   collectMetricsOutboxCleanupBatches,
   collectMetricsOutboxCleanupContinuations,
+  collectMetricsOutboxEventsExpired,
   collectMetricsOutboxMaintenanceDeleted,
 } from '@infra/metrics/outbox-metrics'
 import ms from 'ms'
@@ -51,7 +52,9 @@ interface IncrementalDeleteParams {
   continuationPrefix: string
   cutoff: Date
   options: CleanupRunOptions
-  deleteBatch: (size: number) => Promise<Result<number, AppError>>
+  deleteBatch: (size: number) => Promise<Result<OutboxBatchDeletion, AppError>>
+  /** Called with the rows each batch erased, when there were any. */
+  onDeleted?: (count: number) => void
 }
 
 interface DeleteLoopRuntime {
@@ -89,6 +92,8 @@ export class OutboxMaintenance {
       cutoff,
       options,
       deleteBatch: (size) => this.outboxRepository.deleteExpired(cutoff, size),
+      // An event that expired here was a password reset nobody could send in time.
+      onDeleted: (count) => collectMetricsOutboxEventsExpired?.inc({ reason: 'too_late' }, count),
     })
 
     if (result.deleted > 0)
@@ -108,7 +113,6 @@ export class OutboxMaintenance {
       ttlMs: this.LOCK_TTL_MS,
       work: async () => {
         const cutoff = new Date(Date.now() - ms(`${OUTBOX_CONSTANTS.RETENTION.DAYS}d`))
-        if (!this.outboxRepository.countValidOlderThan) return
         const res = await this.outboxRepository.countValidOlderThan(cutoff)
         if (isErr(res)) throw res.error
         pending = res.value.pending
@@ -176,12 +180,12 @@ export class OutboxMaintenance {
     renew: () => Promise<void>,
   ): Promise<boolean> {
     const startedAt = runtime.monotonic()
-    let lastDeleted = runtime.batchSize
+    let hasMore = true
 
-    while (lastDeleted === runtime.batchSize) {
+    while (hasMore) {
       if (state.batches > 0 && runtime.monotonic() - startedAt >= runtime.budgetMs) return true
-      lastDeleted = await this.deleteOneBatch(params, runtime.batchSize, state, renew)
-      if (lastDeleted === runtime.batchSize && (await this.shouldStopAfterPause(startedAt, runtime))) return true
+      hasMore = await this.deleteOneBatch(params, runtime.batchSize, state, renew)
+      if (hasMore && (await this.shouldStopAfterPause(startedAt, runtime))) return true
     }
     return false
   }
@@ -191,16 +195,20 @@ export class OutboxMaintenance {
     batchSize: number,
     state: { deleted: number; batches: number },
     renew: () => Promise<void>,
-  ): Promise<number> {
+  ): Promise<boolean> {
     await renew()
     const res = await params.deleteBatch(batchSize)
     if (isErr(res)) throw res.error
 
     state.batches += 1
-    state.deleted += res.value
+    const { deleted, hasMore } = res.value
+    state.deleted += deleted
     collectMetricsOutboxCleanupBatches?.inc({ operation: params.operation })
-    if (res.value > 0) collectMetricsOutboxMaintenanceDeleted?.inc({ operation: params.operation }, res.value)
-    return res.value
+    if (deleted > 0) {
+      collectMetricsOutboxMaintenanceDeleted?.inc({ operation: params.operation }, deleted)
+      params.onDeleted?.(deleted)
+    }
+    return hasMore
   }
 
   private async shouldStopAfterPause(startedAt: number, runtime: DeleteLoopRuntime): Promise<boolean> {

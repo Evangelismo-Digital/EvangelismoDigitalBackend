@@ -1,14 +1,32 @@
 import { OUTBOX_CONSTANTS } from '@common/messages/constants/outbox/outbox'
 
+/** Why an event is waiting or failed: `last_error_code` in the database, and what an operator reads. */
 export const OUTBOX_ERROR_CODES = {
+  /** The provider will never accept this e-mail. */
   PROVIDER_PERMANENT: 'PROVIDER_PERMANENT',
+  /** Every cycle failed. */
   TRANSIENT_EXHAUSTED: 'TRANSIENT_EXHAUSTED',
   TRANSIENT_RETRY: 'TRANSIENT_RETRY',
+  /** The worker died, twice, in the middle of this e-mail. */
+  WORKER_LOST: 'WORKER_LOST',
   ENQUEUE_FAILED: 'ENQUEUE_FAILED',
-  BREVO_QUOTA_EXCEEDED: 'BREVO_QUOTA_EXCEEDED',
-  SUPPRESSED: 'SUPPRESSED',
+  /** This version does not know the event type (a newer API may have saved it). */
+  UNKNOWN_EVENT_TYPE: 'UNKNOWN_EVENT_TYPE',
   PAYLOAD_INVALID: 'PAYLOAD_INVALID',
+  QUOTA_EXCEEDED: 'QUOTA_EXCEEDED',
+  CREDENTIALS_REFUSED: 'CREDENTIALS_REFUSED',
 } as const
+
+export type OutboxErrorCode = (typeof OUTBOX_ERROR_CODES)[keyof typeof OUTBOX_ERROR_CODES]
+
+/** The codes an event can be FAILED with. */
+export const TERMINAL_ERROR_CODES = [
+  OUTBOX_ERROR_CODES.PROVIDER_PERMANENT,
+  OUTBOX_ERROR_CODES.PAYLOAD_INVALID,
+  OUTBOX_ERROR_CODES.TRANSIENT_EXHAUSTED,
+] as const
+
+export type TerminalErrorCode = (typeof TERMINAL_ERROR_CODES)[number]
 
 /**
  * Durable outbox retry schedule indexed by completed dispatch attempt count:

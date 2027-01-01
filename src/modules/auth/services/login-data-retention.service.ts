@@ -49,7 +49,8 @@ export class LoginDataRetention {
     }
   }
 
-  async eraseOldLoginRecords(): Promise<void> {
+  /** `completed` only when no old record is left. */
+  async eraseOldLoginRecords(): Promise<{ completed: boolean }> {
     const cutoff = new Date(Date.now() - KEEP_LOGIN_RECORDS_MS)
     const { monotonic, budgetMs, pauseMs, sleepFn } = this.resolveLoopControls()
     const startedAt = monotonic()
@@ -67,6 +68,7 @@ export class LoginDataRetention {
     }
 
     logger.info({ deleted: total }, 'Registros de login com mais de 6 meses apagados')
+    return { completed: lastBatch < BATCH_SIZE }
   }
 
   async clearExpiredResetLinks(): Promise<void> {

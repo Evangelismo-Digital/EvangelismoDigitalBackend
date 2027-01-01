@@ -14,14 +14,14 @@ function makeEvent(publicId: string): IOutboxEvent {
   return {
     id: 1,
     publicId,
-    type: 'FormSubmissionCreated',
+    type: 'FormVisitorEmailRequested',
     status: IOutboxEventStatus.PENDING,
     payload: { email: 'x@y.com' },
     attempts: 0,
     occurredAt: new Date('2026-01-01T00:00:00.000Z'),
     sendingAt: undefined,
     expiresAt: undefined,
-    pendingRecipients: [],
+    dispatchVersion: 0,
   }
 }
 
@@ -46,7 +46,7 @@ describe('OutboxSignal (integration, real Redis pub/sub)', () => {
 
     await vi.waitFor(() => expect(received).toHaveLength(1))
     expect(received[0].publicId).toBe('evt-signal-1')
-    expect(received[0].event.type).toBe('FormSubmissionCreated')
+    expect(received[0].event.type).toBe('FormVisitorEmailRequested')
     // Dates cross the wire as ISO strings (payload is JSON-serialised).
     expect(new Date(received[0].event.occurredAt).toISOString()).toBe('2026-01-01T00:00:00.000Z')
   })

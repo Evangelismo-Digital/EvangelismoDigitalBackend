@@ -24,7 +24,7 @@ vi.mock('@infra/logger', () => ({
 }))
 
 import { env } from '@config/env/index'
-import { brevoWebhookBodySchema, brevoWebhookController } from './brevo-webhook.controller'
+import { brevoWebhookBodySchema, brevoWebhookController, warnIfBrevoWebhookIsOff } from './brevo-webhook.controller'
 
 const TEST_SECRET = 'brevo-unit-secret-çã-✓-32-bytes!'
 const originalSecret = env.BREVO_WEBHOOK_SECRET
@@ -48,6 +48,21 @@ function createMockRequest(body: Record<string, unknown>, headers: Record<string
 
 afterAll(() => {
   ;(env as { BREVO_WEBHOOK_SECRET?: string }).BREVO_WEBHOOK_SECRET = originalSecret
+})
+
+describe('when the API starts', () => {
+  it.each([
+    ['warns, naming the setting, without the secret', undefined, 1],
+    ['says nothing with it', TEST_SECRET, 0],
+  ])('%s', (_what, secret, warnings) => {
+    mockLoggerWarn.mockClear()
+    ;(env as { BREVO_WEBHOOK_SECRET?: string }).BREVO_WEBHOOK_SECRET = secret
+
+    warnIfBrevoWebhookIsOff()
+
+    expect(mockLoggerWarn).toHaveBeenCalledTimes(warnings)
+    if (warnings) expect(mockLoggerWarn).toHaveBeenCalledWith(expect.stringContaining('BREVO_WEBHOOK_SECRET'))
+  })
 })
 
 describe('brevoWebhookBodySchema', () => {
@@ -240,7 +255,7 @@ describe('brevoWebhookController', () => {
   })
 
   describe('persistence errors', () => {
-    it('logs error and returns 500 { ok: false } when upsertSuppression fails', async () => {
+    it('logs the error and answers 429, the only status Brevo tries again, when upsertSuppression fails', async () => {
       const dbError = new DatabaseQueryError(new Error('db down'))
       mockUpsertSuppression.mockResolvedValueOnce(err(dbError))
 
@@ -257,7 +272,7 @@ describe('brevoWebhookController', () => {
         'Falha ao persistir supressão de e-mail recebida via webhook Brevo',
       )
       expect(mockLoggerWarn).not.toHaveBeenCalled()
-      expect(status).toHaveBeenCalledExactlyOnceWith(HTTP_STATUS.INTERNAL_SERVER_ERROR)
+      expect(status).toHaveBeenCalledExactlyOnceWith(HTTP_STATUS.TOO_MANY_REQUESTS)
       expect(send).toHaveBeenCalledExactlyOnceWith({ ok: false })
       expect(result).toEqual({ ok: false })
     })

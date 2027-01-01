@@ -28,7 +28,7 @@ function event(payload: Record<string, unknown> = {}): IOutboxEvent {
 async function html(evt: IOutboxEvent): Promise<string> {
   const result = await strategy.buildDispatch(evt)
   if (!isOk(result)) throw new Error('buildDispatch falhou')
-  return result.value.emails[0].html
+  return result.value.email.html
 }
 
 function decodeEntities(value: string): string {

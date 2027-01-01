@@ -1,52 +1,22 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { OutboxEventUseCase } from './outbox-event.service'
-import {
-  IOutboxRepository,
-  IOutboxEvent,
-  IOutboxEventStatus,
-} from '@infra/outbox/repositories/outbox-repository.interface'
+import { IOutboxEventStatus } from '@infra/outbox/repositories/outbox-repository.interface'
+import { InMemoryOutboxRepository } from '@infra/outbox/repositories/in-memory-outbox.repository'
 import { OUTBOX_EVENT_TYPES } from '@infra/outbox/interfaces/outbox-event-input'
 import { ok, err, isErr } from '@common/utils/result'
 import { OutboxOperationFailedInfraError } from '@infra/outbox/errors/outbox-errors'
 import { Prisma } from '@prisma/client'
+import { anOutboxEvent } from '../../../testing/an-outbox-event'
 
-function makeRepository(): IOutboxRepository {
-  return {
-    create: vi.fn(),
-    findPending: vi.fn(),
-    findStuck: vi.fn(),
-    findFailed: vi.fn(),
-    findByPublicId: vi.fn(),
-    retryFailed: vi.fn(),
-    claim: vi.fn(),
-    updateStatus: vi.fn(),
-    updatePendingRecipients: vi.fn(),
-    delete: vi.fn(),
-    deleteExpired: vi.fn(),
-    deleteOlderThan: vi.fn(),
-    deleteFailedOlderThan: vi.fn(),
-  }
-}
-
-const persisted: IOutboxEvent = {
-  id: 1,
-  publicId: 'evt-1',
-  type: OUTBOX_EVENT_TYPES.FORM_SUBMISSION_CREATED,
-  status: IOutboxEventStatus.PENDING,
-  payload: {},
-  attempts: 0,
-  occurredAt: new Date('2026-01-01T00:00:00Z'),
-  sendingAt: undefined,
-  expiresAt: undefined,
-  pendingRecipients: [],
-}
+const persisted = anOutboxEvent()
 
 describe('OutboxEventUseCase', () => {
-  let repository: IOutboxRepository
+  let repository: InMemoryOutboxRepository
   let useCase: OutboxEventUseCase
 
   beforeEach(() => {
-    repository = makeRepository()
+    repository = new InMemoryOutboxRepository()
+    vi.spyOn(repository, 'create')
     useCase = new OutboxEventUseCase(repository)
   })
 
@@ -54,16 +24,16 @@ describe('OutboxEventUseCase', () => {
     vi.mocked(repository.create).mockResolvedValue(ok(persisted))
 
     const input = {
-      type: OUTBOX_EVENT_TYPES.FORM_SUBMISSION_CREATED,
-      payload: { name: 'Ana', email: 'ana@example.com' },
+      type: OUTBOX_EVENT_TYPES.FORM_VISITOR_EMAIL_REQUESTED,
+      payload: { name: 'Ana', email: 'ana@example.com', decisaoPorCristo: false },
     } as const
 
     await useCase.register(input)
 
     expect(repository.create).toHaveBeenCalledWith({
       status: IOutboxEventStatus.PENDING,
-      type: OUTBOX_EVENT_TYPES.FORM_SUBMISSION_CREATED,
-      payload: { name: 'Ana', email: 'ana@example.com' },
+      type: OUTBOX_EVENT_TYPES.FORM_VISITOR_EMAIL_REQUESTED,
+      payload: { name: 'Ana', email: 'ana@example.com', decisaoPorCristo: false },
     })
   })
 
@@ -93,7 +63,7 @@ describe('OutboxEventUseCase', () => {
     vi.mocked(repository.create).mockResolvedValue(success)
 
     const result = await useCase.register({
-      type: OUTBOX_EVENT_TYPES.FORM_SUBMISSION_CREATED,
+      type: OUTBOX_EVENT_TYPES.FORM_VISITOR_EMAIL_REQUESTED,
       payload: {},
     } as never)
 
@@ -109,7 +79,7 @@ describe('OutboxEventUseCase', () => {
     vi.mocked(repository.create).mockResolvedValue(failure)
 
     const result = await useCase.register({
-      type: OUTBOX_EVENT_TYPES.FORM_SUBMISSION_CREATED,
+      type: OUTBOX_EVENT_TYPES.FORM_VISITOR_EMAIL_REQUESTED,
       payload: {},
     } as never)
 

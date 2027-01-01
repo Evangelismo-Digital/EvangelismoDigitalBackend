@@ -1,253 +1,145 @@
-import { vi, describe, it, expect, beforeEach } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-const mockEnqueueOutboxDispatch = vi.fn()
-
-vi.mock('@infra/outbox/queue/outbox-dispatch-queue', () => ({
-  enqueueOutboxDispatch: (...args: unknown[]) => mockEnqueueOutboxDispatch(...args),
-}))
+const { enqueueOutboxDispatch } = vi.hoisted(() => ({ enqueueOutboxDispatch: vi.fn() }))
+vi.mock('@infra/outbox/queue/outbox-dispatch-queue', () => ({ enqueueOutboxDispatch }))
 
 import { InMemoryOutboxRepository } from '@infra/outbox/repositories/in-memory-outbox.repository'
 import { IOutboxEventStatus } from '@infra/outbox/repositories/outbox-repository.interface'
-import { isErr, isOk, ok } from '@common/utils/result'
+import { anOutboxEvent } from '../../../testing/an-outbox-event'
 import {
   listFailedOutboxEvents,
-  retryFailedOutboxEvent,
-  retryAllFailedOutboxEvents,
   purgeFailedOutboxEvents,
+  retryAllFailedOutboxEvents,
+  retryFailedOutboxEvent,
 } from './outbox-triage'
 
-describe('outbox-triage', () => {
-  let repository: InMemoryOutboxRepository
+const FAILED_AT = new Date('2026-12-30T12:00:00.000Z')
+let outbox: InMemoryOutboxRepository
 
-  beforeEach(() => {
-    vi.clearAllMocks()
-    repository = new InMemoryOutboxRepository()
-  })
+function addFailed(count: number) {
+  for (let i = 0; i < count; i++) {
+    const id = outbox.items.length + 1
+    outbox.items.push(
+      anOutboxEvent({ id, publicId: `e${id}`, status: IOutboxEventStatus.FAILED, failedAt: FAILED_AT, attempts: 5 }),
+    )
+  }
+}
+const statuses = () => outbox.items.map(({ status }) => status)
 
-  describe('listFailedOutboxEvents', () => {
-    it('retorna apenas os eventos com status FAILED mapeados para o formato de resumo', async () => {
-      const created1 = await repository.create({
-        status: IOutboxEventStatus.FAILED,
-        type: 'FormSubmissionCreated',
-        payload: { email: 'a@test.com' },
-      })
-      const created2 = await repository.create({
-        status: IOutboxEventStatus.PENDING,
-        type: 'FormSubmissionCreated',
-        payload: { email: 'b@test.com' },
-      })
-      if (!isOk(created1) || !isOk(created2)) throw new Error('setup')
+beforeEach(() => {
+  enqueueOutboxDispatch.mockReset().mockResolvedValue(true)
+  outbox = new InMemoryOutboxRepository()
+})
 
-      const result = await listFailedOutboxEvents(repository, 10)
+describe('list', () => {
+  it('shows what an operator needs, and nothing personal', async () => {
+    addFailed(1)
+    outbox.items[0].lastErrorCode = 'PROVIDER_PERMANENT'
+    outbox.items.push(anOutboxEvent({ id: 2, publicId: 'waiting' }))
 
-      expect(isOk(result)).toBe(true)
-      if (!isOk(result)) return
-      expect(result.value).toHaveLength(1)
-      expect(result.value[0].publicId).toBe(created1.value.publicId)
-      expect(result.value[0].type).toBe('FormSubmissionCreated')
-      expect(result.value[0].status).toBe(IOutboxEventStatus.FAILED)
-      expect(result.value[0]).not.toHaveProperty('payload')
-    })
+    const listed = await listFailedOutboxEvents(outbox)
 
-    it('usa limite padrão 50 quando omitido', async () => {
-      const spy = vi.spyOn(repository, 'findFailed')
-      await listFailedOutboxEvents(repository)
-      expect(spy).toHaveBeenCalledWith(50)
-    })
-
-    it('propaga erro quando o repositório falha', async () => {
-      repository.shouldFailOn.findFailed = true
-
-      const result = await listFailedOutboxEvents(repository, 10)
-
-      expect(isErr(result)).toBe(true)
+    expect(listed).toEqual({
+      success: true,
+      value: [
+        {
+          id: 1,
+          publicId: 'e1',
+          type: 'FormVisitorEmailRequested',
+          status: 'FAILED',
+          attempts: 5,
+          occurredAt: outbox.items[0].occurredAt,
+          failedAt: FAILED_AT,
+          expiresAt: undefined,
+          lastErrorCode: 'PROVIDER_PERMANENT',
+        },
+      ],
     })
   })
 
-  describe('retryFailedOutboxEvent', () => {
-    it('reseta o evento para PENDING e enfileira no outbox-dispatch-queue', async () => {
-      const created = await repository.create({
-        status: IOutboxEventStatus.FAILED,
-        type: 'FormSubmissionCreated',
-        payload: { email: 'retry@test.com' },
-      })
-      if (!isOk(created)) throw new Error('setup')
-      const { publicId } = created.value
+  it('stops at 50, unless told otherwise', async () => {
+    addFailed(60)
 
-      const result = await retryFailedOutboxEvent(repository, publicId)
-
-      expect(isOk(result)).toBe(true)
-      if (!isOk(result)) return
-      expect(result.value).toBe(true)
-
-      const updated = repository.items.find((e) => e.publicId === publicId)
-      expect(updated?.status).toBe(IOutboxEventStatus.PENDING)
-      expect(updated?.attempts).toBe(0)
-      expect(mockEnqueueOutboxDispatch).toHaveBeenCalledWith(
-        expect.objectContaining({ publicId, status: IOutboxEventStatus.PENDING }),
-      )
-    })
-
-    it('retorna false e não enfileira se o evento não estiver em FAILED', async () => {
-      const created = await repository.create({
-        status: IOutboxEventStatus.PENDING,
-        type: 'FormSubmissionCreated',
-        payload: {},
-      })
-      if (!isOk(created)) throw new Error('setup')
-
-      const result = await retryFailedOutboxEvent(repository, created.value.publicId)
-
-      expect(isOk(result)).toBe(true)
-      if (!isOk(result)) return
-      expect(result.value).toBe(false)
-      expect(mockEnqueueOutboxDispatch).not.toHaveBeenCalled()
-    })
-
-    it('retorna err quando retryFailed falha no repositório', async () => {
-      repository.shouldFailOn.retryFailed = true
-
-      const result = await retryFailedOutboxEvent(repository, 'any-id')
-
-      expect(isErr(result)).toBe(true)
-    })
-
-    it('retorna err quando findByPublicId falha após o retry', async () => {
-      const created = await repository.create({
-        status: IOutboxEventStatus.FAILED,
-        type: 'FormSubmissionCreated',
-        payload: {},
-      })
-      if (!isOk(created)) throw new Error('setup')
-
-      repository.shouldFailOn.findByPublicId = true
-
-      const result = await retryFailedOutboxEvent(repository, created.value.publicId)
-
-      expect(isErr(result)).toBe(true)
-      expect(mockEnqueueOutboxDispatch).not.toHaveBeenCalled()
-    })
-
-    it('retorna ok(true) mas não enfileira se findByPublicId retornar null', async () => {
-      const created = await repository.create({
-        status: IOutboxEventStatus.FAILED,
-        type: 'FormSubmissionCreated',
-        payload: {},
-      })
-      if (!isOk(created)) throw new Error('setup')
-
-      vi.spyOn(repository, 'findByPublicId').mockResolvedValueOnce(ok(null))
-
-      const result = await retryFailedOutboxEvent(repository, created.value.publicId)
-
-      expect(isOk(result)).toBe(true)
-      if (!isOk(result)) return
-      expect(result.value).toBe(true)
-      expect(mockEnqueueOutboxDispatch).not.toHaveBeenCalled()
-    })
+    expect(await listFailedOutboxEvents(outbox)).toMatchObject({ value: { length: 50 } })
+    expect(await listFailedOutboxEvents(outbox, 2)).toMatchObject({ value: { length: 2 } })
   })
 
-  describe('retryAllFailedOutboxEvents', () => {
-    it('reabre todos os eventos FAILED para PENDING sem enfileirar rajada imediata (recuperação controlada)', async () => {
-      const ev1 = await repository.create({
-        status: IOutboxEventStatus.FAILED,
-        type: 'FormSubmissionCreated',
-        payload: { email: 'ev1@test.com' },
-      })
-      const ev2 = await repository.create({
-        status: IOutboxEventStatus.FAILED,
-        type: 'FormSubmissionCreated',
-        payload: { email: 'ev2@test.com' },
-      })
-      if (!isOk(ev1) || !isOk(ev2)) throw new Error('setup')
+  it('answers the failure of the database', async () => {
+    outbox.shouldFailOn.findFailed = true
 
-      const result = await retryAllFailedOutboxEvents(repository, 10)
+    expect((await listFailedOutboxEvents(outbox)).success).toBe(false)
+  })
+})
 
-      expect(isOk(result)).toBe(true)
-      if (!isOk(result)) return
-      expect(result.value).toBe(2)
-      expect(mockEnqueueOutboxDispatch).not.toHaveBeenCalled()
-      expect(repository.items.every((e) => e.status === IOutboxEventStatus.PENDING)).toBe(true)
-    })
+describe('retry', () => {
+  it('reopens the event and tells a worker', async () => {
+    addFailed(1)
 
-    it('usa limite padrão 50 quando omitido', async () => {
-      const spy = vi.spyOn(repository, 'findFailed')
-      await retryAllFailedOutboxEvents(repository)
-      expect(spy).toHaveBeenCalledWith(50)
-    })
+    expect(await retryFailedOutboxEvent(outbox, 'e1')).toEqual({ success: true, value: 'queued' })
 
-    it('não incrementa contador se retryFailed retornar false', async () => {
-      const ev = await repository.create({
-        status: IOutboxEventStatus.FAILED,
-        type: 'FormSubmissionCreated',
-        payload: {},
-      })
-      if (!isOk(ev)) throw new Error('setup')
-
-      vi.spyOn(repository, 'retryFailed').mockResolvedValueOnce(ok(false))
-
-      const result = await retryAllFailedOutboxEvents(repository, 10)
-
-      expect(isOk(result)).toBe(true)
-      if (!isOk(result)) return
-      expect(result.value).toBe(0)
-    })
-
-    it('propaga erro quando findFailed falha no repositório', async () => {
-      repository.shouldFailOn.findFailed = true
-
-      const result = await retryAllFailedOutboxEvents(repository, 10)
-
-      expect(isErr(result)).toBe(true)
-    })
-
-    it('propaga erro quando retryFailed falha durante o loop', async () => {
-      const ev = await repository.create({
-        status: IOutboxEventStatus.FAILED,
-        type: 'FormSubmissionCreated',
-        payload: {},
-      })
-      if (!isOk(ev)) throw new Error('setup')
-
-      repository.shouldFailOn.retryFailed = true
-
-      const result = await retryAllFailedOutboxEvents(repository, 10)
-
-      expect(isErr(result)).toBe(true)
-    })
+    expect(statuses()).toEqual(['PENDING'])
+    expect(enqueueOutboxDispatch).toHaveBeenCalledExactlyOnceWith({ publicId: 'e1' })
   })
 
-  describe('purgeFailedOutboxEvents', () => {
-    it('deleta eventos FAILED mais antigos que o corte e retorna o total removido', async () => {
-      const oldFailed = await repository.create({
-        status: IOutboxEventStatus.FAILED,
-        type: 'FormSubmissionCreated',
-        payload: {},
-      })
-      const recentFailed = await repository.create({
-        status: IOutboxEventStatus.FAILED,
-        type: 'FormSubmissionCreated',
-        payload: {},
-      })
-      if (!isOk(oldFailed) || !isOk(recentFailed)) throw new Error('setup')
+  it('says it will take longer when the queue does not answer', async () => {
+    addFailed(1)
+    enqueueOutboxDispatch.mockResolvedValue(false)
 
-      repository.items[0].occurredAt = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000)
-      const cutoff = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000)
+    expect(await retryFailedOutboxEvent(outbox, 'e1')).toEqual({ success: true, value: 'waiting' })
+    expect(statuses()).toEqual(['PENDING'])
+  })
 
-      const result = await purgeFailedOutboxEvents(repository, cutoff)
+  it('leaves an event that did not fail alone', async () => {
+    outbox.items.push(anOutboxEvent({ publicId: 'waiting' }))
 
-      expect(isOk(result)).toBe(true)
-      if (!isOk(result)) return
-      expect(result.value).toBe(1)
-      expect(repository.items).toHaveLength(1)
-      expect(repository.items[0].publicId).toBe(recentFailed.value.publicId)
-    })
+    expect(await retryFailedOutboxEvent(outbox, 'waiting')).toEqual({ success: true, value: 'not_failed' })
+    expect(enqueueOutboxDispatch).not.toHaveBeenCalled()
+  })
 
-    it('usa batchSize padrão 500 quando omitido', async () => {
-      const spy = vi.spyOn(repository, 'deleteFailedOlderThan')
-      const cutoff = new Date()
-      await purgeFailedOutboxEvents(repository, cutoff)
-      expect(spy).toHaveBeenCalledWith(cutoff, 500)
-    })
+  it('answers the failure of the database', async () => {
+    outbox.shouldFailOn.retryFailed = true
+
+    expect((await retryFailedOutboxEvent(outbox, 'e1')).success).toBe(false)
+  })
+})
+
+describe('retry-all', () => {
+  it('reopens every one, beyond the first page, and leaves the sending to the recovery cycle', async () => {
+    addFailed(120)
+
+    expect(await retryAllFailedOutboxEvents(outbox)).toEqual({ success: true, value: 120 })
+
+    expect(new Set(statuses())).toEqual(new Set(['PENDING']))
+    expect(enqueueOutboxDispatch).not.toHaveBeenCalled()
+  })
+
+  it('ends when someone else is reopening the same events', async () => {
+    addFailed(3)
+    vi.spyOn(outbox, 'retryFailed').mockResolvedValue({ success: true, value: false })
+
+    expect(await retryAllFailedOutboxEvents(outbox)).toEqual({ success: true, value: 0 })
+  })
+
+  it.each(['findFailed', 'retryFailed'] as const)('answers the failure of the database on %s', async (operation) => {
+    addFailed(1)
+    outbox.shouldFailOn[operation] = true
+
+    expect((await retryAllFailedOutboxEvents(outbox)).success).toBe(false)
+  })
+})
+
+describe('purge-failed', () => {
+  it('erases every old failure, however many batches it takes, and no recent one', async () => {
+    addFailed(1_001)
+    outbox.items[0].failedAt = new Date(FAILED_AT.getTime() + 1)
+
+    expect(await purgeFailedOutboxEvents(outbox, FAILED_AT)).toEqual({ success: true, value: 1_000 })
+    expect(outbox.items.map(({ publicId }) => publicId)).toEqual(['e1'])
+  })
+
+  it('answers the failure of the database', async () => {
+    outbox.shouldFailOn.deleteFailedOlderThan = true
+
+    expect((await purgeFailedOutboxEvents(outbox, FAILED_AT)).success).toBe(false)
   })
 })

@@ -6,16 +6,17 @@
   "routes": [
     {
       "pattern": "notify.apologetia.com.br",
-      "custom_domain": true
-    }
+      "custom_domain": true,
+    },
   ],
   "send_email": [
     {
       "name": "EMAIL",
-      "allowed_sender_addresses": ["equipe@apologetia.com.br"]
-    }
+      "allowed_sender_addresses": ["equipe@apologetia.com.br"],
+    },
   ],
-  "vars": {
-    "STAFF_DESTINATIONS": "apologeticabrasiladmin@gmail.com,peritomoacir1@gmail.com"
-  }
+  // The staff addresses are personal data, so they are a secret, never a "vars" entry:
+  //   npx wrangler deploy
+  //   npx wrangler secret put STAFF_DESTINATIONS   (comma-separated, each one verified in Cloudflare)
+  //   npx wrangler secret put NOTIFY_SECRET        (= CLOUDFLARE_EMAIL_NOTIFY_SECRET of the backend)
 }

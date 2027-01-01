@@ -5,7 +5,7 @@ import { REDIS_LOGS } from '@common/messages/constants/logs/redis'
 type ErrorLike = {
   message?: string
   name?: string
-  code?: string
+  code?: string | number
   stack?: string
 }
 
@@ -50,7 +50,8 @@ const CONNECTIVITY_ERROR_PHRASES = [
 export function isRedisConnectivityError(error: unknown): boolean {
   const err = (error ?? {}) as ErrorLike
   const message = (err.message ?? '').toUpperCase()
-  const code = (err.code ?? '').toUpperCase()
+  // BullMQ's own errors carry a number here; reading it as text crashed the error listener.
+  const code = String(err.code ?? '').toUpperCase()
 
   return CONNECTIVITY_ERROR_CODES.has(code) || CONNECTIVITY_ERROR_PHRASES.some((phrase) => message.includes(phrase))
 }

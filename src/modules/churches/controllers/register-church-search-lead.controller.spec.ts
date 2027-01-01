@@ -56,7 +56,7 @@ describe('registerChurchSearchLead controller', () => {
     occurredAt: new Date('2026-12-30T21:15:00.000Z'),
     sendingAt: undefined,
     expiresAt: undefined,
-    pendingRecipients: [],
+    dispatchVersion: 0,
   }
 
   beforeEach(() => {

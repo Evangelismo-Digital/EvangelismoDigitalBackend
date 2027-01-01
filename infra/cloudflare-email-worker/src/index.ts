@@ -20,6 +20,7 @@ export interface SendEmailBinding {
 }
 
 export interface EmailWorkerEnv {
+  /** Comma-separated. A secret, never a `vars` entry: they are personal addresses. */
   STAFF_DESTINATIONS?: string
   NOTIFY_SECRET?: string
   EMAIL?: SendEmailBinding
@@ -82,9 +83,45 @@ function jsonResponse(body: unknown, status: number): Response {
   })
 }
 
+/**
+ * How each failure is told to the backend, which acts on the status alone:
+ *   403 → settings to fix: it pauses this channel and tries one e-mail every 15 minutes;
+ *   422 → this e-mail will never be accepted: it gives up on it at once;
+ *   429 → rate limit (tries again soon) or, with "daily" in the code, the day's quota;
+ *   502 → anything else: it tries again.
+ * Codes: https://developers.cloudflare.com/email-service/api/send-emails/workers-api/
+ */
+const STATUS_BY_ERROR_CODE = new Map<string, number>([
+  ['E_SENDER_NOT_VERIFIED', 403],
+  ['E_SENDER_DOMAIN_NOT_AVAILABLE', 403],
+  ['E_SENDER_DOMAIN_NOT_CONFIGURED', 403],
+  ['E_EMAIL_SENDING_NOT_READY', 403],
+  ['E_ACCOUNT_SUSPENDED', 403],
+  // The destinations are ours, so these too are settings to fix.
+  ['E_RECIPIENT_NOT_ALLOWED', 403],
+  ['E_RECIPIENT_PLAN_RESTRICTED', 403],
+  ['E_RECIPIENT_SUPPRESSED', 403],
+  ['E_TOO_MANY_RECIPIENTS', 403],
+  ['E_VALIDATION_ERROR', 422],
+  ['E_CONTENT_TOO_LARGE', 422],
+  ['E_RATE_LIMIT_EXCEEDED', 429],
+  ['E_DAILY_LIMIT_EXCEEDED', 429],
+])
+
+/** Only the code: the message of the error may quote an address. */
+function failureResponse(error: unknown): Response {
+  const code = error instanceof Error && 'code' in error ? String(error.code) : 'E_UNKNOWN'
+  const status = STATUS_BY_ERROR_CODE.get(code) ?? 502
+  console.error(`[apologetia-email-router] Send failed: ${code} (answered ${status})`)
+  return jsonResponse({ success: false, code }, status)
+}
+
 function sanitizeSubject(value: unknown): string {
   if (typeof value !== 'string') return ''
-  return value.replace(/[\r\n]+/g, ' ').trim().slice(0, 998)
+  return value
+    .replace(/[\r\n]+/g, ' ')
+    .trim()
+    .slice(0, 998)
 }
 
 function parseRelayPayload(raw: unknown): RelayRequestPayload | null {
@@ -112,11 +149,7 @@ function parseRelayPayload(raw: unknown): RelayRequestPayload | null {
 }
 
 const worker = {
-  async fetch(
-    request: Request,
-    env: EmailWorkerEnv,
-    _ctx: WorkerExecutionContext,
-  ): Promise<Response> {
+  async fetch(request: Request, env: EmailWorkerEnv, _ctx: WorkerExecutionContext): Promise<Response> {
     const url = new URL(request.url)
     if (url.pathname !== '/send') {
       return jsonResponse({ success: false, message: 'Not found' }, 404)
@@ -151,28 +184,27 @@ const worker = {
 
     const destinations = parseDestinations(env.STAFF_DESTINATIONS, SENDER_EMAIL)
     if (!env.EMAIL || destinations.length === 0) {
-      return jsonResponse({ success: false, message: 'Email service not configured' }, 503)
+      return jsonResponse({ success: false, code: 'E_RELAY_NOT_CONFIGURED' }, 403)
     }
 
-    const result = await env.EMAIL.send({
-      from: { email: SENDER_EMAIL, name: SENDER_NAME },
-      to: destinations,
-      ...(payload.replyTo ? { replyTo: payload.replyTo } : {}),
-      subject: payload.subject,
-      html: payload.html,
-      text: payload.text,
-    })
-
-    return jsonResponse({ success: true, messageId: result.messageId }, 200)
+    try {
+      const result = await env.EMAIL.send({
+        from: { email: SENDER_EMAIL, name: SENDER_NAME },
+        to: destinations,
+        ...(payload.replyTo ? { replyTo: payload.replyTo } : {}),
+        subject: payload.subject,
+        html: payload.html,
+        text: payload.text,
+      })
+      return jsonResponse({ success: true, messageId: result.messageId }, 200)
+    } catch (error) {
+      return failureResponse(error)
+    }
   },
 
-  async email(
-    message: InboundEmailMessage,
-    env: EmailWorkerEnv,
-    _ctx: WorkerExecutionContext,
-  ): Promise<void> {
+  async email(message: InboundEmailMessage, env: EmailWorkerEnv, _ctx: WorkerExecutionContext): Promise<void> {
     if (message.headers.get(FORWARDED_HEADER)) {
-      console.warn(`[apologetia-email-router] Loop detected for ${message.to}; dropping message.`)
+      console.warn('[apologetia-email-router] Loop detected; dropping message.')
       return
     }
 
@@ -193,10 +225,8 @@ const worker = {
       if (outcome.status === 'fulfilled') {
         delivered += 1
       } else {
-        console.error(
-          `[apologetia-email-router] Failed forwarding to ${destinations[i]}:`,
-          outcome.reason,
-        )
+        // Its position in the list, not the address: these logs are kept.
+        console.error(`[apologetia-email-router] Failed forwarding to destination ${i + 1} of ${results.length}`)
       }
     }
 

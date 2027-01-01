@@ -1,5 +1,6 @@
 import { Counter, Gauge, Histogram } from 'prom-client'
 import { getRegistry } from './index'
+import { TERMINAL_ERROR_CODES } from '@infra/outbox/policies/outbox-retry-policy'
 
 const registry = getRegistry()
 
@@ -39,18 +40,23 @@ export const collectMetricsOutboxEventsRevertFailed = registry
 export const collectMetricsOutboxEventsMarkedAsTerminalFail = registry
   ? new Counter({
       name: 'outbox_events_marked_as_terminal_fail_total',
-      help: 'Events marked terminal FAILED after exceeding the dispatch attempts cap (poison message)',
+      help: 'Events that became FAILED, by reason (provider refused, invalid payload, every cycle failed)',
+      labelNames: ['reason'],
       registers: [registry],
     })
   : null
+// Born at 0: increase() cannot see a series whose first value is already 1.
+for (const reason of TERMINAL_ERROR_CODES) collectMetricsOutboxEventsMarkedAsTerminalFail?.inc({ reason }, 0)
 
 export const collectMetricsOutboxEventsExpired = registry
   ? new Counter({
       name: 'outbox_events_expired_total',
-      help: 'Events deleted at the expiration gate before dispatch',
+      help: 'Password resets that expired before they could be sent (too_late | channel_paused)',
+      labelNames: ['reason'],
       registers: [registry],
     })
   : null
+for (const reason of ['too_late', 'channel_paused']) collectMetricsOutboxEventsExpired?.inc({ reason }, 0)
 
 export const collectMetricsOutboxEventsStuckSendingEventsRecovered = registry
   ? new Counter({
@@ -177,8 +183,8 @@ export const collectMetricsOutboxRecoveryLastSuccess = registry
 export const collectMetricsMailChannelPaused = registry
   ? new Gauge({
       name: 'mail_channel_paused',
-      help: 'Whether a mail delivery channel is currently paused (1 = paused, 0 = active)',
-      labelNames: ['channel'],
+      help: 'Whether a mail delivery channel is paused, by reason (1 = paused, 0 = active)',
+      labelNames: ['channel', 'reason'],
       registers: [registry],
     })
   : null

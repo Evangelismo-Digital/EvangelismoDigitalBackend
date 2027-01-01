@@ -1,13 +1,10 @@
 export const OUTBOX_CONSTANTS = {
   LOCK_KEYS: {
-    OUTBOX_PROCESSOR: 'lock:outbox-processor',
-    OUTBOX_RECOVERY: 'lock:outbox-recovery',
     OUTBOX_EXPIRY_SWEEP: 'lock:outbox-expiry-sweep',
     OUTBOX_RETENTION: 'lock:outbox-retention',
     OUTBOX_FAILED_PURGE: 'lock:outbox-failed-purge',
     OUTBOX_RECOVERY_ADMISSION: 'outbox:recovery:admission',
-    OUTBOX_RECOVERY_PENDING_CURSOR: 'outbox:recovery:cursor:pending',
-    OUTBOX_RECOVERY_STUCK_CURSOR: 'outbox:recovery:cursor:stuck',
+    OUTBOX_RECOVERY_CURSOR_PREFIX: 'outbox:recovery:cursor:',
   },
   LOCK_TTL_MS: {
     DEFAULT: 10_000,
@@ -21,8 +18,6 @@ export const OUTBOX_CONSTANTS = {
      */
     STUCK_SENDING_MS: 300_000,
     PENDING_MIN_AGE_MS: 60_000,
-    PENDING_FETCH_LIMIT: 50,
-    STUCK_FETCH_LIMIT: 50,
     MAX_DISPATCH_ATTEMPTS: 5,
   },
   RECOVERY: {

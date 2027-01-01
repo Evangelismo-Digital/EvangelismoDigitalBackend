@@ -26,7 +26,7 @@ const SIGNUP = { publicId: '01940000-0000-7000-8000-0000000000aa', nextAttemptAt
 
 describeFeature(feature, ({ Scenario, BeforeAllScenarios, AfterAllScenarios, BeforeEachScenario }) => {
   let response: request.Response
-  let outboxEvent: { publicId: string } | null
+  let outboxEvents: { publicId: string }[]
 
   BeforeAllScenarios(async () => {
     await app.ready()
@@ -41,7 +41,7 @@ describeFeature(feature, ({ Scenario, BeforeAllScenarios, AfterAllScenarios, Bef
     enqueueOutboxDispatch.mockReset()
     ringMarketingWorker.mockReset()
     ringMarketingWorker.mockResolvedValue(true)
-    outboxEvent = { publicId: 'evt' }
+    outboxEvents = [{ publicId: 'visitor' }, { publicId: 'staff' }]
     // The fake use case mirrors the real rule only as far as the controller needs:
     // a signup exists exactly for the boolean `true`.
     mockExecute.mockImplementation(async (input: Record<string, unknown>) => ({
@@ -49,7 +49,7 @@ describeFeature(feature, ({ Scenario, BeforeAllScenarios, AfterAllScenarios, Bef
       value: {
         kind: 'created',
         sanitizedFormSubmission: { name: input.name, lastName: input.lastName, email: input.email, phone: null },
-        outboxEvent,
+        outboxEvents,
         marketingSignup: input.marketingOptIn === true ? SIGNUP : null,
       },
     }))
@@ -153,7 +153,7 @@ describeFeature(feature, ({ Scenario, BeforeAllScenarios, AfterAllScenarios, Bef
     givenApi(Given)
 
     And('the form e-mails are muted', () => {
-      outboxEvent = null
+      outboxEvents = []
     })
 
     When('the client submits the form without an opt-in', async () => {
