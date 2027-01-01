@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { cleanAndStandardizeChurch, deduplicateCleanedChurches } from './cleaner'
+import { cleanAndStandardizeChurch, cleanBatch, deduplicateCleanedChurches } from './cleaner'
 import { RawChurchRecord } from './types'
 
 function makeRaw(overrides: Partial<RawChurchRecord> = {}): RawChurchRecord {
@@ -165,5 +165,57 @@ describe('deduplicateCleanedChurches', () => {
     const { unique, duplicates } = deduplicateCleanedChurches([a.record, aDup.record, otherCity.record])
     expect(unique).toHaveLength(2)
     expect(duplicates).toHaveLength(1)
+  })
+
+  it('standardizes AD BELÉM records with deterministic UUIDv8, normalized phone/email, and exact em-dash naming', () => {
+    const batch = cleanBatch([
+      makeRaw({
+        denomination: 'AD BELÉM',
+        sourceUrl: 'https://ad.org.br/locations/1-belem/',
+        sourceId: 'post-2902',
+        rawName: 'Assembleia de Deus Ministério do Belém — Belém',
+        rawStreetAndNumber: 'Rua Dr. Fomm, 140',
+        rawNeighborhood: 'Belenzinho',
+        rawCity: 'São Paulo',
+        rawState: 'SP',
+        rawCep: '03163-030',
+        rawPhone: '(11)2796-9122',
+        rawEmail: 'secretaria@ad.org.br',
+        rawWebsite: '',
+      }),
+      makeRaw({
+        denomination: 'AD BELÉM',
+        sourceUrl: 'https://ad.org.br/locations/setor-46-embu-guacu/',
+        sourceId: 'post-2960',
+        rawName: 'Assembleia de Deus Ministério do Belém — Embu-Guaçu',
+        rawStreetAndNumber: 'Rua Boa Vista, 99',
+        rawNeighborhood: 'Centro',
+        rawCity: 'Embu-Guaçu',
+        rawState: 'SP',
+        rawCep: '06900-000',
+        rawPhone: '',
+        rawEmail: '',
+        rawWebsite: '',
+      }),
+    ])
+
+    expect(batch.rejected).toEqual([])
+    expect(batch.duplicates).toEqual([])
+    expect(batch.cleaned).toHaveLength(2)
+    expect(batch.cleaned[0]).toMatchObject({
+      denomination: 'AD BELÉM',
+      name: 'Assembleia de Deus Ministério do Belém — Belém',
+      address: 'Rua Dr. Fomm, 140 - Belenzinho, São Paulo - SP',
+      cep: '03163030',
+      phone: '1127969122',
+      email: 'secretaria@ad.org.br',
+      website: null,
+    })
+    expect(batch.cleaned[0].publicId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+    expect(batch.cleaned[1]).toMatchObject({
+      denomination: 'AD BELÉM',
+      name: 'Assembleia de Deus Ministério do Belém — Embu-Guaçu',
+      address: 'Rua Boa Vista, 99 - Centro, Embu-Guaçu - SP',
+    })
   })
 })

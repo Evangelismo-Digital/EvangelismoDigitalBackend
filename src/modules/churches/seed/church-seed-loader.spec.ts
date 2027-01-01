@@ -368,7 +368,7 @@ describe('church-seed-loader', () => {
   })
 
   describe('loadSeedChurchesFromDir', () => {
-    it('loads ipb.json, cbn.json, uiecb.json, cieadespel.json, and holiness.json as primary and manual.json as fallback, validating all entries', async () => {
+    it('loads ipb.json, cbn.json, uiecb.json, cieadespel.json, holiness.json, and ad-belem.json as primary and manual.json as fallback, validating all entries', async () => {
       const dir = await mkdtemp(path.join(tmpdir(), 'church-seed-test-'))
       try {
         await writeFile(path.join(dir, 'ipb.json'), JSON.stringify([sampleRecord()]))
@@ -432,12 +432,27 @@ describe('church-seed-loader', () => {
             }),
           ]),
         )
+        await writeFile(
+          path.join(dir, 'ad-belem.json'),
+          JSON.stringify([
+            sampleRecord({
+              publicId: deterministicChurchPublicId('AD BELÉM', 'post-2902'),
+              name: 'Assembleia de Deus Ministério do Belém — Belém',
+              denomination: 'AD BELÉM',
+              address: 'Rua Dr. Fomm, 140 - Belenzinho, São Paulo - SP',
+              sourceUrl: 'https://ad.org.br/locations/1-belem/',
+              sourceId: 'post-2902',
+              lat: -23.5453,
+              lon: -46.5956,
+            }),
+          ]),
+        )
         await writeFile(path.join(dir, 'manual.json'), JSON.stringify([]))
 
         const loaded = await loadSeedChurchesFromDir(dir)
 
-        expect(loaded).toHaveLength(5)
-        expect(loaded.map((c) => c.denomination)).toEqual(['IPB', 'CBN', 'UIECB', 'CIEADESPEL', 'HOLINESS'])
+        expect(loaded).toHaveLength(6)
+        expect(loaded.map((c) => c.denomination)).toEqual(['IPB', 'CBN', 'UIECB', 'CIEADESPEL', 'HOLINESS', 'AD BELÉM'])
       } finally {
         await rm(dir, { recursive: true, force: true })
       }

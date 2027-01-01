@@ -22,7 +22,7 @@ function summarizeQuarantine(items: QuarantinedGeocodeRecord[]): Record<string, 
   return counts
 }
 
-const ALL_TARGETS = ['ipb', 'cbn', 'uiecb', 'cieadespel', 'holiness'] as const
+const ALL_TARGETS = ['ipb', 'cbn', 'uiecb', 'cieadespel', 'holiness', 'ad-belem'] as const
 type GeocodeTarget = (typeof ALL_TARGETS)[number]
 
 function resolveTargets(onlyArg: string): GeocodeTarget[] {

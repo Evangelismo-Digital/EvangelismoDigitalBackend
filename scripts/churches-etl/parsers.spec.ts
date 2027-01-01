@@ -4,6 +4,7 @@ import { parseCbnGridJs, parseCbnStatesXml } from './parsers/cbn-parser'
 import { parseUiecbCongregations } from './parsers/uiecb-parser'
 import { parseCieadespelDetailHtml, stateNameToUf } from './parsers/cieadespel-parser'
 import { parseHolinessPageHtml } from './parsers/holiness-parser'
+import { parseAdBelemAddress, parseAdBelemArchiveHtml, parseAdBelemMaxPage } from './parsers/ad-belem-parser'
 
 const IPB_FIXTURE_HTML = `
 <input class='back_btn' type='button' value=''><html><body>
@@ -365,6 +366,177 @@ describe('Holiness WP REST HTML parser', () => {
       rawState: 'SP',
       rawCep: '13075-570',
       rawWebsite: 'https://www.facebook.com/iehcampinas/',
+    })
+  })
+})
+
+const AD_BELEM_ARCHIVE_HTML_FIXTURE = `
+<main>
+<article id="post-2902" class="post-2902 ctc_location type-ctc_location status-publish">
+  <header class="entry-header-index">
+    <h2 class="entry-title-index"><a href="https://ad.org.br/locations/1-belem/" rel="bookmark">SETOR 1 &#8211; BELEM</a></h2>
+    <div class="entry-meta-index">
+      <span class="wise-ctc-meta ctc-address">Rua Dr. Fomm, 140 - BelenzinhoSão Paulo - SP, 03163-030</span><br>
+      <span class="wise-ctc-meta ctc-phone">(11)2796-9122</span>
+      <span class="wise-ctc-meta ctc-message"><a href="mailto:secretaria@ad.org.br">secretaria@ad.org.br</a></span>
+    </div>
+  </header>
+</article>
+<article id="post-220" class="post-220 ctc_location type-ctc_location status-publish">
+  <header class="entry-header-index">
+    <h2 class="entry-title-index"><a href="https://ad.org.br/locations/wise-church-main-location/" rel="bookmark">SETOR 5 &#8211; OSASCO</a></h2>
+    <div class="entry-meta-index">
+      <span class="wise-ctc-meta ctc-address">R. Alice Manholer Piteri, 307 - Centro Osasco - SP, 06018-160</span><br>
+    </div>
+  </header>
+</article>
+<article id="post-3020" class="post-3020 ctc_location type-ctc_location status-publish">
+  <header class="entry-header-index">
+    <h2 class="entry-title-index"><a href="https://ad.org.br/locations/setor-123-igarata/" rel="bookmark">SETOR 123 &#8211; IGARATÁ</a></h2>
+    <div class="entry-meta-index">
+      <span class="wise-ctc-meta ctc-address">Av. Benedito Rodrigues de Freitas, 384 - Centro
+Igaratá - SP
+12350-000</span><br>
+    </div>
+  </header>
+</article>
+<article id="post-3010" class="post-3010 ctc_location type-ctc_location status-publish">
+  <header class="entry-header-index">
+    <h2 class="entry-title-index"><a href="https://ad.org.br/locations/setor-113-vila-fatima/" rel="bookmark">SETOR 113 VILA FÁTIMA</a></h2>
+    <div class="entry-meta-index">
+      <span class="wise-ctc-meta ctc-address">Rua das Flores, 50 - Vila Dom Pedro IISão Paulo - SP, CEP: 04266-000</span><br>
+    </div>
+  </header>
+</article>
+<article id="post-2960" class="post-2960 ctc_location type-ctc_location status-publish">
+  <header class="entry-header-index">
+    <h2 class="entry-title-index"><a href="https://ad.org.br/locations/setor-46-embu-guacu/" rel="bookmark">SETOR 46 &#8211; EMBU &#8211; GUAÇU</a></h2>
+    <div class="entry-meta-index">
+      <span class="wise-ctc-meta ctc-address">Rua Boa Vista, 99 - Vila Sao Silvestre (Zona Leste)São Paulo - SP, 08111-110</span><br>
+    </div>
+  </header>
+</article>
+<nav class="navigation paging-navigation">
+  <ul class="page-numbers">
+    <li><span aria-current="page" class="page-numbers current">1</span></li>
+    <li><a class="page-numbers" href="https://ad.org.br/locations/page/2/">2</a></li>
+    <li><a class="page-numbers" href="https://ad.org.br/locations/page/10/">10</a></li>
+  </ul>
+</nav>
+</main>
+<footer>
+  <a href="https://maps.google.com/?ll=-23.545515,-46.596196">Templo Sede Footer</a>
+</footer>
+`
+
+describe('AD Belém archive HTML parser', () => {
+  it('extracts all ctc_location cards with uniform names, split glued/multiline addresses, optional contact info, and max page', () => {
+    expect(parseAdBelemMaxPage(AD_BELEM_ARCHIVE_HTML_FIXTURE)).toBe(10)
+
+    const rows = parseAdBelemArchiveHtml(AD_BELEM_ARCHIVE_HTML_FIXTURE)
+    expect(rows).toHaveLength(5)
+
+    // Setor 1: uniform name with accent fix, glued BelenzinhoSão Paulo split, phone + email
+    expect(rows[0]).toMatchObject({
+      denomination: 'AD BELÉM',
+      sourceId: 'post-2902',
+      sourceUrl: 'https://ad.org.br/locations/1-belem/',
+      rawName: 'Assembleia de Deus Ministério do Belém — Belém',
+      rawStreetAndNumber: 'Rua Dr. Fomm, 140',
+      rawNeighborhood: 'Belenzinho',
+      rawCity: 'São Paulo',
+      rawState: 'SP',
+      rawCep: '03163-030',
+      rawPhone: '(11)2796-9122',
+      rawEmail: 'secretaria@ad.org.br',
+      rawWebsite: '',
+    })
+
+    // Setor 5: reused demo slug preserved, space-separated "Centro Osasco" split
+    expect(rows[1]).toMatchObject({
+      denomination: 'AD BELÉM',
+      sourceId: 'post-220',
+      sourceUrl: 'https://ad.org.br/locations/wise-church-main-location/',
+      rawName: 'Assembleia de Deus Ministério do Belém — Osasco',
+      rawStreetAndNumber: 'R. Alice Manholer Piteri, 307',
+      rawNeighborhood: 'Centro',
+      rawCity: 'Osasco',
+      rawState: 'SP',
+      rawCep: '06018-160',
+      rawPhone: '',
+      rawEmail: '',
+    })
+
+    // Setor 123: multiline address with \n separators
+    expect(rows[2]).toMatchObject({
+      sourceId: 'post-3020',
+      rawName: 'Assembleia de Deus Ministério do Belém — Igaratá',
+      rawStreetAndNumber: 'Av. Benedito Rodrigues de Freitas, 384',
+      rawNeighborhood: 'Centro',
+      rawCity: 'Igaratá',
+      rawState: 'SP',
+      rawCep: '12350-000',
+    })
+
+    // Setor 113: title without dash, glued Roman numeral + São Paulo, CEP: prefix
+    expect(rows[3]).toMatchObject({
+      sourceId: 'post-3010',
+      rawName: 'Assembleia de Deus Ministério do Belém — Vila Fátima',
+      rawStreetAndNumber: 'Rua das Flores, 50',
+      rawNeighborhood: 'Vila Dom Pedro II',
+      rawCity: 'São Paulo',
+      rawState: 'SP',
+      rawCep: '04266-000',
+    })
+
+    // Setor 46: spaced dash fixed to Embu-Guaçu, parenthetical glued neighborhood split
+    expect(rows[4]).toMatchObject({
+      sourceId: 'post-2960',
+      rawName: 'Assembleia de Deus Ministério do Belém — Embu-Guaçu',
+      rawStreetAndNumber: 'Rua Boa Vista, 99',
+      rawNeighborhood: 'Vila Sao Silvestre (Zona Leste)',
+      rawCity: 'São Paulo',
+      rawState: 'SP',
+      rawCep: '08111-110',
+    })
+
+    // Direct address parser edge cases: comma-separated, placeholder "A Definir", and neighborhood containing city name ("Jardim Nova Itapevi")
+    expect(
+      parseAdBelemAddress('Rua Santa Cruz, 808 - Vila Santa Libania, Bragança Paulista - SP, 12904-000', 'Bragança Paulista'),
+    ).toEqual({
+      streetAndNumber: 'Rua Santa Cruz, 808',
+      neighborhood: 'Vila Santa Libania',
+      city: 'Bragança Paulista',
+      uf: 'SP',
+      cep: '12904-000',
+    })
+
+    expect(
+      parseAdBelemAddress('Av. NIterói, 352 - A Definir\nItapecerica da Serra - SP\n06850-200', 'Itapecerica da Serra'),
+    ).toEqual({
+      streetAndNumber: 'Av. NIterói, 352',
+      neighborhood: '',
+      city: 'Itapecerica da Serra',
+      uf: 'SP',
+      cep: '06850-200',
+    })
+
+    expect(parseAdBelemAddress('R. Manoel Quiles, 37 - Jardim Nova Itapevi', 'Itapevi')).toEqual({
+      streetAndNumber: 'R. Manoel Quiles, 37',
+      neighborhood: 'Jardim Nova Itapevi',
+      city: 'Itapevi',
+      uf: 'SP',
+      cep: '',
+    })
+
+    expect(
+      parseAdBelemAddress('R. José Oiticica, 156 - Jardim Ipanema(Zona Leste)São Paulo - SP, 03578-080', 'Jd. Itapema'),
+    ).toEqual({
+      streetAndNumber: 'R. José Oiticica, 156',
+      neighborhood: 'Jardim Ipanema (Zona Leste)',
+      city: 'São Paulo',
+      uf: 'SP',
+      cep: '03578-080',
     })
   })
 })
