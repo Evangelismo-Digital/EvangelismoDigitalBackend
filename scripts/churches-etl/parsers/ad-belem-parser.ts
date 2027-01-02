@@ -171,13 +171,19 @@ function decodeHtmlEntities(input: string): string {
 }
 
 function stripTagsPreserveNewlines(html: string): string {
-  return decodeHtmlEntities(
-    html
-      .replaceAll(/<br\s*\/?>/gi, '\n')
-      .replaceAll(/<[^>]+>/g, ''),
-  )
-    .replaceAll('\u00a0', ' ')
-    .trim()
+  const withBreaks = html.replaceAll(/<br\s*\/?>/gi, '\n')
+  let out = ''
+  let inTag = false
+  for (const ch of withBreaks) {
+    if (ch === '<') {
+      inTag = true
+    } else if (ch === '>') {
+      inTag = false
+    } else if (!inTag) {
+      out += ch
+    }
+  }
+  return decodeHtmlEntities(out).replaceAll('\u00a0', ' ').trim()
 }
 
 export function formatAdBelemName(rawTitle: string): { displayName: string; localLabel: string } {
@@ -289,11 +295,11 @@ export function parseAdBelemAddress(
 
   // Extract CEP (8 digits, optional hyphen, optional "CEP:" prefix)
   let cep = ''
-  let withoutCep = normalized.replace(/(?:,|\s|\n)*\b(?:cep\s*[:.]?\s*)?(\d{5})\s*-?\s*(\d{3})\b\.?/gi, (_, p1: string, p2: string) => {
+  let withoutCep = normalized.replace(/[\s,]*\b(?:cep[:.\s]*)?(\d{5})-?(\d{3})\b\.?/gi, (_, p1: string, p2: string) => {
     if (!cep) cep = `${p1}-${p2}`
     return ''
   })
-  withoutCep = withoutCep.replace(/(?:,|\s|\n)*\bBrasil\b\.?$/i, '').trim()
+  withoutCep = withoutCep.replace(/[\s,]*\bBrasil\b\.?$/i, '').trim()
 
   // Extract trailing UF ("- SP", "/ SP", ", SP", or standalone "SP" at end)
   let uf = 'SP'
