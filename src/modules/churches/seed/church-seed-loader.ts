@@ -19,7 +19,14 @@ const BRAZIL_BOUNDS = {
   maxLon: -34,
 } as const
 
-const PRIMARY_SEED_FILES = ['ipb.json', 'cbn.json', 'uiecb.json', 'cieadespel.json', 'holiness.json'] as const
+const PRIMARY_SEED_FILES = [
+  'ipb.json',
+  'cbn.json',
+  'uiecb.json',
+  'cieadespel.json',
+  'holiness.json',
+  'ad-belem.json',
+] as const
 const FALLBACK_SEED_FILE = 'manual.json'
 
 const SEED_ADVISORY_LOCK_KEY = '782341905123'

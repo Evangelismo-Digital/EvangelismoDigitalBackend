@@ -10,11 +10,12 @@ import {
 import { collectIpbChurches, IPB_CHURCH_TYPES, parseIpbHtml } from './parsers/ipb-parser'
 import { collectUiecbChurches, parseUiecbCongregations, UiecbApiCongregation } from './parsers/uiecb-parser'
 import { collectHolinessChurches, parseHolinessPageHtml } from './parsers/holiness-parser'
+import { collectAdBelemChurches, parseAdBelemArchiveHtml } from './parsers/ad-belem-parser'
 import { RawChurchRecord, RejectedChurchRecord } from './types'
 
 const CACHE_DIR = path.resolve(process.cwd(), '.cache/churches-etl')
 const RAW_DIR = path.join(CACHE_DIR, 'raw')
-const ALL_SOURCES = ['ipb', 'cbn', 'uiecb', 'cieadespel', 'holiness'] as const
+const ALL_SOURCES = ['ipb', 'cbn', 'uiecb', 'cieadespel', 'holiness', 'ad-belem'] as const
 type SourceKey = (typeof ALL_SOURCES)[number]
 
 function parseArg(flag: string, fallback: string): string {
@@ -127,6 +128,27 @@ async function parseHolinessFromRaw(): Promise<RawChurchRecord[]> {
   return parsed
 }
 
+async function parseAdBelemFromRaw(): Promise<RawChurchRecord[]> {
+  const files = (await readdir(RAW_DIR))
+    .filter((f) => /^ad-belem-p\d+\.html$/.test(f))
+    .sort()
+
+  const all: RawChurchRecord[] = []
+  const seenIds = new Set<string>()
+
+  for (const file of files) {
+    const html = await readFile(path.join(RAW_DIR, file), 'utf8')
+    for (const row of parseAdBelemArchiveHtml(html)) {
+      if (!seenIds.has(row.sourceId)) {
+        seenIds.add(row.sourceId)
+        all.push(row)
+      }
+    }
+  }
+  console.log(`[AD BELÉM from-raw] parsed ${all.length} unique churches from ${files.length} archive pages`)
+  return all
+}
+
 async function runSource(key: SourceKey, fromRaw: boolean): Promise<number> {
   const label = key.toUpperCase()
   console.log(`\n=== ${fromRaw ? `Re-parsing ${label} from cached raw files` : `Collecting ${label} churches`} ===`)
@@ -136,7 +158,8 @@ async function runSource(key: SourceKey, fromRaw: boolean): Promise<number> {
   else if (key === 'cbn') raw = fromRaw ? await parseCbnFromRaw() : await collectCbnChurches(RAW_DIR)
   else if (key === 'uiecb') raw = fromRaw ? await parseUiecbFromRaw() : await collectUiecbChurches(RAW_DIR)
   else if (key === 'cieadespel') raw = fromRaw ? await parseCieadespelFromRaw() : await collectCieadespelChurches(RAW_DIR)
-  else raw = fromRaw ? await parseHolinessFromRaw() : await collectHolinessChurches(RAW_DIR)
+  else if (key === 'holiness') raw = fromRaw ? await parseHolinessFromRaw() : await collectHolinessChurches(RAW_DIR)
+  else raw = fromRaw ? await parseAdBelemFromRaw() : await collectAdBelemChurches(RAW_DIR)
 
   await writeFile(path.join(CACHE_DIR, `raw-${key}.json`), JSON.stringify(raw, null, 2), 'utf8')
 

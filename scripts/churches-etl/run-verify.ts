@@ -53,7 +53,7 @@ async function main() {
   const lowPrecisionAuditErrors: string[] = []
 
   const audits: GeocodeAuditEntry[] = []
-  for (const key of ['ipb', 'cbn', 'uiecb', 'cieadespel', 'holiness']) {
+  for (const key of ['ipb', 'cbn', 'uiecb', 'cieadespel', 'holiness', 'ad-belem']) {
     try {
       const content = await readFile(path.join(CACHE_DIR, `audit-${key}.json`), 'utf8')
       audits.push(...(JSON.parse(content) as GeocodeAuditEntry[]))

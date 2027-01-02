@@ -1,6 +1,6 @@
 import { ChurchSeedRecord } from '../../src/modules/churches/seed/church-seed-loader'
 
-export type ChurchDenominationCode = 'IPB' | 'CBN' | 'UIECB' | 'CIEADESPEL' | 'HOLINESS'
+export type ChurchDenominationCode = 'IPB' | 'CBN' | 'UIECB' | 'CIEADESPEL' | 'HOLINESS' | 'AD BELÉM'
 
 export interface RawChurchRecord {
   denomination: ChurchDenominationCode
